@@ -1,0 +1,42 @@
+[package]
+name = "openpdf"
+version = "0.1.0"
+edition = "2024"
+authors = ["atolix <101154387+atobelix@users.noreply.github.com>"]
+description = "TocoReader — High-performance pure-Rust offline desktop PDF reader and annotator."
+license-file = "LICENSE"
+repository = "https://github.com/atobelix/TocoReader"
+homepage = "https://github.com/atobelix/TocoReader"
+readme = "README.md"
+keywords = ["pdf", "reader", "annotator", "egui", "desktop"]
+categories = ["gui", "multimedia"]
+
+[[bin]]
+name = "TocoReader"
+path = "src/main.rs"
+
+[dependencies]
+eframe = ">=0.31, <0.38"
+flate2 = "1"
+hayro = "0.10"
+hayro-interpret = "0.10"
+hayro-syntax = "0.10"
+memmap2 = "0.9"
+png = "0.18"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Fast runtime even in dev mode so dragging & animations stay 60fps-smooth with fast incremental builds
+[profile.dev]
+opt-level = 1
+
+# Compile all dependencies (hayro, vello_cpu, kurbo, eframe) with full SIMD & O3 even in dev mode!
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

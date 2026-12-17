@@ -1,0 +1,31 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Release & installer outputs
+/dist/
+*.exe
+*.msi
+*.dmg
+*.deb
+*.AppImage
+*.zip
+*.tar.gz
+
+# Local logs, backups & temporary files
+*.log
+*.bak
+*.tmp
+*.tocoreader.json
+*.tocoreader_assets/
+*.openpdf.json
+*.openpdf_assets/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

@@ -1,0 +1,87 @@
+TocoReader Noncommercial Source-Available License (v1.0)
+Copyright (c) 2026 atolix (@atobelix)
+All rights reserved.
+
+================================================================================
+ENGLISH TERMS
+================================================================================
+
+1. Grant of Noncommercial License
+   Subject to the conditions below, the author grants you a free, worldwide,
+   non-exclusive, revocable license to download, compile, execute, study,
+   modify, and redistribute the TocoReader source code and binaries strictly
+   for noncommercial purposes.
+
+2. Permitted Noncommercial Uses
+   "Noncommercial use" means personal reading, individual productivity,
+   academic research, classroom teaching, non-profit personal study, or
+   contributing improvements back to the TocoReader project, provided that
+   neither you nor any organization on whose behalf you act receives direct
+   or indirect commercial advantage, monetary compensation, or business
+   revenue from using, bundling, hosting, or redistributing this software.
+
+3. Prohibition on Commercial Use (Commercial Authorization Required)
+   Without prior written authorization and a separate commercial license from
+   the author, you may NOT use, copy, modify, integrate, bundle, sublicense,
+   distribute, or offer this software (in whole or in part, in source or
+   compiled form) for any commercial purpose, including but not limited to:
+   - Deployment across a commercial enterprise or for-profit organization;
+   - Selling, renting, leasing, or charging fees for copies, installers,
+     support packages, or derivative products based on this software;
+   - Embedding or integrating the code, UI components, icons, or binaries
+     into any commercial product, paid service, or ad-supported software.
+
+   To inquire about commercial licensing or enterprise authorization, please
+   contact the author via GitHub:
+     Author: atolix (@atobelix)
+     GitHub: https://github.com/atobelix/TocoReader
+
+4. Attribution and Notice Retention
+   Any permitted noncommercial redistribution of source code or binaries must
+   retain this copyright notice, this LICENSE file, and THIRD_PARTY_NOTICES.md
+   intact, and must clearly indicate any modifications made to the original
+   software.
+
+5. Trademarks and Brand Assets
+   This license does not grant rights to use the "TocoReader" name, brand
+   marks, or custom toucan icon assets to endorse or promote derived products
+   without prior written permission.
+
+6. Third-Party Components
+   Third-party libraries and bundled fonts remain governed by their respective
+   open-source licenses as listed in THIRD_PARTY_NOTICES.md.
+
+7. No Warranty & Limitation of Liability
+   THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+   OR IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL
+   THE AUTHOR BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY ARISING
+   FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE THEREOF.
+
+================================================================================
+中文说明（非商业开源与商业授权条款）
+================================================================================
+
+1. 非商业使用授权
+   在遵守本协议条款的前提下，作者授予您免费、全球性、非独占的许可，允许您仅出于
+   非商业目的下载、编译、运行、学习、修改及再分发 TocoReader 的源代码与安装包。
+
+2. 允许的非商业场景
+   包括个人日常阅读与批注、学术研究、个人学习交流以及向本项目提交开源贡献，且
+   不得直接或间接用于获取商业利益或商业服务变现。
+
+3. 禁止未经授权的商业使用
+   未经作者事先书面授权及商业许可，严禁将本软件（含全部或部分源码、图标资产及
+   编译产物）用于任何商业用途，包括但不限于：
+   - 商业公司或营利性组织的商业部署与批量分发；
+   - 将本软件或其衍生版本打包售卖、收费下载、捆绑推广或嵌入商业/广告软件；
+   - 基于本项目提供收费服务或集成至商业产品中。
+
+   如需商业使用或企业授权，请通过 GitHub 联系作者获取书面商业许可：
+     作者：atolix (@atobelix)
+     主页：https://github.com/atobelix/TocoReader
+
+4. 署名保留与免责声明
+   任何合法的非商业再分发均须完整保留本版权声明、LICENSE 与 THIRD_PARTY_NOTICES.md，
+   并注明所作修改。本软件按“现状”提供，不附带任何明示或默示担保。如中英文条款
+   存在理解差异，以英文条款为准。

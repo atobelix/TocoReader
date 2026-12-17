@@ -1,0 +1,4380 @@
+use crate::annotations::{
+    norm_to_screen, resolve_note_image_path, save_note_image_asset, screen_to_norm,
+    smart_clean_copied_text, AnnoColor, Annotation, AnnotationKind, AnnotationStore, NormRect,
+    UserBookmark,
+};
+use crate::category_catalog;
+use crate::i18n::{strings, tr_r, AppLanguage, ResolvedLang, Strings};
+use crate::icons::{
+    hairline_h, icon_button, icon_button_sized, paint_category_icon, paint_category_icon_animated,
+    paint_icon, paint_icon_animated, paint_svg_path, paint_thin_checkmark, set_reduced_motion,
+    subtle_v_sep, Icon, IconVisualState,
+};
+use crate::pdf_engine::{
+    DocWorkerStopHandle, DocumentMeta, EngineCommand, EngineEvent, LinkTarget, OutlineItem,
+    PageText, PdfEngine, RenderKind,
+};
+use crate::pdf_export::{export_annotated_pdf, write_annotations_in_place};
+use crate::pdf_pages::{build_organized_pdf, write_pdf_bytes_atomic, PageSpec};
+use crate::sample_pdf::build_demo_pdf;
+use crate::settings::{
+    AppSettings, AppTheme, DefaultFit, PageLayoutMode, PaperTone, SavedFitMode, SavedSession,
+    SavedSessionTab, SavedSignature,
+};
+use crate::settings_ui::{show_settings_modal, truncate_to_width, SettingsSection};
+use crate::sys_integration::{
+    copy_rgba_to_clipboard, format_file_size, load_png_as_rgba, open_external_url,
+    percent_encode_url_param, print_pdf_file, read_clipboard_image_rgba, reveal_in_explorer,
+    spawn_ipc_listener,
+};
+use crate::theme::{
+    apply_paper_tone_pixels_smart, apply_theme, body, caption, configure_fonts, ease_out_cubic,
+    heading, lerp_color, page_paper_fill, shortcut_font, tabular_caption, with_alpha_factor,
+    ThemePalette, CONTROL_RADIUS, MAX_ZOOM, MICRO_RADIUS, MIN_ZOOM, MODAL_RADIUS, PILL_RADIUS,
+    POPOVER_ITEM_RADIUS, POPOVER_RADIUS, SEARCH_CURRENT_FILL, SEARCH_MATCH_FILL, SIDEBAR_WIDTH,
+    TITLEBAR_HEIGHT, TOOLBAR_HEIGHT, WIN_CLOSE_HOVER,
+};
+use eframe::egui::scroll_area::ScrollBarVisibility;
+use eframe::egui::style::ScrollAnimation;
+use eframe::egui::{
+    self, Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, Event, FontId, Frame, Id,
+    Key, Layout, Margin, MouseWheelUnit, Order, PointerButton, Pos2, Rect, ResizeDirection,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui,
+    Vec2, ViewportCommand, WindowLevel,
+};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::time::SystemTime;
+
+mod canvas;
+mod canvas_annotations;
+mod canvas_input;
+mod canvas_margin;
+mod canvas_popovers;
+mod card_export_ui;
+mod chrome;
+mod doc_panels;
+mod home;
+mod library;
+mod link_preview;
+mod modals;
+mod note_wall;
+mod paint_helpers;
+mod reader;
+mod search;
+mod signature;
+mod split_pane;
+pub(crate) mod sticky_notes;
+mod update_ui;
+#[cfg(test)]
+mod ui_tests;
+
+use paint_helpers::*;
+use sticky_notes::*;
+
+/// Right-side annotation margin extension in PDF points (included as part of extended page layout
+/// whenever a document has margin comments/tags, so zooming never hides margin callouts).
+pub(super) const MARGIN_EXT_PDF_PT: f32 = 216.0;
+
+pub(super) fn margin_metrics(zoom: f32) -> (f32, f32, f32) {
+    // Strictly proportional to PDF page zoom (1:1 scale lock with page content, zero clamps).
+    let gutter = 20.0 * zoom;
+    let card_w = 186.0 * zoom;
+    (gutter, card_w, MARGIN_EXT_PDF_PT * zoom)
+}
+
+pub struct LaunchOptions {
+    pub initial_files: Vec<PathBuf>,
+    pub demo_mode: bool,
+    pub open_sidebar_tab: Option<SidebarTab>,
+    pub open_bookmarks: bool,
+    pub open_markup_bar: bool,
+    pub open_settings: bool,
+    pub initial_settings_section: Option<SettingsSection>,
+    pub open_collection_dialog: bool,
+    pub open_theme_prompt: bool,
+    pub open_split: bool,
+    pub enable_ipc: bool,
+    pub force_theme: Option<AppTheme>,
+    pub force_paper_tone: Option<PaperTone>,
+    pub force_language: Option<AppLanguage>,
+    pub initial_page: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarTab {
+    Library,
+    Recent,
+    NoteWall,
+    Pages,
+    Outline,
+    Bookmarks,
+    Annotations,
+    Search,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocNavPanel {
+    Pages,
+    Outline,
+    Bookmarks,
+    Annotations,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LibrarySortMode {
+    Default,
+    NameAsc,
+    FileCountDesc,
+}
+
+impl LibrarySortMode {
+    fn label_for(self, lang: ResolvedLang) -> &'static str {
+        let t = strings(lang);
+        match self {
+            Self::Default => t.sort_default,
+            Self::NameAsc => t.sort_by_name,
+            Self::FileCountDesc => t.sort_by_count,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolMode {
+    Select,
+    Highlight,
+    Underline,
+    Strikeout,
+    RectBox,
+    Pen,
+    Note,
+    FreeText,
+    Signature,
+    Eraser,
+    Snapshot,
+}
+
+#[derive(Clone, Debug)]
+enum LibraryMenuKind {
+    Collection {
+        col_id: String,
+        pos: Pos2,
+        trigger: Rect,
+    },
+    File {
+        path: PathBuf,
+        pos: Pos2,
+        trigger: Rect,
+        show_move_submenu: bool,
+    },
+    RecentCard {
+        path: PathBuf,
+        pos: Pos2,
+        trigger: Rect,
+        show_move_submenu: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CategoryModalView {
+    Editor,
+    Palette,
+    IconLibrary,
+}
+
+#[derive(Clone, Debug)]
+struct CollectionDialogState {
+    editing_id: Option<String>,
+    name: String,
+    icon_key: String,
+    paint: String,
+    view: CategoryModalView,
+    icon_group: usize,
+    icon_search: String,
+    hex_buf: String,
+    hex_invalid: bool,
+    /// Optional PDF to assign immediately upon creating the collection.
+    pending_assign_file: Option<PathBuf>,
+    focus_input: bool,
+}
+
+impl CollectionDialogState {
+    fn new_create(pending_assign_file: Option<PathBuf>) -> Self {
+        Self {
+            editing_id: None,
+            name: String::new(),
+            icon_key: "folder".into(),
+            paint: "6".into(),
+            view: CategoryModalView::Editor,
+            icon_group: 0,
+            icon_search: String::new(),
+            hex_buf: "#147DED".into(),
+            hex_invalid: false,
+            pending_assign_file,
+            focus_input: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FitMode {
+    Custom,
+    FitWidth,
+    FitPage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnnoFilter {
+    All,
+    Text,
+    Shapes,
+    Notes,
+}
+
+impl AnnoFilter {
+    const ALL_KINDS: [Self; 4] = [Self::All, Self::Text, Self::Shapes, Self::Notes];
+
+    fn label_for(self, lang: ResolvedLang) -> &'static str {
+        let t = strings(lang);
+        match self {
+            Self::All => t.filter_all,
+            Self::Text => t.filter_text,
+            Self::Shapes => t.filter_shapes,
+            Self::Notes => t.filter_notes,
+        }
+    }
+
+    fn matches(self, kind: &AnnotationKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Text => matches!(
+                kind,
+                AnnotationKind::Highlight { .. }
+                    | AnnotationKind::Underline { .. }
+                    | AnnotationKind::Strikeout { .. }
+            ),
+            Self::Shapes => matches!(
+                kind,
+                AnnotationKind::RectBox { .. }
+                    | AnnotationKind::Freehand { .. }
+                    | AnnotationKind::Signature { .. }
+            ),
+            Self::Notes => matches!(
+                kind,
+                AnnotationKind::Note { .. } | AnnotationKind::FreeText { .. }
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SelectionSegment {
+    page: usize,
+    text: String,
+    rects: Vec<NormRect>,
+}
+
+#[derive(Clone, Debug)]
+struct TextSelection {
+    segments: Vec<SelectionSegment>,
+    /// Page & normalized point where the pointer released (keeps floating bar right at hand).
+    release_page: usize,
+    release_norm: [f32; 2],
+}
+
+impl TextSelection {
+    fn single(page: usize, text: String, rects: Vec<NormRect>, release_norm: [f32; 2]) -> Self {
+        Self {
+            segments: if rects.is_empty() && text.is_empty() {
+                Vec::new()
+            } else {
+                vec![SelectionSegment { page, text, rects }]
+            },
+            release_page: page,
+            release_norm,
+        }
+    }
+
+    fn full_text(&self) -> String {
+        let mut out = String::new();
+        for seg in &self.segments {
+            if seg.text.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&seg.text);
+        }
+        out
+    }
+
+    fn is_empty(&self) -> bool {
+        self.segments.iter().all(|s| s.rects.is_empty())
+    }
+
+    fn rects_for_page(&self, page: usize) -> Option<&[NormRect]> {
+        self.segments
+            .iter()
+            .find(|s| s.page == page)
+            .map(|s| s.rects.as_slice())
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ActiveDrag {
+    TextSelect {
+        page: usize,
+        anchor: usize,
+    },
+    MarkupText {
+        page: usize,
+        anchor: usize,
+        mode: TextMarkupMode,
+    },
+    RectShape {
+        page: usize,
+        start: [f32; 2],
+        current: [f32; 2],
+        kind: RectDragKind,
+    },
+    Freehand {
+        page: usize,
+        points: Vec<[f32; 2]>,
+    },
+    MoveAnnotation {
+        page: usize,
+        anno_id: u64,
+        last_pt: [f32; 2],
+        snapshot: (Vec<Annotation>, Vec<(u32, u16)>),
+        moved: bool,
+    },
+    ResizeAnnotation {
+        page: usize,
+        anno_id: u64,
+        anchor_tl: [f32; 2],
+        /// Optional locked width/height ratio in normalized page space (for Signature).
+        keep_norm_aspect: Option<f32>,
+        snapshot: (Vec<Annotation>, Vec<(u32, u16)>),
+        resized: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextMarkupMode {
+    Highlight,
+    Underline,
+    Strikeout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RectDragKind {
+    RectBox,
+    FallbackHighlight,
+    FallbackUnderline,
+    FallbackStrikeout,
+    Snapshot,
+}
+
+enum PasswordPurpose {
+    OpenDoc {
+        doc_id: u64,
+        path: PathBuf,
+    },
+    MergePdf {
+        doc_id: u64,
+        after_page: usize,
+        other_path: PathBuf,
+        other_bytes: Vec<u8>,
+    },
+}
+
+struct PasswordPrompt {
+    purpose: PasswordPurpose,
+    input: String,
+    remember: bool,
+    wrong_password: bool,
+    needs_focus: bool,
+}
+
+impl PasswordPrompt {
+    fn display_path(&self) -> &PathBuf {
+        match &self.purpose {
+            PasswordPurpose::OpenDoc { path, .. } => path,
+            PasswordPurpose::MergePdf { other_path, .. } => other_path,
+        }
+    }
+}
+
+enum BgFileOpResult {
+    EmbedDone {
+        doc_id: u64,
+        src_path: PathBuf,
+        password: Option<String>,
+        res: Result<Vec<(u64, (u32, u16))>, String>,
+    },
+    ExportDone {
+        doc_id: u64,
+        res: Result<(), String>,
+    },
+    OrganizeInPlaceDone {
+        doc_id: u64,
+        src_path: PathBuf,
+        password: Option<String>,
+        plan_len: usize,
+        old_to_new: Vec<Option<usize>>,
+        ok_toast: String,
+        res: Result<(), String>,
+    },
+    ExtractDone {
+        doc_id: u64,
+        page_count: usize,
+        res: Result<(), String>,
+    },
+}
+
+#[derive(Default)]
+struct NoteWallCache {
+    /// Per-file cached sidecar notes keyed by PDF path + last observed sidecar mtime.
+    disk_by_path: HashMap<PathBuf, (Option<SystemTime>, Vec<note_wall::CrossDocNoteEntry>)>,
+    /// Merged cross-document note list (open tabs + disk sidecars).
+    entries: Vec<note_wall::CrossDocNoteEntry>,
+    /// Signature of open tabs `(doc_id, annotation_revision)` used to detect in-memory edits.
+    open_tabs_sig: Vec<(u64, u64)>,
+    /// Last egui time when disk mtimes were checked.
+    last_disk_check: f64,
+    /// Set to true whenever tabs, annotations, library, or aliases change.
+    dirty: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NavEntry {
+    page: usize,
+    scroll_y: f32,
+}
+
+struct SplitPaneState {
+    tab_idx: usize,
+    zoom: f32,
+    current_page: usize,
+    pending_scroll_to_page: Option<usize>,
+    pending_scroll_target: Option<(usize, f32)>,
+    pending_zoom_anchor: Option<PendingZoomAnchor>,
+    last_scroll_offset: Vec2,
+    last_scroll_activity_time: f64,
+    last_zoom_activity_time: f64,
+    last_canvas_inner_rect: Rect,
+    last_page_rects: Vec<(usize, Rect)>,
+    region_textures: HashMap<usize, CachedRegionTex>,
+    requested_regions: HashMap<usize, (u32, u32, u32, u16, u16)>,
+    selection: Option<TextSelection>,
+    active_text_drag: Option<(usize, usize)>,
+}
+
+impl SplitPaneState {
+    fn new(tab_idx: usize, current_page: usize, scroll_to: Option<usize>) -> Self {
+        Self {
+            tab_idx,
+            zoom: 0.0,
+            current_page,
+            pending_scroll_to_page: scroll_to,
+            pending_scroll_target: None,
+            pending_zoom_anchor: None,
+            last_scroll_offset: Vec2::ZERO,
+            last_scroll_activity_time: -10.0,
+            last_zoom_activity_time: -10.0,
+            last_canvas_inner_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(480.0, 640.0)),
+            last_page_rects: Vec::new(),
+            region_textures: HashMap::new(),
+            requested_regions: HashMap::new(),
+            selection: None,
+            active_text_drag: None,
+        }
+    }
+
+    fn invalidate_regions(&mut self) {
+        self.region_textures.clear();
+        self.requested_regions.clear();
+    }
+
+    fn evict_old_regions(&mut self) {
+        const MAX_SPLIT_REGIONS: usize = 4;
+        const MAX_SPLIT_BYTES: usize = 32 * 1024 * 1024;
+        let cur = self.current_page;
+        let mut bytes: usize = self
+            .region_textures
+            .values()
+            .map(|c| c.clean_rgba.len())
+            .sum();
+        if self.region_textures.len() <= MAX_SPLIT_REGIONS && bytes <= MAX_SPLIT_BYTES {
+            return;
+        }
+        let mut entries: Vec<(usize, u64, usize)> = self
+            .region_textures
+            .iter()
+            .map(|(&p, c)| (p, c.last_used_frame, c.clean_rgba.len()))
+            .collect();
+        entries.sort_by_key(|&(p, f, _)| (p == cur, f));
+        for (page, _, sz) in entries {
+            if self.region_textures.len() <= MAX_SPLIT_REGIONS && bytes <= MAX_SPLIT_BYTES {
+                break;
+            }
+            if page == cur && self.region_textures.len() <= 2 {
+                break;
+            }
+            self.region_textures.remove(&page);
+            self.requested_regions.remove(&page);
+            bytes = bytes.saturating_sub(sz);
+        }
+    }
+
+    fn zoom_around_point(&mut self, new_zoom: f32, cursor_screen_pos: Option<Pos2>, now: f64) {
+        let clamped = new_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        if (clamped - self.zoom).abs() < 0.0005 {
+            return;
+        }
+        if self.pending_zoom_anchor.is_none() && !self.last_page_rects.is_empty() {
+            let inner = self.last_canvas_inner_rect;
+            let anchor_screen = cursor_screen_pos
+                .filter(|p| inner.contains(*p))
+                .unwrap_or_else(|| inner.center());
+            let cursor_in_view = anchor_screen - inner.min;
+            let mut best: Option<(usize, Rect, f32)> = None;
+            for &(pg, rect) in &self.last_page_rects {
+                let dx = (anchor_screen.x - rect.right())
+                    .max(rect.left() - anchor_screen.x)
+                    .max(0.0);
+                let dy = (anchor_screen.y - rect.bottom())
+                    .max(rect.top() - anchor_screen.y)
+                    .max(0.0);
+                let dist_sq = dx * dx + dy * dy;
+                if best.is_none_or(|(_, _, b)| dist_sq < b) {
+                    best = Some((pg, rect, dist_sq));
+                }
+            }
+            if let Some((page_idx, rect, _)) = best {
+                let norm_x = (anchor_screen.x - rect.left()) / rect.width().max(1.0);
+                let norm_y = (anchor_screen.y - rect.top()) / rect.height().max(1.0);
+                self.pending_zoom_anchor = Some(PendingZoomAnchor {
+                    page_idx,
+                    norm_x,
+                    norm_y,
+                    cursor_in_view,
+                });
+            }
+        }
+        self.zoom = clamped;
+        self.last_zoom_activity_time = now;
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SearchHit {
+    page: usize,
+    snippet: String,
+    rects: Vec<NormRect>,
+}
+
+struct CachedPageTex {
+    #[allow(dead_code)]
+    scale_milli: u32,
+    width: usize,
+    height: usize,
+    clean_rgba: Vec<u8>,
+    /// Median sampled background colors along the 4 unrotated page edges: [Right, Bottom, Left, Top].
+    edge_bg_colors: [Color32; 4],
+    applied_hl_rev: u64,
+    texture: TextureHandle,
+    last_used_frame: u64,
+}
+
+struct CachedRegionTex {
+    scale_milli: u32,
+    norm_rect: NormRect,
+    width: usize,
+    height: usize,
+    clean_rgba: Vec<u8>,
+    applied_hl_rev: u64,
+    texture: TextureHandle,
+    last_used_frame: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingZoomAnchor {
+    page_idx: usize,
+    /// Unclamped normalized coordinates on `page_idx` (exact cursor point before zoom).
+    norm_x: f32,
+    norm_y: f32,
+    /// Cursor position relative to the ScrollArea's `inner_rect.min`.
+    cursor_in_view: Vec2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ToolbarDropdown {
+    Color { pos: Pos2, trigger: Rect },
+    StrokeWidth { pos: Pos2, trigger: Rect },
+    Categorize { pos: Pos2, trigger: Rect },
+    DocMore { pos: Pos2, trigger: Rect },
+    View { pos: Pos2, trigger: Rect },
+    TabList { pos: Pos2, trigger: Rect },
+    MainMenu { pos: Pos2, trigger: Rect },
+    LibrarySort { pos: Pos2, trigger: Rect },
+    RecentSort { pos: Pos2, trigger: Rect },
+    MarkupOverflow { pos: Pos2, trigger: Rect },
+}
+
+impl ToolbarDropdown {
+    fn trigger_rect(self) -> Rect {
+        match self {
+            Self::Color { trigger, .. }
+            | Self::StrokeWidth { trigger, .. }
+            | Self::Categorize { trigger, .. }
+            | Self::DocMore { trigger, .. }
+            | Self::View { trigger, .. }
+            | Self::TabList { trigger, .. }
+            | Self::MainMenu { trigger, .. }
+            | Self::LibrarySort { trigger, .. }
+            | Self::RecentSort { trigger, .. }
+            | Self::MarkupOverflow { trigger, .. } => trigger,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingClose {
+    Tab(usize),
+    Window,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextSubmenu {
+    AnnoColor(u64),
+    SelectionMarkup,
+    PageTools,
+    ViewOptions,
+    CanvasZoom,
+}
+
+#[derive(Clone)]
+enum ContextMenuKind {
+    Page {
+        screen_pos: Pos2,
+        page: usize,
+        norm_pt: [f32; 2],
+        link: Option<LinkTarget>,
+        anno_id: Option<u64>,
+    },
+    Canvas {
+        screen_pos: Pos2,
+    },
+    Tab {
+        screen_pos: Pos2,
+        tab_index: usize,
+    },
+}
+
+struct DocTab {
+    doc_id: u64,
+    is_blank: bool,
+    pending_name: String,
+    meta: Option<DocumentMeta>,
+    load_error: Option<String>,
+    password: Option<String>,
+    /// True when the current open attempt used a previously remembered password.
+    used_saved_password: bool,
+    /// True when the user checked "Remember password" and we should save it once unlock succeeds.
+    pending_remember_password: bool,
+    file_mtime: Option<SystemTime>,
+    preserve_on_reload: Option<(usize, Vec2)>,
+
+    fit_mode: FitMode,
+    fit_viewport: Vec2,
+    zoom: f32,
+    layout_mode: PageLayoutMode,
+    crop_margins: bool,
+    rotation_quarters: u8,
+    current_page: usize,
+    page_input: String,
+    pending_scroll_to_page: Option<usize>,
+    /// Exact `(page_idx, y_norm)` to scroll squarely into the vertical center of the viewport.
+    pending_scroll_target: Option<(usize, f32)>,
+    pending_scroll_offset: Option<Vec2>,
+    pending_zoom_anchor: Option<PendingZoomAnchor>,
+
+    /// Navigation history stack for Alt+Left / Alt+Right and mouse side buttons
+    nav_back: Vec<NavEntry>,
+    nav_forward: Vec<NavEntry>,
+    last_scroll_offset: Vec2,
+    last_scroll_activity_time: f64,
+    last_zoom_activity_time: f64,
+
+    last_canvas_inner_rect: Rect,
+    last_page_rects: Vec<(usize, Rect)>,
+
+    /// Fast full-page fallback raster (for instant scroll / zoom continuity).
+    page_textures: HashMap<usize, CachedPageTex>,
+    /// Exact 1:1 physical-pixel viewport region raster (vector-sharp up to 2000% zoom!).
+    region_textures: HashMap<usize, CachedRegionTex>,
+    /// LRU-capped thumbnail textures `(texture, last_used_frame)`.
+    thumb_textures: HashMap<usize, (TextureHandle, u64)>,
+    /// Embedded raster image bounding boxes per page (for smart dark mode color preservation).
+    page_image_rects: HashMap<usize, Vec<NormRect>>,
+    /// Detected non-white content bounds per page for Auto Crop White Margins.
+    page_content_crops: HashMap<usize, NormRect>,
+    /// Un-toned raw RGBA snapshots (LRU-capped, only populated while theme-sync preview may need them).
+    raw_base_pixels: HashMap<usize, (usize, usize, Vec<u8>, u64)>,
+    raw_thumb_pixels: HashMap<usize, (usize, usize, Vec<u8>, u64)>,
+    requested_base: HashSet<usize>,
+    requested_regions: HashMap<usize, (u32, u32, u32, u16, u16)>,
+    requested_thumbs: HashSet<usize>,
+    requested_meta_pages: HashSet<usize>,
+    page_texts: HashMap<usize, PageText>,
+    requested_texts: HashSet<usize>,
+    all_text_requested: bool,
+
+    selection: Option<TextSelection>,
+    active_drag: Option<ActiveDrag>,
+    annotations: AnnotationStore,
+    initial_annotations: Vec<Annotation>,
+    initial_bookmarks: Vec<UserBookmark>,
+    anno_created_times: HashMap<u64, f64>,
+    selected_anno_id: Option<u64>,
+    selected_anno_click_norm: Option<(usize, [f32; 2])>,
+    /// Panel 1 (initial creation floating popover): ONLY active while adding a brand-new comment
+    /// to an annotation that does not yet live in the right-margin column.
+    creating_comment_id: Option<u64>,
+    /// Panel 2 (in-place expanded right-margin card): active when clicking an existing margin
+    /// callout card to edit its color, text, or tags directly in the margin!
+    expanded_margin_anno_id: Option<u64>,
+    /// Tracks whichever right-margin sticky note is currently hovered for bidirectional PDF anchor highlight.
+    hovered_margin_anno_id: Option<u64>,
+    focus_comment_id: Option<u64>,
+    open_note_id: Option<u64>,
+    editing_freetext_id: Option<u64>,
+    focus_freetext_id: Option<u64>,
+    editing_bookmark_id: Option<u64>,
+    collapsed_outlines: HashSet<String>,
+    anno_filter: AnnoFilter,
+    anno_tag_filter: Option<String>,
+    anno_search_query: String,
+    tag_input_buf: String,
+
+    search_query: String,
+    last_searched_query: String,
+    search_hits: Vec<SearchHit>,
+    current_hit: usize,
+    scanned_hint_shown: bool,
+    /// Multi-selected page indices in the Pages thumbnail organizer drawer.
+    selected_pages: HashSet<usize>,
+    last_selected_page: Option<usize>,
+}
+
+impl DocTab {
+    fn new(doc_id: u64, pending_name: String, settings: &AppSettings) -> Self {
+        let (fit_mode, zoom) = match settings.default_fit {
+            DefaultFit::FitWidth => (FitMode::FitWidth, 1.0),
+            DefaultFit::FitPage => (FitMode::FitPage, 1.0),
+            DefaultFit::ActualSize => (FitMode::Custom, 1.0),
+        };
+        Self {
+            doc_id,
+            is_blank: false,
+            pending_name,
+            meta: None,
+            load_error: None,
+            password: None,
+            used_saved_password: false,
+            pending_remember_password: false,
+            file_mtime: None,
+            preserve_on_reload: None,
+            fit_mode,
+            fit_viewport: Vec2::ZERO,
+            zoom,
+            layout_mode: settings.default_layout,
+            crop_margins: false,
+            rotation_quarters: 0,
+            current_page: 0,
+            page_input: String::new(),
+            pending_scroll_to_page: None,
+            pending_scroll_target: None,
+            pending_scroll_offset: None,
+            pending_zoom_anchor: None,
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
+            last_scroll_offset: Vec2::ZERO,
+            last_scroll_activity_time: -10.0,
+            last_zoom_activity_time: -10.0,
+            last_canvas_inner_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0)),
+            last_page_rects: Vec::new(),
+            page_textures: HashMap::new(),
+            region_textures: HashMap::new(),
+            thumb_textures: HashMap::new(),
+            page_image_rects: HashMap::new(),
+            page_content_crops: HashMap::new(),
+            raw_base_pixels: HashMap::new(),
+            raw_thumb_pixels: HashMap::new(),
+            requested_base: HashSet::new(),
+            requested_regions: HashMap::new(),
+            requested_thumbs: HashSet::new(),
+            requested_meta_pages: HashSet::new(),
+            page_texts: HashMap::new(),
+            requested_texts: HashSet::new(),
+            all_text_requested: false,
+            selection: None,
+            active_drag: None,
+            annotations: AnnotationStore::default(),
+            initial_annotations: Vec::new(),
+            initial_bookmarks: Vec::new(),
+            anno_created_times: HashMap::new(),
+            selected_anno_id: None,
+            selected_anno_click_norm: None,
+            creating_comment_id: None,
+            expanded_margin_anno_id: None,
+            hovered_margin_anno_id: None,
+            focus_comment_id: None,
+            open_note_id: None,
+            editing_freetext_id: None,
+            focus_freetext_id: None,
+            editing_bookmark_id: None,
+            collapsed_outlines: HashSet::new(),
+            anno_filter: AnnoFilter::All,
+            anno_tag_filter: None,
+            anno_search_query: String::new(),
+            tag_input_buf: String::new(),
+            search_query: String::new(),
+            last_searched_query: String::new(),
+            search_hits: Vec::new(),
+            current_hit: 0,
+            scanned_hint_shown: false,
+            selected_pages: HashSet::new(),
+            last_selected_page: None,
+        }
+    }
+
+    fn effective_crop(&self, page: usize) -> NormRect {
+        if !self.crop_margins {
+            return NormRect {
+                x0: 0.0,
+                y0: 0.0,
+                x1: 1.0,
+                y1: 1.0,
+            };
+        }
+        self.page_content_crops
+            .get(&page)
+            .copied()
+            .unwrap_or(NormRect {
+                x0: 0.07,
+                y0: 0.06,
+                x1: 0.93,
+                y1: 0.94,
+            })
+    }
+
+    fn page_display_size(&self, page: usize) -> Vec2 {
+        let base = self.page_base_size(page);
+        if !self.crop_margins {
+            return base;
+        }
+        let c = self.effective_crop(page);
+        if self.rotation_quarters % 2 == 1 {
+            Vec2::new(base.x * c.height(), base.y * c.width())
+        } else {
+            Vec2::new(base.x * c.width(), base.y * c.height())
+        }
+    }
+
+    fn push_nav_history(&mut self) {
+        let cur = NavEntry {
+            page: self.current_page,
+            scroll_y: self.last_scroll_offset.y,
+        };
+        if self
+            .nav_back
+            .last()
+            .is_some_and(|e| e.page == cur.page && (e.scroll_y - cur.scroll_y).abs() < 40.0)
+        {
+            return;
+        }
+        self.nav_back.push(cur);
+        if self.nav_back.len() > 60 {
+            self.nav_back.remove(0);
+        }
+        self.nav_forward.clear();
+    }
+
+    fn jump_to_page_with_history(&mut self, page: usize) {
+        if page != self.current_page {
+            self.push_nav_history();
+        }
+        self.jump_to_page(page);
+    }
+
+    fn jump_to_target(&mut self, page: usize, y_norm: f32) {
+        let count = self.page_count();
+        if count == 0 {
+            return;
+        }
+        let clamped = page.min(count - 1);
+        self.current_page = clamped;
+        self.page_input = (clamped + 1).to_string();
+        self.pending_scroll_target = Some((clamped, y_norm.clamp(0.0, 1.0)));
+        self.pending_scroll_to_page = None;
+        self.pending_zoom_anchor = None;
+    }
+
+    fn jump_to_target_with_history(&mut self, page: usize, y_norm: f32) {
+        self.push_nav_history();
+        self.jump_to_target(page, y_norm);
+    }
+
+    /// Approximate normalized vertical position at the center of the current viewport on `current_page`.
+    fn current_view_center_y_norm(&self) -> f32 {
+        let cy = self.last_canvas_inner_rect.center().y;
+        if let Some((_, rect)) = self
+            .last_page_rects
+            .iter()
+            .find(|(p, _)| *p == self.current_page)
+            && rect.height() > 1.0
+        {
+            return ((cy - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        }
+        0.5
+    }
+
+    fn navigate_back(&mut self) -> bool {
+        let Some(prev) = self.nav_back.pop() else {
+            return false;
+        };
+        self.nav_forward.push(NavEntry {
+            page: self.current_page,
+            scroll_y: self.last_scroll_offset.y,
+        });
+        self.current_page = prev.page.min(self.page_count().saturating_sub(1));
+        self.page_input = (self.current_page + 1).to_string();
+        self.pending_scroll_offset = Some(Vec2::new(self.last_scroll_offset.x, prev.scroll_y));
+        self.pending_scroll_to_page = None;
+        self.pending_zoom_anchor = None;
+        true
+    }
+
+    fn navigate_forward(&mut self) -> bool {
+        let Some(next) = self.nav_forward.pop() else {
+            return false;
+        };
+        self.nav_back.push(NavEntry {
+            page: self.current_page,
+            scroll_y: self.last_scroll_offset.y,
+        });
+        self.current_page = next.page.min(self.page_count().saturating_sub(1));
+        self.page_input = (self.current_page + 1).to_string();
+        self.pending_scroll_offset = Some(Vec2::new(self.last_scroll_offset.x, next.scroll_y));
+        self.pending_scroll_to_page = None;
+        self.pending_zoom_anchor = None;
+        true
+    }
+
+    fn display_name(&self) -> &str {
+        self.meta
+            .as_ref()
+            .map(|m| m.display_name.as_str())
+            .unwrap_or(&self.pending_name)
+    }
+
+    fn page_count(&self) -> usize {
+        self.meta.as_ref().map_or(0, |m| m.page_sizes.len())
+    }
+
+    fn page_base_size(&self, page: usize) -> Vec2 {
+        let raw = self
+            .meta
+            .as_ref()
+            .and_then(|m| m.page_sizes.get(page))
+            .copied()
+            .unwrap_or([595.0, 842.0]);
+        if self.rotation_quarters % 2 == 1 {
+            Vec2::new(raw[1], raw[0])
+        } else {
+            Vec2::new(raw[0], raw[1])
+        }
+    }
+
+    fn page_raw_size(&self, page: usize) -> Vec2 {
+        let raw = self
+            .meta
+            .as_ref()
+            .and_then(|m| m.page_sizes.get(page))
+            .copied()
+            .unwrap_or([595.0, 842.0]);
+        Vec2::new(raw[0], raw[1])
+    }
+
+    /// True if any annotation in this document belongs in the right-margin callout column.
+    fn has_margin_annotations(&self) -> bool {
+        self.annotations.items.iter().any(|a| {
+            self.creating_comment_id != Some(a.id)
+                && (self.expanded_margin_anno_id == Some(a.id)
+                    || match &a.kind {
+                        AnnotationKind::FreeText { .. }
+                        | AnnotationKind::Signature { .. } => false,
+                        AnnotationKind::Note { content, .. } => {
+                            !content.trim().is_empty() || !a.tags.is_empty() || !a.images.is_empty()
+                        }
+                        _ => a.has_margin_content(),
+                    })
+        })
+    }
+
+    fn recompute_fit_zoom(&mut self, viewport: Vec2) {
+        if self.meta.is_none() || self.fit_mode == FitMode::Custom {
+            return;
+        }
+        let page_sz = self.page_display_size(self.current_page);
+        let spread_factor = match self.layout_mode {
+            PageLayoutMode::SingleContinuous => 1.0,
+            PageLayoutMode::TwoPageSpread => {
+                if self.page_count() >= 2 {
+                    2.0
+                } else {
+                    1.0
+                }
+            }
+        };
+        let gutter = if spread_factor > 1.5 { 14.0 } else { 0.0 };
+        let margin_ext_pt = if self.has_margin_annotations() {
+            MARGIN_EXT_PDF_PT
+        } else {
+            0.0
+        };
+        let total_row_pt = (page_sz.x * spread_factor + margin_ext_pt).max(1.0);
+        let avail_w = (viewport.x - 104.0 - gutter).max(200.0);
+        let avail_h = (viewport.y - 58.0).max(200.0);
+        let next = match self.fit_mode {
+            FitMode::FitWidth => avail_w / total_row_pt,
+            FitMode::FitPage => (avail_w / total_row_pt).min(avail_h / page_sz.y.max(1.0)),
+            FitMode::Custom => self.zoom,
+        };
+        self.zoom = next.clamp(MIN_ZOOM, MAX_ZOOM);
+    }
+
+    /// True sub-pixel cursor-anchored zoom (15% .. 2000%).
+    /// Captures the exact unclamped normalized coordinates on the nearest rendered page under the
+    /// cursor; `show_canvas` then resolves the exact scroll offset on the same layout pass so
+    /// the hovered glyph stays locked under the pointer with zero leftward drift or gap error.
+    fn zoom_around_point(&mut self, new_zoom: f32, cursor_screen_pos: Option<Pos2>) {
+        let old_zoom = self.zoom;
+        let clamped = new_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        if (clamped - old_zoom).abs() < 0.0005 {
+            return;
+        }
+
+        if self.pending_zoom_anchor.is_none() && !self.last_page_rects.is_empty() {
+            let inner = self.last_canvas_inner_rect;
+            let anchor_screen = cursor_screen_pos
+                .filter(|p| inner.contains(*p))
+                .unwrap_or_else(|| inner.center());
+            let cursor_in_view = anchor_screen - inner.min;
+
+            let mut best: Option<(usize, Rect, f32)> = None;
+            for &(pg, rect) in &self.last_page_rects {
+                let dx = (anchor_screen.x - rect.right())
+                    .max(rect.left() - anchor_screen.x)
+                    .max(0.0);
+                let dy = (anchor_screen.y - rect.bottom())
+                    .max(rect.top() - anchor_screen.y)
+                    .max(0.0);
+                let dist_sq = dx * dx + dy * dy;
+                if best.is_none_or(|(_, _, b)| dist_sq < b) {
+                    best = Some((pg, rect, dist_sq));
+                }
+            }
+            if let Some((page_idx, rect, _)) = best {
+                let norm_x = (anchor_screen.x - rect.left()) / rect.width().max(1.0);
+                let norm_y = (anchor_screen.y - rect.top()) / rect.height().max(1.0);
+                self.pending_zoom_anchor = Some(PendingZoomAnchor {
+                    page_idx,
+                    norm_x,
+                    norm_y,
+                    cursor_in_view,
+                });
+            }
+        }
+
+        self.fit_mode = FitMode::Custom;
+        self.zoom = clamped;
+    }
+
+    fn jump_to_page(&mut self, page: usize) {
+        let count = self.page_count();
+        if count == 0 {
+            return;
+        }
+        let clamped = page.min(count - 1);
+        self.current_page = clamped;
+        self.page_input = (clamped + 1).to_string();
+        self.pending_scroll_to_page = Some(clamped);
+        self.pending_scroll_target = None;
+        self.pending_zoom_anchor = None;
+    }
+
+    fn rebuild_search_hits(&mut self) {
+        let q = self.search_query.trim().to_lowercase();
+        self.last_searched_query = self.search_query.clone();
+        self.search_hits.clear();
+        if q.is_empty() {
+            self.current_hit = 0;
+            return;
+        }
+        let page_count = self.page_count();
+        for page in 0..page_count {
+            if let Some(pt) = self.page_texts.get(&page) {
+                for (snippet, rects) in pt.search(&q) {
+                    self.search_hits.push(SearchHit {
+                        page,
+                        snippet,
+                        rects,
+                    });
+                }
+            }
+        }
+        if self.current_hit >= self.search_hits.len() {
+            self.current_hit = 0;
+        }
+    }
+
+    /// Incrementally insert search matches for a single newly-extracted page in O(page_hits + log H)
+    /// without re-scanning already indexed pages (eliminates O(P^2) search cost during background indexing).
+    fn append_search_hits_for_page(&mut self, page: usize) {
+        let q = self.search_query.trim().to_lowercase();
+        if q.is_empty() {
+            return;
+        }
+        let Some(pt) = self.page_texts.get(&page) else {
+            return;
+        };
+        let new_hits: Vec<SearchHit> = pt
+            .search(&q)
+            .into_iter()
+            .map(|(snippet, rects)| SearchHit {
+                page,
+                snippet,
+                rects,
+            })
+            .collect();
+        if new_hits.is_empty() {
+            return;
+        }
+        // Remove any prior hits on this page (defensive) and insert sorted by page index
+        let prev_cur_page = self.search_hits.get(self.current_hit).map(|h| h.page);
+        let ins_pos = self.search_hits.partition_point(|h| h.page < page);
+        let mut end_pos = ins_pos;
+        while end_pos < self.search_hits.len() && self.search_hits[end_pos].page == page {
+            end_pos += 1;
+        }
+        let added = new_hits.len();
+        let removed = end_pos - ins_pos;
+        self.search_hits.splice(ins_pos..end_pos, new_hits);
+        if let Some(cp) = prev_cur_page
+            && page < cp
+        {
+            self.current_hit = self.current_hit.saturating_add(added).saturating_sub(removed);
+        }
+        if self.current_hit >= self.search_hits.len() {
+            self.current_hit = 0;
+        }
+    }
+
+    fn evict_old_textures(&mut self) {
+        const MAX_BASE_PAGES: usize = 20;
+        const MAX_BASE_BYTES: usize = 64 * 1024 * 1024;
+        let cur = self.current_page;
+
+        let mut base_bytes: usize = self
+            .page_textures
+            .values()
+            .map(|c| c.clean_rgba.len())
+            .sum();
+        if self.page_textures.len() > MAX_BASE_PAGES || base_bytes > MAX_BASE_BYTES {
+            let mut entries: Vec<(usize, u64, usize)> = self
+                .page_textures
+                .iter()
+                .map(|(&p, c)| (p, c.last_used_frame, c.clean_rgba.len()))
+                .collect();
+            entries.sort_by_key(|&(p, f, _)| (p == cur, f));
+            for (page, _, sz) in entries {
+                if self.page_textures.len() <= MAX_BASE_PAGES && base_bytes <= MAX_BASE_BYTES {
+                    break;
+                }
+                if page == cur && self.page_textures.len() <= 2 {
+                    break;
+                }
+                self.page_textures.remove(&page);
+                self.requested_base.remove(&page);
+                base_bytes = base_bytes.saturating_sub(sz);
+            }
+        }
+
+        const MAX_REGION_PAGES: usize = 8;
+        const MAX_REGION_BYTES: usize = 64 * 1024 * 1024;
+        let mut region_bytes: usize = self
+            .region_textures
+            .values()
+            .map(|c| c.clean_rgba.len())
+            .sum();
+        if self.region_textures.len() > MAX_REGION_PAGES || region_bytes > MAX_REGION_BYTES {
+            let mut entries: Vec<(usize, u64, usize)> = self
+                .region_textures
+                .iter()
+                .map(|(&p, c)| (p, c.last_used_frame, c.clean_rgba.len()))
+                .collect();
+            entries.sort_by_key(|&(p, f, _)| (p == cur, f));
+            for (page, _, sz) in entries {
+                if self.region_textures.len() <= MAX_REGION_PAGES
+                    && region_bytes <= MAX_REGION_BYTES
+                {
+                    break;
+                }
+                if page == cur && self.region_textures.len() <= 2 {
+                    break;
+                }
+                self.region_textures.remove(&page);
+                self.requested_regions.remove(&page);
+                region_bytes = region_bytes.saturating_sub(sz);
+            }
+        }
+
+        // Strict LRU caps on raw un-toned preview buffers (never clear the active page!)
+        const MAX_RAW_BASE: usize = 2;
+        if self.raw_base_pixels.len() > MAX_RAW_BASE {
+            let mut entries: Vec<(usize, u64)> = self
+                .raw_base_pixels
+                .iter()
+                .map(|(&p, &(_, _, _, f))| (p, f))
+                .collect();
+            entries.sort_by_key(|&(p, f)| (p == cur, f));
+            let drop_n = self.raw_base_pixels.len().saturating_sub(MAX_RAW_BASE);
+            for (page, _) in entries.into_iter().take(drop_n) {
+                self.raw_base_pixels.remove(&page);
+            }
+        }
+        const MAX_RAW_THUMBS: usize = 4;
+        if self.raw_thumb_pixels.len() > MAX_RAW_THUMBS {
+            let mut entries: Vec<(usize, u64)> = self
+                .raw_thumb_pixels
+                .iter()
+                .map(|(&p, &(_, _, _, f))| (p, f))
+                .collect();
+            entries.sort_by_key(|&(p, f)| (p == cur, f));
+            let drop_n = self.raw_thumb_pixels.len().saturating_sub(MAX_RAW_THUMBS);
+            for (page, _) in entries.into_iter().take(drop_n) {
+                self.raw_thumb_pixels.remove(&page);
+            }
+        }
+
+        // Strict LRU cap on page thumbnails so long 500+ page documents never leak GPU VRAM
+        const MAX_THUMB_TEXTURES: usize = 48;
+        if self.thumb_textures.len() > MAX_THUMB_TEXTURES {
+            let mut entries: Vec<(usize, u64)> = self
+                .thumb_textures
+                .iter()
+                .map(|(&p, &(_, f))| (p, f))
+                .collect();
+            entries.sort_by_key(|&(p, f)| (p == cur, f));
+            let drop_n = self.thumb_textures.len().saturating_sub(MAX_THUMB_TEXTURES);
+            for (page, _) in entries.into_iter().take(drop_n) {
+                self.thumb_textures.remove(&page);
+                self.requested_thumbs.remove(&page);
+            }
+        }
+    }
+
+    fn invalidate_page_textures(&mut self) {
+        self.page_textures.clear();
+        self.region_textures.clear();
+        self.requested_base.clear();
+        self.requested_regions.clear();
+    }
+
+    fn has_session_edits(&self) -> bool {
+        self.annotations.items != self.initial_annotations
+    }
+
+    fn save_bookmarks_silently(&mut self) {
+        self.initial_bookmarks = self.annotations.bookmarks.clone();
+        if let Some(path) = self.meta.as_ref().and_then(|m| m.path.as_ref()) {
+            let _ = self.annotations.save_for_pdf(path);
+        }
+        self.annotations.dirty = self.has_session_edits();
+    }
+
+    fn auto_save(&mut self, enabled: bool) {
+        self.annotations.dirty = self.has_session_edits();
+        if enabled
+            && let Some(path) = self.meta.as_ref().and_then(|m| m.path.as_ref())
+        {
+            let _ = self.annotations.save_for_pdf(path);
+        }
+    }
+
+    fn force_save(&mut self) {
+        if let Some(path) = self.meta.as_ref().and_then(|m| m.path.as_ref()) {
+            let _ = self.annotations.save_for_pdf(path);
+        }
+        self.initial_annotations = self.annotations.items.clone();
+        self.initial_bookmarks = self.annotations.bookmarks.clone();
+        self.annotations.dirty = false;
+    }
+
+    fn discard_session_edits(&mut self) {
+        let path = self.meta.as_ref().and_then(|m| m.path.clone());
+        let snapshot = self.initial_annotations.clone();
+        self.annotations.bookmarks = self.initial_bookmarks.clone();
+        self.annotations
+            .restore_items_and_persist(snapshot, path.as_deref());
+        self.annotations.dirty = false;
+    }
+}
+
+pub struct OpenPdfApp {
+    engine: PdfEngine,
+    settings: AppSettings,
+    next_doc_id: u64,
+    tabs: Vec<DocTab>,
+    active_tab: usize,
+    first_visible_tab: usize,
+    markup_open: bool,
+
+    // Chrome state
+    sidebar_open: bool,
+    sidebar_tab: SidebarTab,
+    sidebar_width: f32,
+    sidebar_resizing: bool,
+    sidebar_drag_collapsed: bool,
+    doc_nav_panel: Option<DocNavPanel>,
+    last_doc_nav_panel: DocNavPanel,
+    doc_nav_width: f32,
+    doc_nav_resizing: bool,
+    doc_nav_drag_collapsed: bool,
+    doc_find_open: bool,
+    doc_find_list_open: bool,
+    doc_find_rect: Rect,
+    global_search_open: bool,
+    global_search_query: String,
+    focus_global_search: bool,
+    footer_menu_open: bool,
+    footer_menu_trigger: Rect,
+    fullscreen_mode: bool,
+    fullscreen_bar_revealed: bool,
+    fullscreen_intro_until: f64,
+    library_sort: LibrarySortMode,
+    recent_sort_by_name: bool,
+    located_library_file: Option<(PathBuf, f64)>,
+    pending_scroll_to_located: bool,
+    library_search_open: bool,
+    library_search_query: String,
+    anno_search_open: bool,
+    pinned_section_collapsed: bool,
+    collections_section_collapsed: bool,
+    default_section_collapsed: bool,
+    default_section_expanded_full: bool,
+    collapsed_collections: HashSet<String>,
+    expanded_collections_full: HashSet<String>,
+    collection_dialog: Option<CollectionDialogState>,
+    editing_file_alias: Option<PathBuf>,
+    editing_file_alias_buf: String,
+    library_menu: Option<LibraryMenuKind>,
+    settings_open: bool,
+    settings_section: SettingsSection,
+    settings_pos: Option<Pos2>,
+    properties_open: bool,
+    toolbar_dropdown: Option<ToolbarDropdown>,
+    pending_close: Option<PendingClose>,
+    allow_window_close: bool,
+    always_on_top: bool,
+    /// First-time visual comparison modal: `Some((target_theme, selected_page_follows_theme))`
+    theme_sync_modal: Option<(AppTheme, bool)>,
+    /// Cached real-time rendered preview pair: `(doc_id, page_idx, orig_white_tex, night_invert_tex)`
+    theme_preview_cache: Option<(u64, usize, TextureHandle, TextureHandle)>,
+    /// Asynchronous Page-1 cover thumbnails for Recent Files on New Tab screen `(tex, last_used_frame)`.
+    recent_covers: HashMap<PathBuf, (TextureHandle, u64)>,
+    requested_recent_covers: HashSet<PathBuf>,
+    /// Single-instance IPC receiver for opening external PDF files in this window.
+    ipc_rx: Option<Receiver<Vec<PathBuf>>>,
+    /// Recently closed file paths for `Ctrl+Shift+T` restore.
+    closed_tabs_history: Vec<PathBuf>,
+    /// Optional same-window right split comparison pane.
+    split_pane: Option<SplitPaneState>,
+    /// Encrypted PDF password unlock dialog (for opening or merging encrypted PDFs).
+    password_prompt: Option<PasswordPrompt>,
+    /// Pending confirmation dialog before permanently deleting pages from a local PDF.
+    pending_delete_pages: Option<(u64, Vec<usize>)>,
+    /// Cross-platform GitHub Releases auto-updater controller.
+    updater: crate::updater::UpdateController,
+    /// Background file-operation completion channel (embed / export / page-organize off UI thread).
+    bg_file_op_tx: mpsc::Sender<BgFileOpResult>,
+    bg_file_op_rx: Receiver<BgFileOpResult>,
+    /// Active in-flight heavy disk operations keyed by `doc_id` -> status text (prevents concurrent writes).
+    busy_docs: HashMap<u64, String>,
+    /// Last timestamp we checked file modification times for auto hot-reload.
+    last_mtime_check: f64,
+
+    tool: ToolMode,
+    anno_color: AnnoColor,
+    stroke_width: f32,
+    focus_search_input: bool,
+    context_menu: Option<ContextMenuKind>,
+    context_submenu: Option<ContextSubmenu>,
+    last_viewport_size: Vec2,
+    frame_counter: u64,
+    toast_msg: Option<(String, f64, bool)>,
+    pending_toast: Option<String>,
+    /// Interactive hover & pinned citation / figure mini-PDF viewers.
+    next_link_preview_id: u64,
+    link_hover_preview: Option<link_preview::MiniPdfViewer>,
+    pinned_link_previews: Vec<link_preview::MiniPdfViewer>,
+    /// LRU-capped texture cache for pasted sticky-note PNG images (`filename -> (tex, [w, h], last_used_frame)`).
+    note_image_textures: HashMap<String, (TextureHandle, [usize; 2], u64)>,
+    /// Currently open lightbox filename when clicking an attached sticky-note image.
+    note_image_lightbox: Option<String>,
+    /// Full-canvas cross-document Sticky-Note Wall modal state + cached index.
+    note_wall_open: bool,
+    note_wall_query: String,
+    note_wall_color: Option<AnnoColor>,
+    note_wall_tag: Option<String>,
+    note_wall_cache: NoteWallCache,
+    /// Interactive editorial Excerpt Card export designer modal.
+    card_export_modal: Option<card_export_ui::CardExportModalState>,
+    /// Electronic signature studio modal & drawing pad state.
+    signature_modal_open: bool,
+    sig_pad_strokes: Vec<Vec<[f32; 2]>>,
+    sig_pad_redo: Vec<Vec<[f32; 2]>>,
+    sig_active_stroke: Vec<[f32; 2]>,
+    sig_replay_start: Option<f64>,
+    sig_ink_rgb: [u8; 3],
+    active_signature: Option<SavedSignature>,
+    /// Subtle, non-intrusive ambient visual cues (brief fading glow ring on destination buttons/rows).
+    doc_nav_cue_until: f64,
+    sidebar_cue_until: f64,
+    created_col_cue: Option<(String, f64)>,
+    /// Right-click context menu on a thumbnail in the Pages organizer panel: `(page_idx, screen_pos)`.
+    page_thumb_menu: Option<(usize, Pos2)>,
+
+    // Mouse / gesture navigation state
+    autoscroll_anchor: Option<Pos2>,
+    middle_press_origin: Option<Pos2>,
+    middle_is_dragging: bool,
+    blank_longpress: Option<(Pos2, f64)>,
+    longpress_panning: bool,
+    last_wheel_zoom_time: f64,
+    wheel_zoom_streak: f32,
+}
+
+impl OpenPdfApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, opts: LaunchOptions) -> Self {
+        Self::with_settings(&cc.egui_ctx, opts, AppSettings::load())
+    }
+
+    fn with_settings(ctx: &egui::Context, opts: LaunchOptions, mut settings: AppSettings) -> Self {
+        configure_fonts(ctx);
+        if let Some(lang) = opts.force_language {
+            settings.language = lang;
+        }
+        if let Some(t) = opts.force_theme {
+            settings.app_theme = t;
+            if settings.page_follows_theme {
+                settings.paper_tone = match t {
+                    AppTheme::Light => PaperTone::PureWhite,
+                    AppTheme::Dark => PaperTone::NightInvert,
+                };
+            }
+        }
+        if let Some(tone) = opts.force_paper_tone {
+            settings.paper_tone = tone;
+        }
+        apply_theme(ctx, settings.app_theme);
+
+        let initial_theme_modal = if opts.open_theme_prompt {
+            let next = match settings.app_theme {
+                AppTheme::Light => AppTheme::Dark,
+                AppTheme::Dark => AppTheme::Light,
+            };
+            Some((next, settings.page_follows_theme))
+        } else {
+            None
+        };
+        let ipc_rx = if opts.enable_ipc {
+            let (tx, rx) = mpsc::channel();
+            spawn_ipc_listener(tx, ctx.clone());
+            Some(rx)
+        } else {
+            None
+        };
+        let _ = opts.open_bookmarks;
+        let engine = PdfEngine::spawn(ctx.clone());
+        let (bg_file_op_tx, bg_file_op_rx) = mpsc::channel();
+        let has_initial_files = !opts.initial_files.is_empty() || opts.demo_mode;
+        let (init_sidebar_open, init_sidebar_tab, init_doc_nav, init_doc_find) =
+            match opts.open_sidebar_tab {
+                Some(SidebarTab::Pages) => (false, SidebarTab::Library, Some(DocNavPanel::Pages), false),
+                Some(SidebarTab::Outline) => (false, SidebarTab::Library, Some(DocNavPanel::Outline), false),
+                Some(SidebarTab::Bookmarks) => (false, SidebarTab::Library, Some(DocNavPanel::Bookmarks), false),
+                Some(SidebarTab::Annotations) => (false, SidebarTab::Library, Some(DocNavPanel::Annotations), false),
+                Some(SidebarTab::Search) => (false, SidebarTab::Library, None, true),
+                Some(SidebarTab::Recent) => (true, SidebarTab::Recent, None, false),
+                Some(SidebarTab::Library) => (true, SidebarTab::Library, None, false),
+                Some(SidebarTab::NoteWall) => (true, SidebarTab::NoteWall, None, false),
+                None => (
+                    !has_initial_files,
+                    SidebarTab::Library,
+                    None,
+                    false,
+                ),
+            };
+        let mut app = Self {
+            engine,
+            next_doc_id: 1,
+            tabs: Vec::new(),
+            active_tab: 0,
+            first_visible_tab: 0,
+            markup_open: opts.open_markup_bar,
+            sidebar_open: init_sidebar_open,
+            sidebar_tab: init_sidebar_tab,
+            sidebar_width: SIDEBAR_WIDTH,
+            sidebar_resizing: false,
+            sidebar_drag_collapsed: false,
+            doc_nav_panel: init_doc_nav,
+            last_doc_nav_panel: init_doc_nav.unwrap_or(DocNavPanel::Pages),
+            doc_nav_width: 264.0,
+            doc_nav_resizing: false,
+            doc_nav_drag_collapsed: false,
+            doc_find_open: init_doc_find,
+            doc_find_list_open: false,
+            doc_find_rect: Rect::NOTHING,
+            global_search_open: false,
+            global_search_query: String::new(),
+            focus_global_search: false,
+            footer_menu_open: false,
+            footer_menu_trigger: Rect::NOTHING,
+            fullscreen_mode: false,
+            fullscreen_bar_revealed: false,
+            fullscreen_intro_until: -10.0,
+            library_sort: LibrarySortMode::Default,
+            recent_sort_by_name: false,
+            located_library_file: None,
+            pending_scroll_to_located: false,
+            library_search_open: false,
+            library_search_query: String::new(),
+            anno_search_open: false,
+            pinned_section_collapsed: false,
+            collections_section_collapsed: false,
+            default_section_collapsed: false,
+            default_section_expanded_full: false,
+            collapsed_collections: HashSet::new(),
+            expanded_collections_full: HashSet::new(),
+            collection_dialog: if opts.open_collection_dialog {
+                Some(CollectionDialogState::new_create(None))
+            } else {
+                None
+            },
+            editing_file_alias: None,
+            editing_file_alias_buf: String::new(),
+            library_menu: None,
+            settings_open: opts.open_settings,
+            settings_section: opts.initial_settings_section.unwrap_or(SettingsSection::Reading),
+            settings_pos: None,
+            properties_open: false,
+            toolbar_dropdown: None,
+            pending_close: None,
+            allow_window_close: false,
+            always_on_top: false,
+            theme_sync_modal: initial_theme_modal,
+            theme_preview_cache: None,
+            recent_covers: HashMap::new(),
+            requested_recent_covers: HashSet::new(),
+            ipc_rx,
+            closed_tabs_history: Vec::new(),
+            split_pane: None,
+            password_prompt: None,
+            pending_delete_pages: None,
+            updater: crate::updater::UpdateController::default(),
+            bg_file_op_tx,
+            bg_file_op_rx,
+            busy_docs: HashMap::new(),
+            last_mtime_check: 0.0,
+            tool: ToolMode::Select,
+            anno_color: settings.default_anno_color,
+            stroke_width: settings.default_stroke_width,
+            focus_search_input: false,
+            context_menu: None,
+            context_submenu: None,
+            last_viewport_size: Vec2::new(1000.0, 740.0),
+            frame_counter: 0,
+            toast_msg: None,
+            pending_toast: None,
+            next_link_preview_id: 1,
+            link_hover_preview: None,
+            pinned_link_previews: Vec::new(),
+            note_image_textures: HashMap::new(),
+            note_image_lightbox: None,
+            note_wall_open: false,
+            note_wall_query: String::new(),
+            note_wall_color: None,
+            note_wall_tag: None,
+            note_wall_cache: NoteWallCache {
+                dirty: true,
+                ..NoteWallCache::default()
+            },
+            card_export_modal: None,
+            signature_modal_open: false,
+            sig_pad_strokes: Vec::new(),
+            sig_pad_redo: Vec::new(),
+            sig_active_stroke: Vec::new(),
+            sig_replay_start: None,
+            sig_ink_rgb: [20, 20, 20],
+            active_signature: None,
+            doc_nav_cue_until: -10.0,
+            sidebar_cue_until: -10.0,
+            created_col_cue: None,
+            page_thumb_menu: None,
+            autoscroll_anchor: None,
+            middle_press_origin: None,
+            middle_is_dragging: false,
+            blank_longpress: None,
+            longpress_panning: false,
+            last_wheel_zoom_time: -10.0,
+            wheel_zoom_streak: 0.0,
+            settings,
+        };
+
+        for path in opts.initial_files {
+            app.open_file_path(path);
+        }
+        if let Some(pg) = opts.initial_page
+            && let Some(tab) = app.current_tab_mut()
+            && !tab.is_blank
+        {
+            tab.pending_scroll_to_page = Some(pg);
+        }
+        if opts.demo_mode && app.tabs.is_empty() {
+            app.open_demo_tabs();
+        }
+        // Phase 1: Automatically restore previous reading session (tabs, page, zoom, scroll, split)
+        // when launching the app normally without explicit CLI files/modals.
+        if app.tabs.is_empty()
+            && app.settings.restore_last_session
+            && !opts.open_settings
+            && !opts.open_collection_dialog
+            && !opts.open_theme_prompt
+            && let Some(sess) = app.settings.last_session.clone()
+        {
+            app.restore_saved_session(&sess);
+        }
+        if app.tabs.is_empty() {
+            app.open_blank_tab();
+        }
+        if opts.open_split && !app.tabs.is_empty() {
+            let right_idx = if app.tabs.len() >= 2 { 0 } else { app.active_tab };
+            app.split_pane = Some(SplitPaneState::new(right_idx, 0, Some(0)));
+        }
+        #[cfg(not(test))]
+        if app.settings.auto_check_updates
+            && opts.enable_ipc
+            && !opts.demo_mode
+            && !opts.open_settings
+            && !opts.open_collection_dialog
+            && !opts.open_theme_prompt
+        {
+            app.updater.start_check(ctx, false);
+        }
+        app
+    }
+
+    pub(super) fn has_blocking_overlay(&self) -> bool {
+        self.global_search_open
+            || self.footer_menu_open
+            || self.settings_open
+            || self.properties_open
+            || self.note_wall_open
+            || self.signature_modal_open
+            || self.card_export_modal.is_some()
+            || self.note_image_lightbox.is_some()
+            || self.pending_close.is_some()
+            || self.pending_delete_pages.is_some()
+            || self.toolbar_dropdown.is_some()
+            || self.context_menu.is_some()
+            || self.library_menu.is_some()
+            || self.collection_dialog.is_some()
+            || self.theme_sync_modal.is_some()
+            || self.password_prompt.is_some()
+            || self.page_thumb_menu.is_some()
+            || self.updater.modal_open
+    }
+
+    fn lang(&self) -> ResolvedLang {
+        self.settings.language.resolve()
+    }
+
+    fn tr(&self) -> &'static Strings {
+        strings(self.lang())
+    }
+
+    /// Collect autocomplete tag candidates from the current document and all open tabs,
+    /// ranked by exact prefix match -> substring match -> usage frequency, excluding already-attached tags.
+    fn collect_tag_suggestions(&self, current_tags: &[String], query: &str) -> Vec<String> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for (ti, tab) in self.tabs.iter().enumerate() {
+            let weight = if ti == self.active_tab { 3 } else { 1 };
+            for anno in &tab.annotations.items {
+                for tag in &anno.tags {
+                    let clean = tag.trim().trim_start_matches('#');
+                    if !clean.is_empty() {
+                        *counts.entry(clean.to_owned()).or_insert(0) += weight;
+                    }
+                }
+            }
+        }
+        let q = query.trim().trim_start_matches('#').to_lowercase();
+        let mut candidates: Vec<(u8, usize, String)> = counts
+            .into_iter()
+            .filter(|(tag, _)| !current_tags.iter().any(|c| c.eq_ignore_ascii_case(tag)))
+            .filter_map(|(tag, freq)| {
+                let lower = tag.to_lowercase();
+                if q.is_empty() {
+                    Some((1u8, freq, tag))
+                } else if lower.starts_with(&q) {
+                    Some((0u8, freq, tag))
+                } else if lower.contains(&q) {
+                    Some((1u8, freq, tag))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.to_lowercase().cmp(&b.2.to_lowercase()))
+        });
+        candidates.into_iter().take(6).map(|(_, _, t)| t).collect()
+    }
+
+    fn format_load_error(&self, raw: &str) -> String {
+        let t = self.tr();
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        if raw == "ENCRYPTED_MEMORY" {
+            t.err_encrypted_needs_pw.to_owned()
+        } else if let Some(rest) = raw.strip_prefix("IO_ERROR: ") {
+            if is_en {
+                format!("Unable to read file: {rest}")
+            } else {
+                format!("无法读取文件：{rest}")
+            }
+        } else if let Some(rest) = raw.strip_prefix("PARSE_ERROR: ") {
+            format!("{} ({rest})", t.err_pdf_corrupt_hint)
+        } else {
+            raw.to_owned()
+        }
+    }
+
+    fn palette(&self) -> ThemePalette {
+        ThemePalette::for_theme(self.settings.app_theme)
+    }
+
+    fn current_tab(&self) -> Option<&DocTab> {
+        self.tabs.get(self.active_tab)
+    }
+
+    fn current_tab_mut(&mut self) -> Option<&mut DocTab> {
+        self.tabs.get_mut(self.active_tab)
+    }
+
+    fn show_toast(&mut self, ctx: &egui::Context, msg: impl Into<String>) {
+        let now = ctx.input(|i| i.time);
+        self.toast_msg = Some((msg.into(), now + 2.2, false));
+    }
+
+    fn show_centered_toast(&mut self, ctx: &egui::Context, msg: impl Into<String>) {
+        let now = ctx.input(|i| i.time);
+        self.toast_msg = Some((msg.into(), now + 2.8, true));
+    }
+
+    fn toggle_theme_action(&mut self, ctx: &egui::Context) {
+        let target = match self.settings.app_theme {
+            AppTheme::Light => AppTheme::Dark,
+            AppTheme::Dark => AppTheme::Light,
+        };
+        if !self.settings.theme_sync_prompted {
+            self.theme_sync_modal = Some((target, self.settings.page_follows_theme));
+        } else {
+            self.apply_theme_switch(ctx, target);
+        }
+    }
+
+    fn apply_theme_switch(&mut self, ctx: &egui::Context, target: AppTheme) {
+        self.settings.app_theme = target;
+        apply_theme(ctx, target);
+        if self.settings.page_follows_theme {
+            let new_tone = match target {
+                AppTheme::Light => PaperTone::PureWhite,
+                AppTheme::Dark => PaperTone::NightInvert,
+            };
+            if self.settings.paper_tone != new_tone {
+                self.settings.paper_tone = new_tone;
+                for tab in &mut self.tabs {
+                    tab.invalidate_page_textures();
+                }
+                if let Some(sp) = &mut self.split_pane {
+                    sp.invalidate_regions();
+                }
+            }
+        }
+        self.settings.save();
+    }
+
+    fn toggle_always_on_top(&mut self, ctx: &egui::Context) {
+        self.always_on_top = !self.always_on_top;
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if self.always_on_top {
+            WindowLevel::AlwaysOnTop
+        } else {
+            WindowLevel::Normal
+        }));
+    }
+
+    fn is_immersive_fullscreen(&self, ctx: &egui::Context) -> bool {
+        self.fullscreen_mode || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+    }
+
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        let next = !self.is_immersive_fullscreen(ctx);
+        let now = ctx.input(|i| i.time);
+        self.fullscreen_mode = next;
+        // Show the top toolbar initially upon entering fullscreen, then smoothly slide it upward away.
+        self.fullscreen_bar_revealed = next;
+        self.fullscreen_intro_until = if next { now + 1.6 } else { -10.0 };
+        self.footer_menu_open = false;
+        self.toolbar_dropdown = None;
+        self.library_menu = None;
+        if next {
+            // Seed animation to 1.0 immediately so the bar appears visible and then glides upward out.
+            let _ = ctx.animate_bool_with_time(Id::new("fs_top_bar_anim"), true, 0.0);
+            ctx.request_repaint();
+            let msg = self.tr().toast_fullscreen_entered;
+            self.show_centered_toast(ctx, msg);
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(next));
+    }
+
+    fn open_files_dialog(&mut self) {
+        let filter = self.tr().pdf_filter_name;
+        if let Some(paths) = rfd::FileDialog::new()
+            .add_filter(filter, &["pdf"])
+            .pick_files()
+        {
+            for path in paths {
+                self.open_file_path(path);
+            }
+        }
+    }
+
+    fn open_blank_tab(&mut self) {
+        let doc_id = self.next_doc_id;
+        self.next_doc_id += 1;
+        let mut tab = DocTab::new(doc_id, self.tr().new_tab.to_owned(), &self.settings);
+        tab.is_blank = true;
+        self.tabs.push(tab);
+        self.switch_to_tab(self.tabs.len() - 1);
+    }
+
+    fn open_file_path(&mut self, path: PathBuf) {
+        if let Some(existing_idx) = self.tabs.iter().position(|t| {
+            t.meta
+                .as_ref()
+                .and_then(|m| m.path.as_ref())
+                .is_some_and(|p| p == &path)
+        }) {
+            self.footer_menu_open = false;
+            self.switch_to_tab(existing_idx);
+            return;
+        }
+
+        let display_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "document.pdf".to_owned());
+        let doc_id = self.next_doc_id;
+        self.next_doc_id += 1;
+
+        let mut tab = DocTab::new(doc_id, display_name, &self.settings);
+        tab.annotations = AnnotationStore::load_for_pdf(&path);
+        if tab.annotations.recovered_from_fingerprint > 0 {
+            let n = tab.annotations.recovered_from_fingerprint;
+            tab.annotations.recovered_from_fingerprint = 0;
+            let msg = if self.lang() == ResolvedLang::EnUs {
+                format!("Automatically recovered {n} annotations for this document")
+            } else {
+                format!("已自动找回该文档的 {n} 条批注")
+            };
+            self.pending_toast = Some(msg);
+        }
+        tab.initial_annotations = tab.annotations.items.clone();
+        tab.initial_bookmarks = tab.annotations.bookmarks.clone();
+        tab.file_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+
+        let saved_pw = self.settings.saved_password_for(&path);
+        if let Some(ref pw) = saved_pw {
+            tab.password = Some(pw.clone());
+            tab.used_saved_password = true;
+        }
+
+        // Respect the user's current left sidebar state — never force-close or force-open it!
+        self.footer_menu_open = false;
+        if self.tabs.get(self.active_tab).is_some_and(|t| t.is_blank) {
+            self.tabs[self.active_tab] = tab;
+            if !self.sidebar_open && self.settings.open_sidebar_by_default {
+                self.doc_nav_panel = Some(DocNavPanel::Pages);
+            }
+        } else {
+            self.tabs.push(tab);
+            self.switch_to_tab(self.tabs.len() - 1);
+        }
+        self.settings.record_recent(path.clone());
+        if self.settings.restore_last_session {
+            self.settings.last_session = self.capture_saved_session();
+            self.settings.save();
+        }
+        self.engine.send(EngineCommand::LoadFile {
+            doc_id,
+            path,
+            password: saved_pw,
+        });
+    }
+
+    fn reopen_closed_tab(&mut self, ctx: &egui::Context) {
+        while let Some(path) = self.closed_tabs_history.pop() {
+            if path.exists() {
+                self.open_file_path(path);
+                return;
+            }
+        }
+        let msg = self.tr().no_closed_tabs;
+        self.show_toast(ctx, msg);
+    }
+
+    fn toggle_split_view(&mut self, ctx: &egui::Context) {
+        if self.split_pane.is_some() {
+            self.split_pane = None;
+            return;
+        }
+        if self.current_tab().is_none_or(|t| t.meta.is_none()) {
+            let msg = if self.lang() == ResolvedLang::EnUs {
+                "Open a PDF document before enabling split view"
+            } else {
+                "请先打开 PDF 文档再开启分屏"
+            };
+            self.show_toast(ctx, msg);
+            return;
+        }
+        let target_idx = self
+            .tabs
+            .iter()
+            .enumerate()
+            .find(|(i, t)| *i != self.active_tab && t.meta.is_some())
+            .map(|(i, _)| i)
+            .unwrap_or(self.active_tab);
+        let cur_page = self.tabs[target_idx].current_page;
+        self.split_pane = Some(SplitPaneState::new(target_idx, cur_page, Some(cur_page)));
+    }
+
+    fn restore_saved_session(&mut self, sess: &SavedSession) {
+        for st in &sess.tabs {
+            if !st.path.exists() {
+                continue;
+            }
+            let display_name = st
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "document.pdf".to_owned());
+            let doc_id = self.next_doc_id;
+            self.next_doc_id += 1;
+
+            let mut tab = DocTab::new(doc_id, display_name, &self.settings);
+            tab.annotations = AnnotationStore::load_for_pdf(&st.path);
+            tab.initial_annotations = tab.annotations.items.clone();
+            tab.initial_bookmarks = tab.annotations.bookmarks.clone();
+            tab.file_mtime = std::fs::metadata(&st.path).and_then(|m| m.modified()).ok();
+            tab.fit_mode = match st.fit_mode {
+                SavedFitMode::FitWidth => FitMode::FitWidth,
+                SavedFitMode::FitPage => FitMode::FitPage,
+                SavedFitMode::Custom => FitMode::Custom,
+            };
+            tab.zoom = st.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+            tab.layout_mode = st.layout_mode;
+            tab.crop_margins = st.crop_margins;
+            tab.rotation_quarters = st.rotation_quarters % 4;
+            tab.preserve_on_reload = Some((st.page, Vec2::new(0.0, st.scroll_y.max(0.0))));
+            let saved_pw = self.settings.saved_password_for(&st.path);
+            if let Some(ref pw) = saved_pw {
+                tab.password = Some(pw.clone());
+                tab.used_saved_password = true;
+            }
+            self.tabs.push(tab);
+            self.engine.send(EngineCommand::LoadFile {
+                doc_id,
+                path: st.path.clone(),
+                password: saved_pw,
+            });
+        }
+        if !self.tabs.is_empty() {
+            self.active_tab = sess.active_tab.min(self.tabs.len() - 1);
+            if let Some(sp) = sess.split_tab
+                && sp < self.tabs.len()
+            {
+                let pg = sess.tabs.get(sp).map_or(0, |t| t.page);
+                self.split_pane = Some(SplitPaneState::new(sp, pg, Some(pg)));
+            }
+        }
+    }
+
+    fn capture_saved_session(&self) -> Option<SavedSession> {
+        let mut saved_tabs = Vec::new();
+        let mut orig_to_saved: Vec<Option<usize>> = Vec::with_capacity(self.tabs.len());
+        for tab in &self.tabs {
+            let path = tab.meta.as_ref().and_then(|m| m.path.clone());
+            if let Some(path) = path
+                && !tab.is_blank
+                && path.exists()
+            {
+                let idx = saved_tabs.len();
+                saved_tabs.push(SavedSessionTab {
+                    path,
+                    page: tab.current_page,
+                    zoom: tab.zoom,
+                    fit_mode: match tab.fit_mode {
+                        FitMode::FitWidth => SavedFitMode::FitWidth,
+                        FitMode::FitPage => SavedFitMode::FitPage,
+                        FitMode::Custom => SavedFitMode::Custom,
+                    },
+                    scroll_y: tab.last_scroll_offset.y,
+                    layout_mode: tab.layout_mode,
+                    crop_margins: tab.crop_margins,
+                    rotation_quarters: tab.rotation_quarters,
+                });
+                orig_to_saved.push(Some(idx));
+            } else {
+                orig_to_saved.push(None);
+            }
+        }
+        if saved_tabs.is_empty() {
+            return None;
+        }
+        let active_tab = orig_to_saved
+            .get(self.active_tab)
+            .and_then(|&o| o)
+            .unwrap_or(0);
+        let split_tab = self
+            .split_pane
+            .as_ref()
+            .and_then(|sp| orig_to_saved.get(sp.tab_idx).and_then(|&o| o));
+        Some(SavedSession {
+            tabs: saved_tabs,
+            active_tab,
+            split_tab,
+        })
+    }
+
+    pub(super) fn cancel_password_prompt(&mut self) {
+        if let Some(p) = self.password_prompt.take()
+            && let PasswordPurpose::OpenDoc { doc_id, .. } = p.purpose
+            && let Some(idx) = self.tabs.iter().position(|t| t.doc_id == doc_id)
+            && self.tabs[idx].meta.is_none()
+        {
+            self.close_tab_now(idx, false);
+        }
+    }
+
+    pub(super) fn submit_password_prompt(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.password_prompt.take() else {
+            return;
+        };
+        match p.purpose {
+            PasswordPurpose::OpenDoc { doc_id, path } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.doc_id == doc_id) {
+                    tab.password = Some(p.input.clone());
+                    tab.used_saved_password = false;
+                    tab.pending_remember_password = p.remember;
+                }
+                self.engine.send(EngineCommand::LoadFile {
+                    doc_id,
+                    path,
+                    password: Some(p.input),
+                });
+            }
+            PasswordPurpose::MergePdf {
+                doc_id,
+                after_page,
+                other_path,
+                other_bytes,
+            } => {
+                self.continue_merge_pdf_with_password(
+                    ctx,
+                    doc_id,
+                    after_page,
+                    other_path,
+                    other_bytes,
+                    Some(p.input),
+                    p.remember,
+                    false,
+                );
+            }
+        }
+    }
+
+    fn is_doc_busy(&self, doc_id: u64) -> bool {
+        self.busy_docs.contains_key(&doc_id)
+    }
+
+    fn toast_doc_busy(&mut self, ctx: &egui::Context) {
+        let msg = if self.lang() == ResolvedLang::EnUs {
+            "Another file operation is in progress for this document"
+        } else {
+            "当前文档正在处理文件写入，请稍候"
+        };
+        self.show_toast(ctx, msg);
+    }
+
+    fn embed_annotations_in_current_pdf(&mut self, ctx: &egui::Context) {
+        let t = self.tr();
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        let doc_id = tab.doc_id;
+        if self.is_doc_busy(doc_id) {
+            self.toast_doc_busy(ctx);
+            return;
+        }
+        let Some(src_path) = tab.meta.as_ref().and_then(|m| m.path.clone()) else {
+            self.show_toast(ctx, t.toast_export_pdf_local_only);
+            return;
+        };
+        if tab.annotations.items.is_empty() && tab.annotations.dismissed_native_objs.is_empty() {
+            self.show_toast(ctx, t.toast_export_md_empty);
+            return;
+        }
+        let annos = tab.annotations.items.clone();
+        let dismissed = tab.annotations.dismissed_native_objs.clone();
+        let password = tab.password.clone();
+
+        // Detach worker so the background I/O thread releases the Windows mmap handle without stalling UI
+        let stop_handle: Option<DocWorkerStopHandle> = self.engine.take_doc_worker(doc_id);
+        let status = if is_en {
+            "Embedding annotations into PDF…".to_owned()
+        } else {
+            "正在将标注写入 PDF…".to_owned()
+        };
+        self.busy_docs.insert(doc_id, status);
+        let tx = self.bg_file_op_tx.clone();
+        let repaint = ctx.clone();
+        std::thread::Builder::new()
+            .name(format!("openpdf-embed-{doc_id}"))
+            .spawn(move || {
+                if let Some(h) = stop_handle {
+                    h.stop_and_wait();
+                }
+                let res = write_annotations_in_place(
+                    &src_path,
+                    &annos,
+                    &dismissed,
+                    password.as_deref(),
+                );
+                let _ = tx.send(BgFileOpResult::EmbedDone {
+                    doc_id,
+                    src_path,
+                    password,
+                    res,
+                });
+                repaint.request_repaint();
+            })
+            .ok();
+    }
+
+    fn ensure_note_image_texture(
+        &mut self,
+        ctx: &egui::Context,
+        pdf_path: Option<&std::path::Path>,
+        filename: &str,
+    ) -> Option<(TextureHandle, [usize; 2])> {
+        let fc = self.frame_counter;
+        if let Some(hit) = self.note_image_textures.get_mut(filename) {
+            hit.2 = fc;
+            return Some((hit.0.clone(), hit.1));
+        }
+        let path = resolve_note_image_path(pdf_path, filename)?;
+        let (w, h, rgba) = load_png_as_rgba(&path).ok()?;
+        let img = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+        let tex = ctx.load_texture(format!("note_img_{filename}"), img, TextureOptions::LINEAR);
+        self.note_image_textures
+            .insert(filename.to_owned(), (tex.clone(), [w, h], fc));
+        const MAX_NOTE_IMAGES: usize = 32;
+        if self.note_image_textures.len() > MAX_NOTE_IMAGES {
+            let mut lru: Vec<(String, u64)> = self
+                .note_image_textures
+                .iter()
+                .map(|(k, v)| (k.clone(), v.2))
+                .collect();
+            lru.sort_by_key(|&(_, f)| f);
+            let drop_n = self.note_image_textures.len().saturating_sub(MAX_NOTE_IMAGES);
+            for (k, _) in lru.into_iter().take(drop_n) {
+                if k != filename {
+                    self.note_image_textures.remove(&k);
+                }
+            }
+        }
+        Some((tex, [w, h]))
+    }
+
+    fn show_note_image_lightbox(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        let Some(filename) = self.note_image_lightbox.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.note_image_lightbox = None;
+            return;
+        }
+        let pdf_path = self
+            .current_tab()
+            .and_then(|t| t.meta.as_ref())
+            .and_then(|m| m.path.clone());
+        let Some((tex, [iw, ih])) =
+            self.ensure_note_image_texture(ctx, pdf_path.as_deref(), &filename)
+        else {
+            self.note_image_lightbox = None;
+            return;
+        };
+        let screen = ctx.content_rect();
+        egui::Area::new(Id::new("note_img_lightbox_bg"))
+            .order(Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(r, CornerRadius::ZERO, pal.modal_backdrop);
+                if resp.clicked() {
+                    self.note_image_lightbox = None;
+                }
+            });
+
+        let max_w = (screen.width() * 0.78).max(240.0);
+        let max_h = (screen.height() * 0.78).max(180.0);
+        let scale = (max_w / (iw.max(1) as f32))
+            .min(max_h / (ih.max(1) as f32))
+            .min(2.0);
+        let disp_w = (iw as f32 * scale).round();
+        let disp_h = (ih as f32 * scale).round();
+        let card_size = Vec2::new(disp_w + 24.0, disp_h + 24.0);
+        let pos = Pos2::new(
+            (screen.center().x - card_size.x * 0.5).round(),
+            (screen.center().y - card_size.y * 0.5).round(),
+        );
+        egui::Area::new(Id::new("note_img_lightbox_card"))
+            .order(Order::Tooltip)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(pal.bg_popover)
+                    .corner_radius(MODAL_RADIUS)
+                    .stroke(Stroke::new(0.75, pal.line_hair))
+                    .shadow(pal.popover_shadow)
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        let (ir, resp) =
+                            ui.allocate_exact_size(Vec2::new(disp_w, disp_h), Sense::click());
+                        ui.painter().image(
+                            tex.id(),
+                            ir,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        if resp.clicked() {
+                            self.note_image_lightbox = None;
+                        }
+                    });
+            });
+    }
+
+    /// Reorganize pages of the currently active local PDF in-place (delete / reorder / merge)
+    /// asynchronously off the UI thread, remapping annotations & bookmarks cleanly and resetting
+    /// all page-indexed caches on completion.
+    pub(super) fn apply_page_plan_in_place(
+        &mut self,
+        ctx: &egui::Context,
+        extra_pdf: Option<(Vec<u8>, Option<String>)>,
+        plan: Vec<PageSpec>,
+        old_to_new: Vec<Option<usize>>,
+        ok_toast: String,
+    ) {
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        let doc_id = tab.doc_id;
+        if self.is_doc_busy(doc_id) {
+            self.toast_doc_busy(ctx);
+            return;
+        }
+        let Some(src_path) = tab.meta.as_ref().and_then(|m| m.path.clone()) else {
+            self.show_toast(ctx, self.tr().toast_export_pdf_local_only);
+            return;
+        };
+        let password = tab.password.clone();
+        let plan_len = plan.len();
+        let stop_handle = self.engine.take_doc_worker(doc_id);
+        let status = if is_en {
+            "Updating PDF pages…".to_owned()
+        } else {
+            "正在更新 PDF 页面…".to_owned()
+        };
+        self.busy_docs.insert(doc_id, status);
+        let tx = self.bg_file_op_tx.clone();
+        let repaint = ctx.clone();
+        std::thread::Builder::new()
+            .name(format!("openpdf-org-{doc_id}"))
+            .spawn(move || {
+                if let Some(h) = stop_handle {
+                    h.stop_and_wait();
+                }
+                let res = (|| -> Result<(), String> {
+                    let orig_bytes = std::fs::read(&src_path).map_err(|e| {
+                        if is_en {
+                            format!("Failed to read source PDF: {e}")
+                        } else {
+                            format!("读取当前 PDF 失败: {e}")
+                        }
+                    })?;
+                    let mut sources: Vec<(&[u8], Option<&str>)> =
+                        vec![(&orig_bytes, password.as_deref())];
+                    if let Some((ref eb, ref epw)) = extra_pdf {
+                        sources.push((eb.as_slice(), epw.as_deref()));
+                    }
+                    let out_bytes = build_organized_pdf(&sources, &plan)?;
+                    write_pdf_bytes_atomic(&src_path, &out_bytes)
+                })();
+                let _ = tx.send(BgFileOpResult::OrganizeInPlaceDone {
+                    doc_id,
+                    src_path,
+                    password,
+                    plan_len,
+                    old_to_new,
+                    ok_toast,
+                    res,
+                });
+                repaint.request_repaint();
+            })
+            .ok();
+    }
+
+    pub(super) fn request_delete_pages(&mut self, ctx: &egui::Context, pages_to_delete: &[usize]) {
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let Some((doc_id, total)) = self.current_tab().map(|t| (t.doc_id, t.page_count())) else {
+            return;
+        };
+        if self.is_doc_busy(doc_id) {
+            self.toast_doc_busy(ctx);
+            return;
+        }
+        let mut sorted: Vec<usize> = pages_to_delete
+            .iter()
+            .copied()
+            .filter(|&p| p < total)
+            .collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if sorted.is_empty() || sorted.len() >= total {
+            self.show_toast(
+                ctx,
+                if is_en {
+                    "At least 1 page must remain"
+                } else {
+                    "至少需要保留 1 页"
+                },
+            );
+            return;
+        }
+        self.pending_delete_pages = Some((doc_id, sorted));
+    }
+
+    pub(super) fn organize_delete_pages(&mut self, ctx: &egui::Context, pages_to_delete: &[usize]) {
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let Some(total) = self.current_tab().map(|t| t.page_count()) else {
+            return;
+        };
+        let del_set: HashSet<usize> = pages_to_delete.iter().copied().collect();
+        if del_set.is_empty() || del_set.len() >= total {
+            self.show_toast(
+                ctx,
+                if is_en {
+                    "At least 1 page must remain"
+                } else {
+                    "至少需要保留 1 页"
+                },
+            );
+            return;
+        }
+        let mut plan = Vec::with_capacity(total - del_set.len());
+        let mut map = vec![None; total];
+        for p in 0..total {
+            if !del_set.contains(&p) {
+                map[p] = Some(plan.len());
+                plan.push(PageSpec {
+                    doc_idx: 0,
+                    page_idx: p,
+                });
+            }
+        }
+        let msg = if is_en {
+            format!("Deleted {} page(s)", del_set.len())
+        } else {
+            format!("已删除 {} 页", del_set.len())
+        };
+        self.apply_page_plan_in_place(ctx, None, plan, map, msg);
+    }
+
+    pub(super) fn organize_move_page(&mut self, ctx: &egui::Context, page: usize, delta: isize) {
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let Some(total) = self.current_tab().map(|t| t.page_count()) else {
+            return;
+        };
+        let target = page as isize + delta;
+        if target < 0 || target as usize >= total {
+            return;
+        }
+        let target = target as usize;
+        let mut order: Vec<usize> = (0..total).collect();
+        order.swap(page, target);
+        let plan: Vec<PageSpec> = order
+            .iter()
+            .map(|&p| PageSpec {
+                doc_idx: 0,
+                page_idx: p,
+            })
+            .collect();
+        let mut map = vec![None; total];
+        for (new_idx, &old_idx) in order.iter().enumerate() {
+            map[old_idx] = Some(new_idx);
+        }
+        let msg = if is_en {
+            format!("Moved page {} to {}", page + 1, target + 1)
+        } else {
+            format!("已将第 {} 页移至第 {} 页", page + 1, target + 1)
+        };
+        self.apply_page_plan_in_place(ctx, None, plan, map, msg);
+    }
+
+    pub(super) fn organize_extract_pages(&mut self, ctx: &egui::Context, pages: &[usize]) {
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let t = self.tr();
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        let doc_id = tab.doc_id;
+        if self.is_doc_busy(doc_id) {
+            self.toast_doc_busy(ctx);
+            return;
+        }
+        let Some(src_path) = tab.meta.as_ref().and_then(|m| m.path.clone()) else {
+            self.show_toast(ctx, t.toast_export_pdf_local_only);
+            return;
+        };
+        if pages.is_empty() {
+            return;
+        }
+        let mut sorted = pages.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let stem = src_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "document".into());
+        let default_name = format!("{stem}_extracted.pdf");
+        let password = tab.password.clone();
+        if let Some(dst_path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter(t.pdf_filter_name, &["pdf"])
+            .save_file()
+        {
+            let plan: Vec<PageSpec> = sorted
+                .iter()
+                .map(|&p| PageSpec {
+                    doc_idx: 0,
+                    page_idx: p,
+                })
+                .collect();
+            let page_count = sorted.len();
+            let status = if is_en {
+                "Extracting pages…".to_owned()
+            } else {
+                "正在提取所选页面…".to_owned()
+            };
+            self.busy_docs.insert(doc_id, status);
+            let tx = self.bg_file_op_tx.clone();
+            let repaint = ctx.clone();
+            std::thread::Builder::new()
+                .name(format!("openpdf-extract-{doc_id}"))
+                .spawn(move || {
+                    let res = std::fs::read(&src_path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|orig_bytes| {
+                            build_organized_pdf(&[(&orig_bytes, password.as_deref())], &plan)
+                        })
+                        .and_then(|bytes| write_pdf_bytes_atomic(&dst_path, &bytes));
+                    let _ = tx.send(BgFileOpResult::ExtractDone {
+                        doc_id,
+                        page_count,
+                        res,
+                    });
+                    repaint.request_repaint();
+                })
+                .ok();
+        }
+    }
+
+    pub(super) fn organize_insert_pdf_after(&mut self, ctx: &egui::Context, after_page: usize) {
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let t = self.tr();
+        let Some(doc_id) = self.current_tab().filter(|t| t.meta.is_some()).map(|t| t.doc_id) else {
+            return;
+        };
+        if self.is_doc_busy(doc_id) {
+            self.toast_doc_busy(ctx);
+            return;
+        }
+        let Some(other_path) = rfd::FileDialog::new()
+            .add_filter(t.pdf_filter_name, &["pdf"])
+            .pick_file()
+        else {
+            return;
+        };
+        let Ok(other_bytes) = std::fs::read(&other_path) else {
+            self.show_toast(
+                ctx,
+                if is_en {
+                    "Failed to read selected PDF"
+                } else {
+                    "读取待合并 PDF 失败"
+                },
+            );
+            return;
+        };
+        let saved_pw = self.settings.saved_password_for(&other_path);
+        let used_saved = saved_pw.is_some();
+        self.continue_merge_pdf_with_password(
+            ctx,
+            doc_id,
+            after_page,
+            other_path,
+            other_bytes,
+            saved_pw,
+            false,
+            used_saved,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn continue_merge_pdf_with_password(
+        &mut self,
+        ctx: &egui::Context,
+        doc_id: u64,
+        after_page: usize,
+        other_path: PathBuf,
+        other_bytes: Vec<u8>,
+        other_password: Option<String>,
+        remember_on_success: bool,
+        used_saved_password: bool,
+    ) {
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let had_pw = other_password.as_deref().is_some_and(|s| !s.is_empty());
+        let parsed = match other_password.as_deref() {
+            Some(pw) if !pw.is_empty() => {
+                hayro::hayro_interpret::hayro_syntax::Pdf::new_with_password(other_bytes.clone(), pw)
+            }
+            _ => hayro::hayro_interpret::hayro_syntax::Pdf::new(other_bytes.clone()),
+        };
+        let other_pages = match parsed {
+            Ok(p) => {
+                if remember_on_success
+                    && let Some(pw) = other_password.as_deref()
+                    && !pw.is_empty()
+                {
+                    self.settings.remember_password(&other_path, pw);
+                }
+                p.pages().len()
+            }
+            Err(hayro::hayro_interpret::hayro_syntax::LoadPdfError::Decryption(_)) => {
+                if used_saved_password {
+                    self.settings.forget_password(&other_path);
+                }
+                self.password_prompt = Some(PasswordPrompt {
+                    purpose: PasswordPurpose::MergePdf {
+                        doc_id,
+                        after_page,
+                        other_path,
+                        other_bytes,
+                    },
+                    input: String::new(),
+                    remember: if used_saved_password { true } else { remember_on_success || !had_pw },
+                    wrong_password: had_pw && !used_saved_password,
+                    needs_focus: true,
+                });
+                return;
+            }
+            Err(e) => {
+                let prefix = if is_en {
+                    "Failed to parse selected PDF"
+                } else {
+                    "解析待合并 PDF 失败"
+                };
+                self.show_toast(ctx, format!("{prefix}: {e}"));
+                return;
+            }
+        };
+        if other_pages == 0 {
+            return;
+        }
+        let Some(total) = self
+            .tabs
+            .iter()
+            .find(|t| t.doc_id == doc_id)
+            .map(|t| t.page_count())
+        else {
+            return;
+        };
+        let insert_pos = (after_page + 1).min(total);
+        let mut plan = Vec::with_capacity(total + other_pages);
+        let mut map = vec![None; total];
+        for p in 0..insert_pos {
+            map[p] = Some(plan.len());
+            plan.push(PageSpec {
+                doc_idx: 0,
+                page_idx: p,
+            });
+        }
+        for op in 0..other_pages {
+            plan.push(PageSpec {
+                doc_idx: 1,
+                page_idx: op,
+            });
+        }
+        for p in insert_pos..total {
+            map[p] = Some(plan.len());
+            plan.push(PageSpec {
+                doc_idx: 0,
+                page_idx: p,
+            });
+        }
+        let msg = if is_en {
+            format!("Merged {other_pages} page(s) after page {insert_pos}")
+        } else {
+            format!("已在第 {insert_pos} 页后合并插入 {other_pages} 页")
+        };
+        self.apply_page_plan_in_place(ctx, Some((other_bytes, other_password)), plan, map, msg);
+    }
+
+    fn export_current_annotated_pdf(&mut self, ctx: &egui::Context) {
+        let t = self.tr();
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        let doc_id = tab.doc_id;
+        if self.is_doc_busy(doc_id) {
+            self.toast_doc_busy(ctx);
+            return;
+        }
+        let Some(src_path) = tab.meta.as_ref().and_then(|m| m.path.clone()) else {
+            self.show_toast(ctx, t.toast_export_pdf_local_only);
+            return;
+        };
+        let stem = src_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "document".into());
+        let default_name = if is_en {
+            format!("{stem}_annotated.pdf")
+        } else {
+            format!("{stem}_已标注.pdf")
+        };
+        let annos = tab.annotations.items.clone();
+        let dismissed = tab.annotations.dismissed_native_objs.clone();
+        let password = tab.password.clone();
+
+        if let Some(dst_path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter(t.pdf_filter_name, &["pdf"])
+            .save_file()
+        {
+            let status = if is_en {
+                "Exporting annotated PDF…".to_owned()
+            } else {
+                "正在导出带标注 PDF…".to_owned()
+            };
+            self.busy_docs.insert(doc_id, status);
+            let tx = self.bg_file_op_tx.clone();
+            let repaint = ctx.clone();
+            std::thread::Builder::new()
+                .name(format!("openpdf-export-{doc_id}"))
+                .spawn(move || {
+                    let res = export_annotated_pdf(
+                        &src_path,
+                        &dst_path,
+                        &annos,
+                        &dismissed,
+                        password.as_deref(),
+                    );
+                    let _ = tx.send(BgFileOpResult::ExportDone { doc_id, res });
+                    repaint.request_repaint();
+                })
+                .ok();
+        }
+    }
+
+    fn poll_bg_file_ops(&mut self, ctx: &egui::Context) {
+        let mut results = Vec::new();
+        while let Ok(r) = self.bg_file_op_rx.try_recv() {
+            results.push(r);
+        }
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let t = self.tr();
+        for res in results {
+            match res {
+                BgFileOpResult::EmbedDone {
+                    doc_id,
+                    src_path,
+                    password,
+                    res,
+                } => {
+                    self.busy_docs.remove(&doc_id);
+                    match res {
+                        Ok(assigned_objs) => {
+                            if let Some(tab) = self.tabs.iter_mut().find(|t| t.doc_id == doc_id) {
+                                // Backfill newly assigned PDF indirect object IDs BEFORE saving sidecar & reloading
+                                // so `merge_native_annotations` recognizes every embedded item (zero duplicates!).
+                                tab.annotations.apply_embedded_native_objs(&assigned_objs);
+                                tab.file_mtime =
+                                    std::fs::metadata(&src_path).and_then(|m| m.modified()).ok();
+                                tab.preserve_on_reload =
+                                    Some((tab.current_page, tab.last_scroll_offset));
+                                let _ = tab.annotations.save_for_pdf(&src_path);
+                                tab.initial_annotations = tab.annotations.items.clone();
+                                tab.initial_bookmarks = tab.annotations.bookmarks.clone();
+                                tab.invalidate_page_textures();
+                                tab.thumb_textures.clear();
+                                tab.requested_thumbs.clear();
+                                tab.requested_meta_pages.clear();
+                                tab.page_image_rects.clear();
+                                tab.raw_base_pixels.clear();
+                                tab.raw_thumb_pixels.clear();
+                            }
+                            if let Some(sp) = &mut self.split_pane
+                                && self.tabs.get(sp.tab_idx).is_some_and(|t| t.doc_id == doc_id)
+                            {
+                                sp.invalidate_regions();
+                            }
+                            self.note_wall_cache.dirty = true;
+                            self.recent_covers.remove(&src_path);
+                            self.requested_recent_covers.remove(&src_path);
+                            self.engine.send(EngineCommand::LoadFile {
+                                doc_id,
+                                path: src_path,
+                                password,
+                            });
+                            self.show_toast(ctx, t.toast_embed_pdf_ok);
+                        }
+                        Err(e) => {
+                            self.engine.send(EngineCommand::LoadFile {
+                                doc_id,
+                                path: src_path,
+                                password,
+                            });
+                            let prefix = if is_en { "Write failed" } else { "写入原 PDF 失败" };
+                            self.show_toast(ctx, format!("{prefix}: {e}"));
+                        }
+                    }
+                }
+                BgFileOpResult::ExportDone { doc_id, res } => {
+                    self.busy_docs.remove(&doc_id);
+                    match res {
+                        Ok(()) => self.show_toast(ctx, t.toast_export_pdf_ok),
+                        Err(e) => {
+                            let prefix = if is_en { "PDF export failed" } else { "导出 PDF 失败" };
+                            self.show_toast(ctx, format!("{prefix}: {e}"));
+                        }
+                    }
+                }
+                BgFileOpResult::OrganizeInPlaceDone {
+                    doc_id,
+                    src_path,
+                    password,
+                    plan_len,
+                    old_to_new,
+                    ok_toast,
+                    res,
+                } => {
+                    self.busy_docs.remove(&doc_id);
+                    match res {
+                        Ok(()) => {
+                            if let Some(tab) = self.tabs.iter_mut().find(|t| t.doc_id == doc_id) {
+                                tab.annotations.remap_pages(&old_to_new);
+                                let _ = tab.annotations.save_for_pdf(&src_path);
+                                tab.initial_annotations = tab.annotations.items.clone();
+                                tab.initial_bookmarks = tab.annotations.bookmarks.clone();
+                                tab.file_mtime =
+                                    std::fs::metadata(&src_path).and_then(|m| m.modified()).ok();
+                                let next_pg = tab.current_page.min(plan_len.saturating_sub(1));
+                                tab.preserve_on_reload = Some((next_pg, Vec2::ZERO));
+                                // Thoroughly clear ALL page-indexed caches so stale crops/search/history never misalign!
+                                tab.selected_pages.clear();
+                                tab.last_selected_page = None;
+                                tab.invalidate_page_textures();
+                                tab.thumb_textures.clear();
+                                tab.requested_thumbs.clear();
+                                tab.requested_meta_pages.clear();
+                                tab.page_image_rects.clear();
+                                tab.page_content_crops.clear();
+                                tab.raw_base_pixels.clear();
+                                tab.raw_thumb_pixels.clear();
+                                tab.page_texts.clear();
+                                tab.requested_texts.clear();
+                                tab.all_text_requested = false;
+                                tab.search_hits.clear();
+                                tab.last_searched_query.clear();
+                                tab.current_hit = 0;
+                                tab.nav_back.clear();
+                                tab.nav_forward.clear();
+                                tab.selection = None;
+                            }
+                            if let Some(sp) = &mut self.split_pane
+                                && self.tabs.get(sp.tab_idx).is_some_and(|t| t.doc_id == doc_id)
+                            {
+                                sp.invalidate_regions();
+                                sp.selection = None;
+                                sp.current_page = sp.current_page.min(plan_len.saturating_sub(1));
+                                sp.pending_scroll_to_page = Some(sp.current_page);
+                            }
+                            self.note_wall_cache.dirty = true;
+                            self.recent_covers.remove(&src_path);
+                            self.requested_recent_covers.remove(&src_path);
+                            self.engine.send(EngineCommand::LoadFile {
+                                doc_id,
+                                path: src_path,
+                                password,
+                            });
+                            self.show_toast(ctx, ok_toast);
+                        }
+                        Err(e) => {
+                            self.engine.send(EngineCommand::LoadFile {
+                                doc_id,
+                                path: src_path,
+                                password,
+                            });
+                            self.show_toast(ctx, e);
+                        }
+                    }
+                }
+                BgFileOpResult::ExtractDone {
+                    doc_id,
+                    page_count,
+                    res,
+                } => {
+                    self.busy_docs.remove(&doc_id);
+                    match res {
+                        Ok(()) => {
+                            let msg = if is_en {
+                                format!("Extracted {page_count} page(s) to new PDF")
+                            } else {
+                                format!("已提取 {page_count} 页并保存为新 PDF")
+                            };
+                            self.show_toast(ctx, msg);
+                        }
+                        Err(e) => self.show_toast(ctx, e),
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_ipc_and_hot_reload(&mut self, ctx: &egui::Context) {
+        // 1) Single-instance IPC: open files forwarded by another double-click in Explorer
+        let mut incoming: Vec<PathBuf> = Vec::new();
+        if let Some(rx) = &self.ipc_rx {
+            while let Ok(paths) = rx.try_recv() {
+                incoming.extend(paths);
+            }
+        }
+        if !incoming.is_empty() {
+            for p in incoming {
+                if p.exists() {
+                    self.open_file_path(p);
+                }
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+
+        // 2) Auto hot-reload when an open PDF is modified externally (preserves page & scroll offset!)
+        if !self.settings.auto_reload_modified {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        if now - self.last_mtime_check < 1.25 {
+            return;
+        }
+        self.last_mtime_check = now;
+
+        let mut reload_list: Vec<(usize, u64, PathBuf, Option<String>)> = Vec::new();
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            let Some(path) = tab.meta.as_ref().and_then(|m| m.path.clone()) else {
+                continue;
+            };
+            let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
+                continue;
+            };
+            if tab.file_mtime.is_some_and(|prev| prev != mtime) {
+                tab.file_mtime = Some(mtime);
+                tab.preserve_on_reload = Some((tab.current_page, tab.last_scroll_offset));
+                tab.invalidate_page_textures();
+                tab.thumb_textures.clear();
+                tab.requested_thumbs.clear();
+                tab.requested_meta_pages.clear();
+                tab.page_image_rects.clear();
+                tab.raw_base_pixels.clear();
+                tab.raw_thumb_pixels.clear();
+                tab.page_texts.clear();
+                tab.requested_texts.clear();
+                tab.all_text_requested = false;
+                // Keep native PDF annotations strictly consistent with the externally updated file
+                // whenever the user has no unsaved edits in this session.
+                if !tab.has_session_edits() {
+                    tab.annotations.items.retain(|a| a.native_obj.is_none());
+                    tab.initial_annotations.retain(|a| a.native_obj.is_none());
+                    tab.annotations.revision = tab.annotations.revision.wrapping_add(1);
+                }
+                reload_list.push((idx, tab.doc_id, path, tab.password.clone()));
+            }
+        }
+        if !reload_list.is_empty() {
+            for (_, doc_id, path, password) in reload_list {
+                if self
+                    .theme_preview_cache
+                    .as_ref()
+                    .is_some_and(|(cd, _, _, _)| *cd == doc_id)
+                {
+                    self.theme_preview_cache = None;
+                }
+                self.recent_covers.remove(&path);
+                self.requested_recent_covers.remove(&path);
+                self.engine.send(EngineCommand::LoadFile {
+                    doc_id,
+                    path,
+                    password,
+                });
+            }
+            let msg = self.tr().toast_doc_reloaded;
+            self.show_toast(ctx, msg);
+        }
+    }
+
+    fn open_demo_tabs(&mut self) {
+        let id1 = self.next_doc_id;
+        self.next_doc_id += 1;
+        let mut tab1 = DocTab::new(id1, "OpenPDF Specification.pdf".into(), &self.settings);
+        let h_id = tab1.annotations.add(
+            0,
+            AnnoColor::Amber,
+            AnnotationKind::Highlight {
+                rects: vec![NormRect {
+                    x0: 0.08,
+                    y0: 0.256,
+                    x1: 0.62,
+                    y1: 0.273,
+                }],
+                text: "OpenPDF eliminates visual clutter through strict right-angle geometry."
+                    .into(),
+            },
+        );
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        tab1.annotations.update_comment(
+            h_id,
+            if is_en {
+                "Crisp geometry and 1px neutral hairlines keep reading calm."
+            } else {
+                "极简直角与 1px 浅灰细线构成核心秩序感"
+            }
+            .into(),
+        );
+        tab1.annotations.add(
+            0,
+            AnnoColor::Sky,
+            AnnotationKind::Note {
+                pos: [0.89, 0.56],
+                content: if is_en {
+                    "Pure-Rust vector pipeline: hayro -> vello_cpu -> egui"
+                } else {
+                    "纯 Rust 渲染管线：hayro → vello_cpu → egui"
+                }
+                .into(),
+            },
+        );
+        tab1.annotations.dirty = false;
+        tab1.initial_annotations = tab1.annotations.items.clone();
+        tab1.initial_bookmarks = tab1.annotations.bookmarks.clone();
+        self.tabs.push(tab1);
+        self.engine.send(EngineCommand::LoadBytes {
+            doc_id: id1,
+            name: "OpenPDF Specification.pdf".into(),
+            bytes: build_demo_pdf(),
+        });
+
+        let id2 = self.next_doc_id;
+        self.next_doc_id += 1;
+        let tab2 = DocTab::new(id2, "Architecture Notes.pdf".into(), &self.settings);
+        self.tabs.push(tab2);
+        self.engine.send(EngineCommand::LoadBytes {
+            doc_id: id2,
+            name: "Architecture Notes.pdf".into(),
+            bytes: build_demo_pdf(),
+        });
+
+        self.active_tab = 0;
+    }
+
+    fn request_close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[index].has_session_edits() {
+            self.active_tab = index;
+            self.pending_close = Some(PendingClose::Tab(index));
+        } else {
+            self.close_tab_now(index, true);
+        }
+    }
+
+    fn request_close_window(&mut self, ctx: &egui::Context) {
+        if self.tabs.iter().any(|t| t.has_session_edits()) {
+            self.pending_close = Some(PendingClose::Window);
+        } else {
+            self.allow_window_close = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    fn close_tab_now(&mut self, index: usize, save: bool) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if let Some(path) = self.tabs[index]
+            .meta
+            .as_ref()
+            .and_then(|m| m.path.clone())
+        {
+            let pg = self.tabs[index].current_page;
+            self.settings.remember_page(&path, pg);
+            self.closed_tabs_history.push(path);
+            if self.closed_tabs_history.len() > 20 {
+                self.closed_tabs_history.remove(0);
+            }
+        }
+        if save {
+            self.tabs[index].force_save();
+        } else {
+            self.tabs[index].discard_session_edits();
+        }
+        let doc_id = self.tabs[index].doc_id;
+        self.engine.send(EngineCommand::CloseDoc { doc_id });
+        self.tabs.remove(index);
+        if let Some(sp) = &mut self.split_pane {
+            if self.tabs.is_empty() || sp.tab_idx == index {
+                self.split_pane = None;
+            } else if index < sp.tab_idx {
+                sp.tab_idx = sp.tab_idx.saturating_sub(1);
+            }
+        }
+        if self.tabs.is_empty() {
+            self.open_blank_tab();
+        } else if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        } else if index < self.active_tab {
+            self.active_tab = self.active_tab.saturating_sub(1);
+        }
+        self.context_menu = None;
+        self.context_submenu = None;
+        self.toolbar_dropdown = None;
+        self.autoscroll_anchor = None;
+    }
+
+    fn close_other_tabs(&mut self, keep_index: usize) {
+        if keep_index >= self.tabs.len() {
+            return;
+        }
+        for i in (0..self.tabs.len()).rev() {
+            if i != keep_index {
+                self.close_tab_now(i, true);
+            }
+        }
+        self.active_tab = 0;
+    }
+
+    fn print_current_doc(&mut self, ctx: &egui::Context) {
+        let t = self.tr();
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let Some(path) = self
+            .current_tab()
+            .and_then(|t| t.meta.as_ref())
+            .and_then(|m| m.path.clone())
+        else {
+            self.show_toast(ctx, t.toast_print_local_only);
+            return;
+        };
+        match print_pdf_file(&path) {
+            Ok(()) => self.show_toast(
+                ctx,
+                if is_en { "Sent to system print service" } else { "已发送至系统打印服务" },
+            ),
+            Err(e) => self.show_toast(ctx, e),
+        }
+    }
+
+    fn reveal_tab_file(&mut self, ctx: &egui::Context, tab_idx: usize) {
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let Some(path) = self
+            .tabs
+            .get(tab_idx)
+            .and_then(|t| t.meta.as_ref())
+            .and_then(|m| m.path.clone())
+        else {
+            self.show_toast(
+                ctx,
+                if is_en { "In-memory document has no local path" } else { "当前为内存演示文档，无本地路径" },
+            );
+            return;
+        };
+        if let Err(e) = reveal_in_explorer(&path) {
+            self.show_toast(ctx, e);
+        }
+    }
+
+    fn export_current_annotations_md(&mut self, ctx: &egui::Context) {
+        let lang = self.lang();
+        let t = strings(lang);
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        if tab.annotations.items.is_empty() {
+            self.show_toast(ctx, t.toast_export_md_empty);
+            return;
+        }
+        let doc_name = tab.display_name().to_owned();
+        let default_md = format!("{}.notes.md", doc_name.trim_end_matches(".pdf"));
+        let md = tab.annotations.export_markdown_for(&doc_name, lang);
+        if let Some(save_path) = rfd::FileDialog::new()
+            .set_file_name(&default_md)
+            .add_filter(t.markdown_filter_name, &["md"])
+            .save_file()
+        {
+            match std::fs::write(&save_path, md) {
+                Ok(_) => self.show_toast(ctx, t.toast_export_md_ok),
+                Err(e) => {
+                    let prefix = if lang == ResolvedLang::EnUs { "Export failed" } else { "导出失败" };
+                    self.show_toast(ctx, format!("{prefix}: {e}"));
+                }
+            }
+        }
+    }
+
+    fn process_engine_events(&mut self, ctx: &egui::Context) {
+        let tone = self.settings.paper_tone;
+        let viewport = self.last_viewport_size;
+        let frame_counter = self.frame_counter;
+
+        for ev in self.engine.poll_events() {
+            match ev {
+                EngineEvent::Loaded(meta) => {
+                    let remembered = meta
+                        .path
+                        .as_ref()
+                        .and_then(|p| self.settings.get_remembered_page(p));
+                    let mut save_pw: Option<(PathBuf, String)> = None;
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.doc_id == meta.doc_id) {
+                        let page_count = meta.page_sizes.len();
+                        tab.load_error = None;
+                        if tab.pending_remember_password {
+                            tab.pending_remember_password = false;
+                            if let (Some(p), Some(pw)) = (&meta.path, &tab.password) {
+                                save_pw = Some((p.clone(), pw.clone()));
+                            }
+                        }
+                        tab.used_saved_password = false;
+                        if let Some(p) = &meta.path {
+                            tab.file_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
+                        }
+                        let restored = tab.preserve_on_reload.take();
+                        tab.meta = Some(meta);
+                        if let Some((old_pg, old_off)) = restored {
+                            if tab.fit_mode != FitMode::Custom {
+                                tab.recompute_fit_zoom(viewport);
+                            }
+                            let clamped = old_pg.min(page_count.saturating_sub(1));
+                            tab.current_page = clamped;
+                            tab.page_input = (clamped + 1).to_string();
+                            tab.pending_scroll_offset = Some(old_off);
+                        } else {
+                            tab.recompute_fit_zoom(viewport);
+                            if let Some(req_pg) = tab.pending_scroll_to_page.take()
+                                && req_pg < page_count
+                            {
+                                tab.jump_to_page(req_pg);
+                            } else if let Some(pg) = remembered
+                                && pg > 0
+                                && pg < page_count
+                            {
+                                tab.jump_to_page(pg);
+                            } else {
+                                tab.page_input = if page_count == 0 {
+                                    String::new()
+                                } else {
+                                    "1".into()
+                                };
+                            }
+                        }
+                    }
+                    if let Some((p, pw)) = save_pw {
+                        self.settings.remember_password(&p, &pw);
+                    }
+                }
+                EngineEvent::PasswordRequired {
+                    doc_id,
+                    path,
+                    wrong_password,
+                } => {
+                    let mut was_saved = false;
+                    let mut prev_remember = true;
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.doc_id == doc_id) {
+                        was_saved = tab.used_saved_password;
+                        if wrong_password && !was_saved {
+                            prev_remember = tab.pending_remember_password;
+                        }
+                        tab.used_saved_password = false;
+                        tab.pending_remember_password = false;
+                        tab.password = None;
+                    }
+                    if was_saved {
+                        // Remembered password is no longer valid (document re-encrypted): forget it cleanly
+                        self.settings.forget_password(&path);
+                    }
+                    self.password_prompt = Some(PasswordPrompt {
+                        purpose: PasswordPurpose::OpenDoc { doc_id, path },
+                        input: String::new(),
+                        remember: prev_remember,
+                        wrong_password: wrong_password && !was_saved,
+                        needs_focus: true,
+                    });
+                }
+                EngineEvent::LoadFailed { doc_id, error } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.doc_id == doc_id) {
+                        tab.load_error = Some(error);
+                    }
+                }
+                EngineEvent::SnapshotReady {
+                    width,
+                    height,
+                    rgba_premul,
+                    ..
+                } => match copy_rgba_to_clipboard(width, height, &rgba_premul) {
+                    Ok(()) => {
+                        let msg = if self.lang() == ResolvedLang::EnUs {
+                            format!("Copied HD snapshot ({width}×{height})")
+                        } else {
+                            format!("已复制高清截图 ({width}×{height})")
+                        };
+                        self.show_toast(ctx, msg);
+                    }
+                    Err(e) => self.show_toast(ctx, e),
+                },
+                EngineEvent::LinkPreviewReady {
+                    doc_id,
+                    preview_id,
+                    page,
+                    rendered_rect,
+                    column_x_bounds,
+                    focus_y_norm,
+                    width,
+                    height,
+                    rgba_premul,
+                } => {
+                    self.on_link_preview_ready(
+                        ctx,
+                        doc_id,
+                        preview_id,
+                        page,
+                        rendered_rect,
+                        column_x_bounds,
+                        focus_y_norm,
+                        width,
+                        height,
+                        rgba_premul,
+                    );
+                }
+                EngineEvent::PageRendered(bmp) => {
+                    let keep_raw_preview =
+                        !self.settings.theme_sync_prompted || self.theme_sync_modal.is_some();
+                    let split_doc_id = self
+                        .split_pane
+                        .as_ref()
+                        .and_then(|sp| self.tabs.get(sp.tab_idx))
+                        .map(|t| t.doc_id);
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.doc_id == bmp.doc_id) {
+                        match bmp.kind {
+                            RenderKind::Thumb => {
+                                if keep_raw_preview {
+                                    tab.raw_thumb_pixels.insert(
+                                        bmp.page,
+                                        (
+                                            bmp.width,
+                                            bmp.height,
+                                            bmp.rgba_premul.clone(),
+                                            frame_counter,
+                                        ),
+                                    );
+                                }
+                                let image = ColorImage::from_rgba_premultiplied(
+                                    [bmp.width, bmp.height],
+                                    &bmp.rgba_premul,
+                                );
+                                let name = format!("pdf_thumb_{}_{}", bmp.doc_id, bmp.page);
+                                let tex = ctx.load_texture(name, image, TextureOptions::LINEAR);
+                                tab.thumb_textures.insert(bmp.page, (tex, frame_counter));
+                                tab.evict_old_textures();
+                            }
+                            RenderKind::BasePage { scale_milli } => {
+                                if keep_raw_preview
+                                    && let Some(raw_px) = bmp.raw_preview_rgba
+                                {
+                                    tab.raw_base_pixels.insert(
+                                        bmp.page,
+                                        (bmp.width, bmp.height, raw_px, frame_counter),
+                                    );
+                                }
+                                if bmp.image_rects_known {
+                                    let changed = tab
+                                        .page_image_rects
+                                        .insert(bmp.page, bmp.image_rects.clone())
+                                        .as_deref()
+                                        != Some(bmp.image_rects.as_slice());
+                                    if changed
+                                        && self.theme_preview_cache.as_ref().is_some_and(
+                                            |(cd, cp, _, _)| *cd == bmp.doc_id && *cp == bmp.page,
+                                        )
+                                    {
+                                        self.theme_preview_cache = None;
+                                    }
+                                }
+                                if let Some(crop) = bmp.content_crop {
+                                    tab.page_content_crops.insert(bmp.page, crop);
+                                }
+                                // Discard stale base renders if user switched paper tone while in flight
+                                if bmp.applied_tone != tone {
+                                    tab.requested_base.remove(&bmp.page);
+                                    continue;
+                                }
+                                let full_norm = NormRect {
+                                    x0: 0.0,
+                                    y0: 0.0,
+                                    x1: 1.0,
+                                    y1: 1.0,
+                                };
+                                let hl_rev = tab.annotations.page_revision(bmp.page);
+                                let composited = composite_highlights_into_rgba(
+                                    &bmp.rgba_premul,
+                                    bmp.width,
+                                    bmp.height,
+                                    full_norm,
+                                    bmp.page,
+                                    &tab.annotations.items,
+                                    tone,
+                                );
+                                let pixels = composited.as_deref().unwrap_or(&bmp.rgba_premul);
+                                let image = ColorImage::from_rgba_premultiplied(
+                                    [bmp.width, bmp.height],
+                                    pixels,
+                                );
+                                let name = format!(
+                                    "pdf_base_{}_{}_{}_{:?}",
+                                    bmp.doc_id, bmp.page, scale_milli, tone
+                                );
+                                let tex = ctx.load_texture(name, image, TextureOptions::LINEAR);
+                                tab.page_textures.insert(
+                                    bmp.page,
+                                    CachedPageTex {
+                                        scale_milli,
+                                        width: bmp.width,
+                                        height: bmp.height,
+                                        clean_rgba: bmp.rgba_premul,
+                                        edge_bg_colors: bmp.edge_bg_colors,
+                                        applied_hl_rev: hl_rev,
+                                        texture: tex,
+                                        last_used_frame: frame_counter,
+                                    },
+                                );
+                                tab.evict_old_textures();
+                            }
+                            RenderKind::ViewportRegion {
+                                scale_milli,
+                                crop_x,
+                                crop_y,
+                                crop_w,
+                                crop_h,
+                                norm_rect,
+                            } => {
+                                if bmp.image_rects_known {
+                                    let changed = tab
+                                        .page_image_rects
+                                        .insert(bmp.page, bmp.image_rects.clone())
+                                        .as_deref()
+                                        != Some(bmp.image_rects.as_slice());
+                                    if changed
+                                        && self.theme_preview_cache.as_ref().is_some_and(
+                                            |(cd, cp, _, _)| *cd == bmp.doc_id && *cp == bmp.page,
+                                        )
+                                    {
+                                        self.theme_preview_cache = None;
+                                    }
+                                }
+                                let req_key = (scale_milli, crop_x, crop_y, crop_w, crop_h);
+                                let is_for_split = split_doc_id == Some(bmp.doc_id)
+                                    && self.split_pane.as_ref().is_some_and(|sp| {
+                                        sp.requested_regions.get(&bmp.page) == Some(&req_key)
+                                    });
+                                let is_for_main =
+                                    tab.requested_regions.get(&bmp.page) == Some(&req_key);
+
+                                if bmp.applied_tone != tone {
+                                    if is_for_main {
+                                        tab.requested_regions.remove(&bmp.page);
+                                    }
+                                    if is_for_split && let Some(sp) = &mut self.split_pane {
+                                        sp.requested_regions.remove(&bmp.page);
+                                    }
+                                    continue;
+                                }
+                                let hl_rev = tab.annotations.page_revision(bmp.page);
+                                let composited = composite_highlights_into_rgba(
+                                    &bmp.rgba_premul,
+                                    bmp.width,
+                                    bmp.height,
+                                    norm_rect,
+                                    bmp.page,
+                                    &tab.annotations.items,
+                                    tone,
+                                );
+                                let pixels = composited.as_deref().unwrap_or(&bmp.rgba_premul);
+                                let image = ColorImage::from_rgba_premultiplied(
+                                    [bmp.width, bmp.height],
+                                    pixels,
+                                );
+                                let prefix = if is_for_split && !is_for_main {
+                                    "pdf_sreg"
+                                } else {
+                                    "pdf_reg"
+                                };
+                                let name = format!(
+                                    "{prefix}_{}_{}_{}_{}_{}_{:?}",
+                                    bmp.doc_id, bmp.page, scale_milli, crop_x, crop_y, tone
+                                );
+                                let tex = ctx.load_texture(name, image, TextureOptions::LINEAR);
+                                if is_for_split && !is_for_main {
+                                    if let Some(sp) = &mut self.split_pane {
+                                        sp.region_textures.insert(
+                                            bmp.page,
+                                            CachedRegionTex {
+                                                scale_milli,
+                                                norm_rect,
+                                                width: bmp.width,
+                                                height: bmp.height,
+                                                clean_rgba: bmp.rgba_premul,
+                                                applied_hl_rev: hl_rev,
+                                                texture: tex,
+                                                last_used_frame: frame_counter,
+                                            },
+                                        );
+                                        sp.evict_old_regions();
+                                    }
+                                } else {
+                                    let split_dup_rgba = if is_for_split {
+                                        Some(bmp.rgba_premul.clone())
+                                    } else {
+                                        None
+                                    };
+                                    let split_dup_tex = is_for_split.then(|| tex.clone());
+                                    tab.region_textures.insert(
+                                        bmp.page,
+                                        CachedRegionTex {
+                                            scale_milli,
+                                            norm_rect,
+                                            width: bmp.width,
+                                            height: bmp.height,
+                                            clean_rgba: bmp.rgba_premul,
+                                            applied_hl_rev: hl_rev,
+                                            texture: tex,
+                                            last_used_frame: frame_counter,
+                                        },
+                                    );
+                                    tab.evict_old_textures();
+                                    if let (Some(sp), Some(srgba), Some(stex)) =
+                                        (&mut self.split_pane, split_dup_rgba, split_dup_tex)
+                                    {
+                                        sp.region_textures.insert(
+                                            bmp.page,
+                                            CachedRegionTex {
+                                                scale_milli,
+                                                norm_rect,
+                                                width: bmp.width,
+                                                height: bmp.height,
+                                                clean_rgba: srgba,
+                                                applied_hl_rev: hl_rev,
+                                                texture: stex,
+                                                last_used_frame: frame_counter,
+                                            },
+                                        );
+                                        sp.evict_old_regions();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                EngineEvent::PageLinksReady {
+                    doc_id,
+                    page,
+                    links,
+                } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.doc_id == doc_id)
+                        && let Some(meta) = tab.meta.as_mut()
+                    {
+                        if page >= meta.page_links.len() {
+                            meta.page_links.resize_with(page + 1, Vec::new);
+                        }
+                        meta.page_links[page] = links;
+                    }
+                }
+                EngineEvent::PageNativeAnnotsReady {
+                    doc_id,
+                    page: _,
+                    annotations,
+                } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.doc_id == doc_id) {
+                        tab.annotations
+                            .merge_native_annotations(annotations, &mut tab.initial_annotations);
+                    }
+                }
+                EngineEvent::PageTextReady { doc_id, page, text } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.doc_id == doc_id) {
+                        tab.page_texts.insert(page, text);
+                        if !tab.search_query.trim().is_empty() {
+                            tab.append_search_hits_for_page(page);
+                        }
+                    }
+                }
+                EngineEvent::RecentCoverReady {
+                    path,
+                    width,
+                    height,
+                    rgba_premul,
+                } => {
+                    let image =
+                        ColorImage::from_rgba_premultiplied([width, height], &rgba_premul);
+                    let name = format!("recent_cover_{}", path.to_string_lossy());
+                    let tex = ctx.load_texture(name, image, TextureOptions::LINEAR);
+                    self.recent_covers.insert(path.clone(), (tex, frame_counter));
+                    const MAX_RECENT_COVERS: usize = 48;
+                    if self.recent_covers.len() > MAX_RECENT_COVERS {
+                        let mut lru: Vec<(PathBuf, u64)> = self
+                            .recent_covers
+                            .iter()
+                            .map(|(p, &(_, f))| (p.clone(), f))
+                            .collect();
+                        lru.sort_by_key(|&(_, f)| f);
+                        let drop_n = self.recent_covers.len().saturating_sub(MAX_RECENT_COVERS);
+                        for (old_p, _) in lru.into_iter().take(drop_n) {
+                            if old_p != path {
+                                self.recent_covers.remove(&old_p);
+                                self.requested_recent_covers.remove(&old_p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_window_resize_edges(&self, ctx: &egui::Context) {
+        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if is_max
+            || self.is_immersive_fullscreen(ctx)
+            || ctx.dragged_id().is_some()
+            || self.autoscroll_anchor.is_some()
+        {
+            return;
+        }
+        let rect = ctx.content_rect();
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+            return;
+        };
+        if self.is_pointer_over_link_preview(pos) || self.is_any_link_preview_interacting() {
+            return;
+        }
+        // Narrow 4px outer edge so scrollbars (inset 5px) never trigger accidental window resize.
+        let edge = 4.0;
+        let corner = 8.0;
+
+        let left = pos.x - rect.left() <= edge;
+        let right = rect.right() - pos.x <= edge;
+        let top = pos.y - rect.top() <= edge;
+        let bottom = rect.bottom() - pos.y <= edge;
+
+        let left_c = pos.x - rect.left() <= corner;
+        let right_c = rect.right() - pos.x <= corner;
+        let top_c = pos.y - rect.top() <= corner;
+        let bottom_c = rect.bottom() - pos.y <= corner;
+
+        let dir = if top_c && left_c {
+            Some(ResizeDirection::NorthWest)
+        } else if top_c && right_c {
+            Some(ResizeDirection::NorthEast)
+        } else if bottom_c && left_c {
+            Some(ResizeDirection::SouthWest)
+        } else if bottom_c && right_c {
+            Some(ResizeDirection::SouthEast)
+        } else if top {
+            Some(ResizeDirection::North)
+        } else if bottom {
+            Some(ResizeDirection::South)
+        } else if left {
+            Some(ResizeDirection::West)
+        } else if right {
+            Some(ResizeDirection::East)
+        } else {
+            None
+        };
+
+        if let Some(direction) = dir {
+            let cursor = match direction {
+                ResizeDirection::North | ResizeDirection::South => CursorIcon::ResizeVertical,
+                ResizeDirection::East | ResizeDirection::West => CursorIcon::ResizeHorizontal,
+                ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::ResizeNwSe,
+                ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::ResizeNeSw,
+            };
+            ctx.set_cursor_icon(cursor);
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));
+            }
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            if let Some(path) = file.path
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+            {
+                self.open_file_path(path);
+            }
+        }
+
+        let typing = ctx.egui_wants_keyboard_input();
+
+        let (
+            open_file,
+            print_file,
+            doc_props,
+            close_tab,
+            reopen_tab,
+            toggle_bookmark,
+            toggle_snapshot,
+            toggle_split,
+            toggle_crop,
+            nav_back,
+            nav_forward,
+            next_tab,
+            prev_tab,
+            open_search,
+            open_global_search,
+            open_settings,
+            do_copy,
+            do_undo,
+            do_redo,
+            do_save,
+            zoom_in,
+            zoom_out,
+            fit_100,
+            del_anno,
+            esc,
+            prev_p,
+            next_p,
+            go_home,
+            go_end,
+            raw_ctrl_wheel,
+            pinch_zoom,
+            pointer_pos,
+            now_time,
+        ) = ctx.input(|i| {
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            let shift = i.modifiers.shift;
+            let alt = i.modifiers.alt;
+            let mut ctrl_wheel_y = 0.0f32;
+            let mut pinch = 1.0f32;
+            for ev in &i.events {
+                match ev {
+                    Event::MouseWheel {
+                        unit,
+                        delta,
+                        modifiers,
+                        ..
+                    } if modifiers.ctrl || modifiers.command => {
+                        let notch = match unit {
+                            MouseWheelUnit::Point => (delta.x + delta.y) / 48.0,
+                            MouseWheelUnit::Line => delta.x + delta.y,
+                            MouseWheelUnit::Page => (delta.x + delta.y) * 3.0,
+                        };
+                        ctrl_wheel_y += notch;
+                    }
+                    Event::Zoom(z) => {
+                        pinch *= *z;
+                    }
+                    _ => {}
+                }
+            }
+            (
+                ctrl && !shift && i.key_pressed(Key::O),
+                ctrl && !shift && i.key_pressed(Key::P),
+                ctrl && !shift && i.key_pressed(Key::I),
+                ctrl && !shift && i.key_pressed(Key::W),
+                ctrl && shift && i.key_pressed(Key::T),
+                ctrl && !shift && i.key_pressed(Key::D),
+                ctrl && shift && i.key_pressed(Key::S),
+                ctrl && i.key_pressed(Key::Backslash),
+                ctrl && !shift && i.key_pressed(Key::M),
+                (!typing && alt && i.key_pressed(Key::ArrowLeft))
+                    || i.pointer.button_pressed(PointerButton::Extra1),
+                (!typing && alt && i.key_pressed(Key::ArrowRight))
+                    || i.pointer.button_pressed(PointerButton::Extra2),
+                ctrl && !shift && i.key_pressed(Key::Tab),
+                ctrl && shift && i.key_pressed(Key::Tab),
+                ctrl && i.key_pressed(Key::F),
+                ctrl && !shift && i.key_pressed(Key::K),
+                ctrl && i.key_pressed(Key::Comma),
+                ctrl && !typing && i.key_pressed(Key::C),
+                ctrl && !typing && !shift && i.key_pressed(Key::Z),
+                ctrl && !typing && (i.key_pressed(Key::Y) || (shift && i.key_pressed(Key::Z))),
+                ctrl && !shift && i.key_pressed(Key::S),
+                ctrl && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
+                ctrl && i.key_pressed(Key::Minus),
+                ctrl && !typing && (i.key_pressed(Key::Num1) || i.key_pressed(Key::Num0)),
+                !typing && (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)),
+                i.key_pressed(Key::Escape),
+                !typing && i.key_pressed(Key::PageUp),
+                !typing && i.key_pressed(Key::PageDown),
+                !typing && i.key_pressed(Key::Home),
+                !typing && i.key_pressed(Key::End),
+                ctrl_wheel_y,
+                pinch,
+                i.pointer.hover_pos(),
+                i.time,
+            )
+        });
+
+        if open_file {
+            self.open_files_dialog();
+        }
+        if print_file && !self.tabs.is_empty() {
+            self.print_current_doc(ctx);
+        }
+        if doc_props && !self.tabs.is_empty() {
+            self.properties_open = !self.properties_open;
+        }
+        if close_tab && !self.tabs.is_empty() {
+            self.request_close_tab(self.active_tab);
+        }
+        if reopen_tab {
+            self.reopen_closed_tab(ctx);
+        }
+        if toggle_bookmark {
+            self.toggle_page_bookmark(ctx);
+        }
+        if !typing && !self.settings_open && self.current_tab().is_some_and(|t| t.meta.is_some())
+            && ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command)
+                && i.modifiers.shift && i.key_pressed(Key::A))
+        {
+            self.toggle_markup();
+        }
+        let t = self.tr();
+        if toggle_snapshot && self.current_tab().is_some_and(|t| t.meta.is_some()) {
+            self.tool = if self.tool == ToolMode::Snapshot {
+                ToolMode::Select
+            } else {
+                self.show_toast(ctx, t.toast_snapshot_prompt);
+                ToolMode::Snapshot
+            };
+        }
+        if toggle_split {
+            self.toggle_split_view(ctx);
+        }
+        if toggle_crop && self.current_tab().is_some_and(|t| t.meta.is_some()) {
+            let vp = self.last_viewport_size;
+            let now_on = if let Some(tab) = self.current_tab_mut() {
+                tab.crop_margins = !tab.crop_margins;
+                tab.recompute_fit_zoom(vp);
+                tab.crop_margins
+            } else {
+                false
+            };
+            self.show_toast(
+                ctx,
+                if now_on {
+                    t.toast_crop_on
+                } else {
+                    t.toast_crop_off
+                },
+            );
+        }
+        if nav_back
+            && let Some(tab) = self.current_tab_mut()
+            && tab.navigate_back()
+        {
+            self.show_toast(ctx, t.toast_nav_back);
+        }
+        if nav_forward
+            && let Some(tab) = self.current_tab_mut()
+            && tab.navigate_forward()
+        {
+            self.show_toast(ctx, t.toast_nav_forward);
+        }
+        // Right-clicking anywhere while armed with a Signature stamp cleanly disarms it (no sticky cursor)
+        if self.tool == ToolMode::Signature && ctx.input(|i| i.pointer.secondary_pressed()) {
+            self.tool = ToolMode::Select;
+        }
+        // Signature Studio keyboard shortcuts (Ctrl+Z undo / Ctrl+Y redo while drafting)
+        if self.signature_modal_open {
+            if do_undo && let Some(st) = self.sig_pad_strokes.pop() {
+                self.sig_pad_redo.push(st);
+                self.sig_replay_start = None;
+            }
+            if do_redo && let Some(st) = self.sig_pad_redo.pop() {
+                self.sig_pad_strokes.push(st);
+                self.sig_replay_start = None;
+            }
+        }
+        if next_tab && self.tabs.len() > 1 {
+            if self.tool == ToolMode::Signature {
+                self.tool = ToolMode::Select;
+            }
+            self.switch_to_tab((self.active_tab + 1) % self.tabs.len());
+        }
+        if prev_tab && self.tabs.len() > 1 {
+            if self.tool == ToolMode::Signature {
+                self.tool = ToolMode::Select;
+            }
+            self.switch_to_tab((self.active_tab + self.tabs.len() - 1) % self.tabs.len());
+        }
+        if open_settings {
+            self.settings_open = !self.settings_open;
+        }
+        if open_search && self.current_tab().is_some_and(|t| t.meta.is_some()) {
+            self.doc_find_open = true;
+            self.focus_search_input = true;
+            self.request_all_text_for_active();
+        }
+        if open_global_search {
+            self.open_global_search();
+        }
+
+        if ctx.input(|i| i.key_pressed(Key::F11)) {
+            self.toggle_fullscreen(ctx);
+        }
+
+        let auto_save = self.settings.auto_save_annotations;
+
+        if esc {
+            if self.updater.modal_open {
+                self.updater.modal_open = false;
+            } else if self.password_prompt.is_some() {
+                self.cancel_password_prompt();
+            } else if self.pending_delete_pages.is_some() {
+                self.pending_delete_pages = None;
+            } else if self.signature_modal_open {
+                self.signature_modal_open = false;
+            } else if self.note_image_lightbox.is_some() {
+                self.note_image_lightbox = None;
+            } else if self.card_export_modal.is_some() {
+                self.card_export_modal = None;
+            } else if self.note_wall_open {
+                self.note_wall_open = false;
+            } else if self.page_thumb_menu.is_some() {
+                self.page_thumb_menu = None;
+            } else if self.global_search_open {
+                self.global_search_open = false;
+            } else if self.footer_menu_open {
+                self.footer_menu_open = false;
+            } else if self.collection_dialog.is_some() {
+                self.collection_dialog = None;
+            } else if self.doc_find_open {
+                self.doc_find_open = false;
+            } else if self.library_menu.is_some() {
+                self.library_menu = None;
+            } else if self.theme_sync_modal.is_some() {
+                self.theme_sync_modal = None;
+            } else if self.pending_close.is_some() {
+                self.pending_close = None;
+            } else if self.toolbar_dropdown.is_some() {
+                self.toolbar_dropdown = None;
+            } else if self.autoscroll_anchor.is_some() {
+                self.autoscroll_anchor = None;
+            } else if self.settings_open {
+                self.settings_open = false;
+            } else if self.properties_open {
+                self.properties_open = false;
+            } else if self.context_menu.is_some() {
+                self.context_menu = None;
+                self.context_submenu = None;
+            } else if self.link_hover_preview.is_some() {
+                self.link_hover_preview = None;
+            } else if self.is_immersive_fullscreen(ctx) {
+                self.toggle_fullscreen(ctx);
+            } else if !self.tabs.is_empty() {
+                let tab = &mut self.tabs[self.active_tab];
+                if tab.open_note_id.is_some()
+                    || tab.editing_freetext_id.is_some()
+                    || tab.selected_anno_id.is_some()
+                    || tab.creating_comment_id.is_some()
+                    || tab.expanded_margin_anno_id.is_some()
+                    || tab.selection.is_some()
+                {
+                    tab.open_note_id = None;
+                    tab.editing_freetext_id = None;
+                    tab.selected_anno_id = None;
+                    tab.creating_comment_id = None;
+                    tab.expanded_margin_anno_id = None;
+                    tab.tag_input_buf.clear();
+                    tab.selection = None;
+                    tab.annotations.reset_text_undo_coalescing();
+                } else if self.tool != ToolMode::Select {
+                    self.tool = ToolMode::Select;
+                } else if self.markup_open && !tab.is_blank {
+                    self.toggle_markup();
+                }
+            }
+        }
+
+        let mut saved_toast = false;
+        let smart_copy = self.settings.smart_copy_text;
+        let copy_from_split = do_copy
+            && self
+                .split_pane
+                .as_ref()
+                .and_then(|sp| sp.selection.as_ref())
+                .is_some_and(|sel| !sel.full_text().is_empty())
+            && self
+                .current_tab()
+                .and_then(|t| t.selection.as_ref())
+                .is_none_or(|sel| sel.full_text().is_empty());
+        if copy_from_split
+            && let Some(sel) = self.split_pane.as_ref().and_then(|sp| sp.selection.as_ref())
+        {
+            let raw_text = sel.full_text();
+            let out = if smart_copy {
+                smart_clean_copied_text(&raw_text)
+            } else {
+                raw_text
+            };
+            ctx.copy_text(out);
+            let msg = self.tr().toast_copied;
+            self.show_toast(ctx, msg);
+        }
+        if let Some(tab) = self.current_tab_mut() {
+            if do_copy && !copy_from_split && let Some(sel) = &tab.selection {
+                let raw_text = sel.full_text();
+                if !raw_text.is_empty() {
+                    let out = if smart_copy {
+                        smart_clean_copied_text(&raw_text)
+                    } else {
+                        raw_text
+                    };
+                    ctx.copy_text(out);
+                }
+            }
+            if do_undo && tab.annotations.undo() {
+                // Clean up stale selection / editor pointers referencing undone items
+                let exists = |id: Option<u64>, items: &[Annotation]| {
+                    id.filter(|&i| items.iter().any(|a| a.id == i))
+                };
+                tab.selected_anno_id = exists(tab.selected_anno_id, &tab.annotations.items);
+                tab.editing_freetext_id = exists(tab.editing_freetext_id, &tab.annotations.items);
+                tab.open_note_id = exists(tab.open_note_id, &tab.annotations.items);
+                tab.creating_comment_id = exists(tab.creating_comment_id, &tab.annotations.items);
+                tab.expanded_margin_anno_id =
+                    exists(tab.expanded_margin_anno_id, &tab.annotations.items);
+                tab.auto_save(auto_save);
+            }
+            if do_redo && tab.annotations.redo() {
+                tab.auto_save(auto_save);
+            }
+            if do_save {
+                tab.force_save();
+                saved_toast = true;
+            }
+            if zoom_in {
+                let target = tab.zoom * 1.25;
+                tab.zoom_around_point(target, None);
+                tab.last_zoom_activity_time = now_time;
+            }
+            if zoom_out {
+                let target = tab.zoom / 1.25;
+                tab.zoom_around_point(target, None);
+                tab.last_zoom_activity_time = now_time;
+            }
+            if fit_100 {
+                tab.zoom_around_point(1.0, None);
+                tab.last_zoom_activity_time = now_time;
+            }
+            if del_anno {
+                let target_id = tab
+                    .selected_anno_id
+                    .take()
+                    .or_else(|| tab.editing_freetext_id.take())
+                    .or_else(|| tab.open_note_id.take());
+                if let Some(sel_id) = target_id {
+                    tab.annotations.remove_by_id(sel_id);
+                    if tab.creating_comment_id == Some(sel_id) {
+                        tab.creating_comment_id = None;
+                    }
+                    if tab.expanded_margin_anno_id == Some(sel_id) {
+                        tab.expanded_margin_anno_id = None;
+                    }
+                    if tab.open_note_id == Some(sel_id) {
+                        tab.open_note_id = None;
+                    }
+                    if tab.editing_freetext_id == Some(sel_id) {
+                        tab.editing_freetext_id = None;
+                    }
+                    tab.auto_save(auto_save);
+                }
+            }
+            if prev_p && tab.current_page > 0 {
+                tab.jump_to_page(tab.current_page - 1);
+            }
+            if next_p && tab.current_page + 1 < tab.page_count() {
+                tab.jump_to_page(tab.current_page + 1);
+            }
+            if go_home {
+                tab.jump_to_page(0);
+            }
+            if go_end && tab.page_count() > 0 {
+                tab.jump_to_page(tab.page_count() - 1);
+            }
+        }
+        if saved_toast {
+            let msg = self.tr().saved_annotations_toast;
+            self.show_toast(ctx, msg);
+        }
+
+        // Snappy, zero-damping Ctrl + Mouse Wheel zoom with dynamic scroll-velocity acceleration!
+        // Automatically targets the right Split Pane when the pointer hovers over it, and yields to any overlay
+        // or hovered citation mini-viewer!
+        let over_link_preview = pointer_pos.is_some_and(|p| self.is_pointer_over_link_preview(p));
+        if !self.has_blocking_overlay() && !over_link_preview {
+            let over_split = self.split_pane.as_ref().is_some_and(|sp| {
+                pointer_pos.is_some_and(|p| sp.last_canvas_inner_rect.contains(p))
+            });
+            if raw_ctrl_wheel.abs() > 0.001 {
+                let dt = now_time - self.last_wheel_zoom_time;
+                if dt < 0.24 {
+                    self.wheel_zoom_streak = (self.wheel_zoom_streak + 0.38).min(1.6);
+                } else {
+                    self.wheel_zoom_streak = 0.0;
+                }
+                self.last_wheel_zoom_time = now_time;
+                // Sensitive base (~1.24x per notch) ramping up smoothly up to ~1.58x when spinning fast
+                let accel = 1.0 + self.wheel_zoom_streak * 0.48;
+                let step_exp = raw_ctrl_wheel * 0.22 * accel;
+                let factor = step_exp.exp().clamp(0.45, 2.4);
+                if over_split && let Some(sp) = self.split_pane.as_mut() {
+                    let new_zoom = sp.zoom * factor;
+                    sp.zoom_around_point(new_zoom, pointer_pos, now_time);
+                } else if let Some(tab) = self.current_tab_mut()
+                    && tab.meta.is_some()
+                {
+                    let new_zoom = tab.zoom * factor;
+                    tab.zoom_around_point(new_zoom, pointer_pos);
+                    tab.last_zoom_activity_time = now_time;
+                }
+            } else if (pinch_zoom - 1.0).abs() > 0.001 {
+                if over_split && let Some(sp) = self.split_pane.as_mut() {
+                    let new_zoom = sp.zoom * pinch_zoom.powf(1.35);
+                    sp.zoom_around_point(new_zoom, pointer_pos, now_time);
+                } else if let Some(tab) = self.current_tab_mut()
+                    && tab.meta.is_some()
+                {
+                    let new_zoom = tab.zoom * pinch_zoom.powf(1.35);
+                    tab.zoom_around_point(new_zoom, pointer_pos);
+                    tab.last_zoom_activity_time = now_time;
+                }
+            }
+        }
+    }
+
+    fn request_all_text_for_active(&mut self) {
+        if let Some(tab) = self.current_tab_mut()
+            && !tab.all_text_requested
+            && tab.meta.is_some()
+        {
+            tab.all_text_requested = true;
+            let doc_id = tab.doc_id;
+            self.engine.send(EngineCommand::ExtractAllText { doc_id });
+        }
+    }
+
+    fn request_all_text_for_all_tabs(&mut self) {
+        for tab in &mut self.tabs {
+            if !tab.all_text_requested && tab.meta.is_some() {
+                tab.all_text_requested = true;
+                self.engine
+                    .send(EngineCommand::ExtractAllText { doc_id: tab.doc_id });
+            }
+        }
+    }
+
+    fn open_global_search(&mut self) {
+        self.global_search_open = true;
+        self.focus_global_search = true;
+        self.doc_find_open = false;
+        self.toolbar_dropdown = None;
+        self.library_menu = None;
+        self.request_all_text_for_all_tabs();
+    }
+
+    fn toggle_doc_nav_drawer(&mut self) {
+        if self.doc_nav_panel.is_some() {
+            self.doc_nav_panel = None;
+            self.doc_nav_drag_collapsed = false;
+        } else {
+            self.doc_nav_panel = Some(self.last_doc_nav_panel);
+            self.doc_nav_drag_collapsed = false;
+            self.sidebar_open = false;
+        }
+    }
+
+    fn open_doc_nav_panel(&mut self, panel: DocNavPanel) {
+        self.last_doc_nav_panel = panel;
+        self.doc_nav_panel = Some(panel);
+        self.doc_nav_drag_collapsed = false;
+        self.sidebar_open = false;
+    }
+
+
+    fn paint_window_outer_border(&self, ctx: &egui::Context, pal: &ThemePalette) {
+        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if is_max {
+            return;
+        }
+        let rect = ctx.content_rect();
+        // Use Debug order painter so it never creates an interactive foreground area.
+        ctx.debug_painter().rect_stroke(
+            rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0, pal.line_window),
+            StrokeKind::Inside,
+        );
+    }
+    fn draw(&mut self, ui: &mut Ui) {
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        let ctx = ui.ctx().clone();
+        set_reduced_motion(&ctx, self.settings.reduce_motion);
+
+        // Intercept OS window close (Alt+F4 / taskbar close) if there are session edits
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_window_close {
+            if self.tabs.iter().any(|t| t.has_session_edits()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.pending_close = Some(PendingClose::Window);
+            }
+        }
+
+        if let Some(msg) = self.pending_toast.take() {
+            self.show_toast(&ctx, msg);
+        }
+
+        self.poll_ipc_and_hot_reload(&ctx);
+        self.poll_bg_file_ops(&ctx);
+        if let Some(upd_evt) = self.updater.poll() {
+            let is_en = self.lang() == ResolvedLang::EnUs;
+            match upd_evt {
+                crate::updater::UpdatePollEvent::UpdateFound { manual, version } => {
+                    if self.settings.skipped_update_version.as_deref() == Some(version.as_str())
+                        && manual
+                    {
+                        self.settings.skipped_update_version = None;
+                        self.settings.save();
+                    }
+                    if manual {
+                        self.updater.modal_open = true;
+                    }
+                }
+                crate::updater::UpdatePollEvent::UpToDate => {
+                    self.show_toast(
+                        &ctx,
+                        if is_en {
+                            format!("TocoReader v{} is up to date", env!("CARGO_PKG_VERSION"))
+                        } else {
+                            format!("当前 TocoReader v{} 已是最新版本", env!("CARGO_PKG_VERSION"))
+                        },
+                    );
+                }
+                crate::updater::UpdatePollEvent::Failed(err) => {
+                    self.show_toast(
+                        &ctx,
+                        if is_en {
+                            format!("Update check failed: {err}")
+                        } else {
+                            format!("检查更新失败：{err}")
+                        },
+                    );
+                }
+            }
+        }
+        self.process_engine_events(&ctx);
+        self.handle_window_resize_edges(&ctx);
+        self.handle_shortcuts(&ctx);
+
+        if self.tool == ToolMode::Signature
+            && (self.settings_open
+                || self.doc_find_open
+                || self.global_search_open
+                || self.properties_open
+                || self.note_wall_open
+                || self.toolbar_dropdown.is_some()
+                || self.context_menu.is_some())
+        {
+            self.tool = ToolMode::Select;
+        }
+        let pal = self.palette();
+        let immersive_fs = self.is_immersive_fullscreen(&ctx);
+
+        if immersive_fs {
+            // True Immersive Fullscreen: 100% document canvas, hover top edge to reveal floating tools!
+            self.show_split_pane(ui, &pal);
+            self.show_canvas(ui, &pal);
+            self.show_fullscreen_overlay_bar(&ctx, &pal);
+        } else {
+            // Notion-style panel order:
+            // Full-height Docked Workspace Sidebar FIRST (pushes BOTH Top Tab Bar AND Main Content right together!)
+            let sidebar_w = self.show_sidebar_drawer(ui, &pal);
+            self.show_titlebar_and_tabs(ui, &pal, sidebar_w);
+            self.show_reader_bar(ui, &pal);
+            let doc_nav_edge = self.show_doc_nav_drawer(ui, &pal);
+            self.show_split_pane(ui, &pal);
+            self.show_canvas(ui, &pal);
+            // Flicker-free permanent chrome & resize handles rendered directly inside root `ui` right above panels (still below all modals/popovers!)
+            self.show_top_left_chrome(ui, &pal, sidebar_w);
+            self.show_panel_resize_handles(ui, &pal, sidebar_w, doc_nav_edge);
+            self.show_sidebar_footer_menu(&ctx, &pal);
+        }
+
+        self.show_doc_find_bar(&ctx, &pal);
+        self.show_library_menu(&ctx, &pal);
+        self.show_collection_dialog(&ctx, &pal);
+        self.show_global_search_modal(&ctx, &pal);
+        self.show_toolbar_dropdown(&ctx, &pal);
+        self.show_active_context_menu(&ctx, &pal);
+        self.show_properties_modal(&ctx, &pal);
+        self.show_close_confirm_modal(&ctx, &pal);
+        self.show_delete_pages_confirm_modal(&ctx, &pal);
+        self.show_theme_sync_modal(&ctx, &pal);
+        self.show_password_modal(&ctx, &pal);
+        self.show_link_hover_preview_card(&ctx, &pal);
+        self.show_note_image_lightbox(&ctx, &pal);
+        self.show_note_wall_modal(&ctx, &pal);
+        self.show_card_export_modal(&ctx, &pal);
+        self.show_signature_modal(&ctx, &pal);
+        self.show_update_modal(&ctx, &pal);
+        self.show_page_thumb_context_menu(&ctx, &pal);
+        self.show_busy_op_pill(&ctx, &pal);
+
+        let outcome = show_settings_modal(
+            &ctx,
+            &pal,
+            &mut self.settings_open,
+            &mut self.settings_section,
+            &mut self.settings,
+            &mut self.settings_pos,
+        );
+        if outcome.theme_changed {
+            apply_theme(&ctx, self.settings.app_theme);
+        }
+        if outcome.tone_changed {
+            for tab in &mut self.tabs {
+                tab.invalidate_page_textures();
+            }
+            if let Some(sp) = &mut self.split_pane {
+                sp.invalidate_regions();
+            }
+            self.invalidate_all_link_previews();
+        }
+        if outcome.layout_changed {
+            let layout = self.settings.default_layout;
+            let vp = self.last_viewport_size;
+            if let Some(tab) = self.current_tab_mut() {
+                tab.layout_mode = layout;
+                tab.recompute_fit_zoom(vp);
+            }
+        }
+        if let Some(msg) = outcome.toast {
+            self.show_toast(&ctx, msg);
+        }
+        if outcome.check_updates {
+            self.settings_open = false;
+            self.updater.modal_open = true;
+            if self.updater.status.release().is_none() {
+                self.updater.start_check(&ctx, true);
+            }
+        }
+
+        let pal_final = self.palette();
+        self.show_toast_overlay(&ctx, &pal_final);
+        self.paint_window_outer_border(&ctx, &pal_final);
+    }
+}
+
+impl eframe::App for OpenPdfApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+
+    fn on_exit(&mut self) {
+        let auto = self.settings.auto_save_annotations;
+        for tab in &mut self.tabs {
+            if let Some(path) = tab.meta.as_ref().and_then(|m| m.path.clone()) {
+                self.settings.remember_page(&path, tab.current_page);
+            }
+            tab.auto_save(auto);
+        }
+        self.settings.last_session = if self.settings.restore_last_session {
+            self.capture_saved_session()
+        } else {
+            None
+        };
+        self.settings.save();
+    }
+}
+

@@ -1,0 +1,1346 @@
+//! Reading controls stay on the same row when markup is opened.
+use super::*;
+use crate::theme::{BUTTON_SIZE, CONTROL_RADIUS, GAP, ICON_SIZE, body, tabular_body};
+
+const MARKUP_HEIGHT: f32 = 44.0;
+const TOOL_SLOTS: [(ToolMode, Icon); 8] = [
+    (ToolMode::Highlight, Icon::Highlight),
+    (ToolMode::Underline, Icon::Underline),
+    (ToolMode::Strikeout, Icon::Strikeout),
+    (ToolMode::RectBox, Icon::RectBox),
+    (ToolMode::Pen, Icon::Pen),
+    (ToolMode::Note, Icon::Note),
+    (ToolMode::FreeText, Icon::TypeText),
+    (ToolMode::Eraser, Icon::Eraser),
+];
+
+fn tool_label(mode: ToolMode, t: &Strings) -> &'static str {
+    match mode {
+        ToolMode::Highlight => t.tool_highlight,
+        ToolMode::Underline => t.tool_underline,
+        ToolMode::Strikeout => t.tool_strikeout,
+        ToolMode::RectBox => t.tool_rect,
+        ToolMode::Pen => t.tool_pen,
+        ToolMode::Note => t.tool_note,
+        ToolMode::FreeText => t.tool_freetext,
+        ToolMode::Signature => t.tool_signature,
+        ToolMode::Eraser => t.tool_eraser,
+        ToolMode::Snapshot => t.snapshot,
+        ToolMode::Select => "",
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Metrics {
+    compact: bool,
+    side: f32,
+    gap: f32,
+    entry: f32,
+    total: f32,
+    percent: f32,
+    picker: f32,
+    markup_w: f32,
+}
+
+impl Metrics {
+    fn new(width: f32, markup_label_w: f32) -> Self {
+        if width < 560.0 {
+            Self {
+                compact: true,
+                side: 26.0,
+                gap: 2.0,
+                entry: 36.0,
+                total: 36.0,
+                percent: 42.0,
+                picker: 32.0,
+                markup_w: 26.0,
+            }
+        } else if width < 740.0 {
+            Self {
+                compact: true,
+                side: 28.0,
+                gap: 2.0,
+                entry: 40.0,
+                total: 42.0,
+                percent: 48.0,
+                picker: 36.0,
+                markup_w: 28.0,
+            }
+        } else {
+            // Adaptive markup pill width: icon (18) + left pad (10) + gap (6) + measured text + right pad (12)
+            let markup_w = (markup_label_w + 46.0).ceil().clamp(72.0, 124.0);
+            Self {
+                compact: false,
+                side: BUTTON_SIZE,
+                gap: GAP,
+                entry: 50.0,
+                total: 50.0,
+                percent: 58.0,
+                picker: 44.0,
+                markup_w,
+            }
+        }
+    }
+
+    fn nav_width(self) -> f32 {
+        4.0 * self.side
+            + self.entry
+            + self.total
+            + self.percent
+            + self.picker
+            + self.markup_w
+            + 24.0
+            + 11.0 * self.gap
+    }
+
+    fn markup_width(self) -> f32 {
+        // 8 tools + Save button + Color picker + Stroke picker + 2 separators
+        let buttons = TOOL_SLOTS.len() as f32 + 1.0;
+        self.side * buttons + self.picker * 2.0 + 16.0 + (buttons + 3.0) * self.gap
+    }
+
+    fn button(
+        self,
+        ui: &mut Ui,
+        pal: &ThemePalette,
+        icon: Icon,
+        active: bool,
+        enabled: bool,
+        tip: &str,
+    ) -> egui::Response {
+        if self.compact {
+            icon_button_sized(
+                ui,
+                pal,
+                icon,
+                Vec2::splat(self.side),
+                16.0,
+                active,
+                enabled,
+                tip,
+            )
+        } else {
+            icon_button(ui, pal, icon, active, enabled, tip)
+        }
+    }
+}
+
+// A group has a stable ID, even when the adjacent groups change their contents.
+fn group(ui: &mut Ui, id: &'static str, rect: Rect, gap: f32, add: impl FnOnce(&mut Ui)) {
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .id_salt(id)
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            add(ui);
+            #[cfg(test)]
+            assert!(
+                rect.expand(1.5).contains_rect(ui.min_rect()),
+                "{id} bounds {rect:?} actual {:?}",
+                ui.min_rect()
+            );
+        },
+    );
+}
+
+fn control(
+    ui: &mut Ui,
+    pal: &ThemePalette,
+    size: Vec2,
+    active: bool,
+    label: &str,
+) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+    let fill = if resp.is_pointer_button_down_on() || active {
+        pal.active_gray
+    } else if resp.hovered() {
+        pal.hover_gray
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(r, CONTROL_RADIUS, fill);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(label)
+}
+
+fn chevron(ui: &Ui, rect: Rect, ink: Color32) {
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(rect.right_center() - Vec2::new(9.0, 0.0), Vec2::splat(12.0)),
+        Icon::ChevronDown,
+        ink,
+    );
+}
+
+impl OpenPdfApp {
+    pub(super) fn toggle_markup(&mut self) {
+        self.markup_open = !self.markup_open;
+        self.toolbar_dropdown = None;
+        if !self.markup_open || self.tool == ToolMode::Snapshot {
+            self.tool = ToolMode::Select;
+        }
+    }
+
+    pub(super) fn toggle_page_bookmark(&mut self, ctx: &egui::Context) {
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let Some(tab) = self.current_tab_mut().filter(|t| t.meta.is_some()) else {
+            return;
+        };
+        let page = tab.current_page;
+        let default_lbl = if is_en {
+            format!("Page {}", page + 1)
+        } else {
+            format!("第 {} 页", page + 1)
+        };
+        let added = tab.annotations.toggle_page_bookmark(page, 0.0, default_lbl);
+        tab.save_bookmarks_silently();
+        if added && self.doc_nav_panel.is_none() {
+            self.doc_nav_cue_until = ctx.input(|i| i.time) + 1.15;
+            ctx.request_repaint();
+        }
+        let msg = if is_en {
+            if added {
+                format!("Bookmarked page {}", page + 1)
+            } else {
+                format!("Removed bookmark on page {}", page + 1)
+            }
+        } else {
+            let verb = if added { "添加" } else { "移除" };
+            format!("已{verb}第 {} 页书签", page + 1)
+        };
+        self.show_toast(ctx, msg);
+    }
+
+    pub(super) fn show_reader_bar(&mut self, ui: &mut Ui, pal: &ThemePalette) {
+        let Some(tab) = self.current_tab().filter(|t| !t.is_blank) else {
+            return;
+        };
+        let t = self.tr();
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let loaded = tab.meta.is_some();
+        let expanded = self.markup_open && loaded;
+        let height = TOOLBAR_HEIGHT + if expanded { MARKUP_HEIGHT } else { 0.0 };
+
+        egui::Panel::top("reader_bar")
+            .exact_size(height)
+            .frame(Frame::NONE.fill(pal.bg_surface))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                let full = ui.max_rect();
+                let row = Rect::from_min_size(full.min, Vec2::new(full.width(), TOOLBAR_HEIGHT));
+                let toggle_lbl = if self.tool == ToolMode::Snapshot {
+                    t.snapshot
+                } else {
+                    t.markup
+                };
+                let markup_label_w = ui
+                    .painter()
+                    .layout_no_wrap(toggle_lbl.to_owned(), body(), pal.ink_primary)
+                    .size()
+                    .x;
+                let m = Metrics::new(full.width(), markup_label_w);
+                let pad = if m.compact { 6.0 } else { 12.0 };
+                let line = |y: f32| {
+                    [
+                        Pos2::new(full.left(), y - 0.5),
+                        Pos2::new(full.right(), y - 0.5),
+                    ]
+                };
+                ui.painter()
+                    .line_segment(line(full.bottom()), Stroke::new(1.0, pal.line_hair));
+                if !loaded {
+                    let label = if self.current_tab().is_some_and(|t| t.load_error.is_some()) {
+                        t.cannot_open_doc
+                    } else {
+                        t.opening_doc
+                    };
+                    ui.painter().text(
+                        row.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        body(),
+                        pal.ink_secondary,
+                    );
+                    return;
+                }
+
+                // Top-left unified document inspector toggle (Pages / Outline / Bookmarks / Annotations)
+                let left_w = m.side;
+                let left = Rect::from_min_size(
+                    Pos2::new(row.left() + pad, row.top()),
+                    Vec2::new(left_w, row.height()),
+                );
+                group(ui, "doc_nav_toggles", left, m.gap, |ui| {
+                    let nav_active = self.doc_nav_panel.is_some() && !self.doc_nav_drag_collapsed;
+                    let nav_btn = m.button(
+                        ui,
+                        pal,
+                        if nav_active { Icon::PagesActive } else { Icon::Pages },
+                        nav_active,
+                        true,
+                        if nav_active { t.close_doc_nav_tip } else { t.doc_nav_tip },
+                    );
+                    // Subtle non-intrusive ambient cue when a bookmark/note is saved while drawer is closed
+                    let now_t = ui.input(|i| i.time);
+                    if !nav_active && now_t < self.doc_nav_cue_until {
+                        let rem = ((self.doc_nav_cue_until - now_t) / 1.15).clamp(0.0, 1.0) as f32;
+                        let pulse = (rem * std::f32::consts::PI).sin().clamp(0.0, 1.0);
+                        ui.painter().rect_stroke(
+                            nav_btn.rect,
+                            CONTROL_RADIUS,
+                            Stroke::new(1.25, with_alpha_factor(pal.brand_accent, 0.55 * pulse)),
+                            StrokeKind::Inside,
+                        );
+                        ui.ctx().request_repaint();
+                    }
+                    if nav_btn.clicked() {
+                        self.doc_nav_cue_until = -10.0;
+                        self.toggle_doc_nav_drawer();
+                    }
+                });
+
+                // Top-right document actions: [Find] [Categorize] [Fullscreen] [More]
+                let tools_w = m.side * 4.0 + m.gap * 3.0;
+                let right = Rect::from_min_size(
+                    Pos2::new(row.right() - pad - tools_w, row.top()),
+                    Vec2::new(tools_w, row.height()),
+                );
+                let cur_path = self
+                    .current_tab()
+                    .and_then(|t| t.meta.as_ref())
+                    .and_then(|meta| meta.path.clone());
+                let cur_col = cur_path
+                    .as_ref()
+                    .and_then(|p| self.settings.collection_for_path(p))
+                    .cloned();
+                let is_fs = self.is_immersive_fullscreen(ui.ctx());
+                group(ui, "file_actions", right, m.gap, |ui| {
+                    let find_resp = m.button(
+                        ui,
+                        pal,
+                        Icon::find_action(self.doc_find_open),
+                        self.doc_find_open,
+                        true,
+                        if self.doc_find_open { t.close_search_tip } else { t.find_in_doc_tip },
+                    );
+                    if find_resp.clicked() {
+                        self.doc_find_open = !self.doc_find_open;
+                        if self.doc_find_open {
+                            self.focus_search_input = true;
+                            self.request_all_text_for_active();
+                        }
+                    }
+
+                    let cat_open = matches!(
+                        self.toolbar_dropdown,
+                        Some(ToolbarDropdown::Categorize { .. })
+                    );
+                    let cat_tip = match &cur_col {
+                        Some(c) => {
+                            if is_en {
+                                format!("Category: {} (click to change)", c.name)
+                            } else {
+                                format!("已归类：{}（点击更改）", c.name)
+                            }
+                        }
+                        None => t.categorize_doc_tip.into(),
+                    };
+                    let (cat_r, cat_resp) = ui.allocate_exact_size(
+                        Vec2::splat(m.side),
+                        if cur_path.is_some() {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        },
+                    );
+                    let cat_hov = ui.ctx().animate_bool_with_time(
+                        cat_resp.id.with("hov"),
+                        cur_path.is_some() && cat_resp.hovered(),
+                        0.11,
+                    );
+                    if cat_open || (cur_path.is_some() && cat_resp.is_pointer_button_down_on()) {
+                        ui.painter()
+                            .rect_filled(cat_r, CONTROL_RADIUS, pal.active_gray);
+                    } else if cat_hov > 0.01 {
+                        ui.painter().rect_filled(
+                            cat_r,
+                            CONTROL_RADIUS,
+                            with_alpha_factor(pal.hover_gray, cat_hov),
+                        );
+                    }
+                    let icon_box = Rect::from_center_size(
+                        cat_r.center(),
+                        Vec2::splat(if m.compact { 16.0 } else { ICON_SIZE }),
+                    );
+                    if let Some(ref c) = cur_col {
+                        paint_category_icon_animated(
+                            ui.painter(),
+                            icon_box,
+                            Id::new("reader_cat_ico"),
+                            c.resolved_icon_key(),
+                            1.85,
+                            IconVisualState {
+                                active: cat_open,
+                                hovered: cur_path.is_some() && cat_resp.hovered(),
+                                down: cur_path.is_some() && cat_resp.is_pointer_button_down_on(),
+                                value: None,
+                            },
+                            c.resolved_color(pal.dark),
+                        );
+                    } else {
+                        let ink = if cur_path.is_none() {
+                            with_alpha_factor(pal.ink_secondary, 0.42)
+                        } else if cat_open {
+                            pal.ink_primary
+                        } else {
+                            lerp_color(pal.ink_secondary, pal.ink_primary, cat_hov)
+                        };
+                        paint_icon_animated(
+                            ui.painter(),
+                            icon_box,
+                            Id::new("reader_cat_ico"),
+                            Icon::Categorize,
+                            IconVisualState {
+                                active: cat_open,
+                                hovered: cur_path.is_some() && cat_resp.hovered(),
+                                down: cur_path.is_some() && cat_resp.is_pointer_button_down_on(),
+                                value: None,
+                            },
+                            ink,
+                        );
+                    }
+                    let cat = if cur_path.is_some() {
+                        cat_resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(cat_tip)
+                    } else {
+                        cat_resp
+                    };
+                    if cat.clicked() && cur_path.is_some() {
+                        self.toolbar_dropdown = (!cat_open).then_some(ToolbarDropdown::Categorize {
+                            pos: cat.rect.right_bottom() + Vec2::new(0.0, 6.0),
+                            trigger: cat.rect,
+                        });
+                    }
+
+                    if m.button(
+                        ui,
+                        pal,
+                        if is_fs {
+                            Icon::ExitFullscreen
+                        } else {
+                            Icon::Fullscreen
+                        },
+                        is_fs,
+                        true,
+                        if is_fs {
+                            t.fullscreen_exit_tip
+                        } else {
+                            t.fullscreen_enter_tip
+                        },
+                    )
+                    .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        self.toggle_fullscreen(&ctx);
+                    }
+
+                    let open =
+                        matches!(self.toolbar_dropdown, Some(ToolbarDropdown::DocMore { .. }));
+                    let more = m.button(ui, pal, Icon::More, open, true, t.doc_more_tip);
+                    if more.clicked() {
+                        self.toolbar_dropdown = (!open).then_some(ToolbarDropdown::DocMore {
+                            pos: more.rect.right_bottom() + Vec2::new(0.0, 6.0),
+                            trigger: more.rect,
+                        });
+                    }
+                });
+
+                // Centered unified reading strip
+                let nav_w = m.nav_width();
+                let sep_pad = if m.compact { 4.0 } else { 8.0 };
+                let min_cx = left.right() + sep_pad + nav_w * 0.5;
+                let max_cx = right.left() - sep_pad - nav_w * 0.5;
+                let nav_cx = if min_cx <= max_cx {
+                    row.center().x.clamp(min_cx, max_cx)
+                } else {
+                    (left.right() + right.left()) * 0.5
+                };
+                let nav = Rect::from_center_size(
+                    Pos2::new(nav_cx, row.center().y),
+                    Vec2::new(nav_w, row.height()),
+                );
+                group(ui, "reading_nav", nav, m.gap, |ui| {
+                    self.reading_controls(ui, pal, m, expanded)
+                });
+                if expanded {
+                    ui.painter()
+                        .line_segment(line(row.bottom()), Stroke::new(0.75, pal.line_hair));
+                    let markup_y = row.bottom() + MARKUP_HEIGHT * 0.5;
+                    let ur_w = m.side * 2.0 + m.gap;
+                    let sig_lbl = if is_en { "Sign" } else { "签名" };
+                    let sig_w = if m.compact { m.side } else { 76.0 };
+                    let center_w = m.markup_width();
+                    let fits_sides = (row.width() - center_w) * 0.5 >= ur_w.max(sig_w) + 18.0;
+
+                    let bar = if fits_sides {
+                        Rect::from_center_size(
+                            Pos2::new(row.center().x, markup_y),
+                            Vec2::new(center_w, MARKUP_HEIGHT),
+                        )
+                    } else {
+                        // Narrow window: reserve room on the right for the overflow button so Undo/Redo/Sign NEVER vanish!
+                        let overflow_reserve = m.side + 12.0;
+                        let avail_center = (row.width() - overflow_reserve - 12.0).max(center_w);
+                        let cx = row.left() + 6.0 + avail_center * 0.5;
+                        Rect::from_center_size(
+                            Pos2::new(cx.min(row.right() - overflow_reserve - center_w * 0.5), markup_y),
+                            Vec2::new(center_w, MARKUP_HEIGHT),
+                        )
+                    };
+                    group(ui, "markup_tools", bar, m.gap, |ui| {
+                        self.markup_controls(ui, pal, m)
+                    });
+
+                    if fits_sides {
+                        // Left-side Undo / Redo quick actions (symmetric with right-side Signature pill)
+                        let ur_rect = Rect::from_center_size(
+                            Pos2::new(row.left() + 14.0 + ur_w * 0.5, markup_y),
+                            Vec2::new(ur_w, MARKUP_HEIGHT),
+                        );
+                        let (can_undo, can_redo) = self
+                            .current_tab()
+                            .map(|tb| (tb.annotations.can_undo(), tb.annotations.can_redo()))
+                            .unwrap_or((false, false));
+                        let auto_save = self.settings.auto_save_annotations;
+                        let undo_tip = if is_en { "Undo (Ctrl+Z)" } else { "撤销 (Ctrl+Z)" };
+                        let redo_tip = if is_en { "Redo (Ctrl+Y)" } else { "重做 (Ctrl+Y)" };
+                        group(ui, "markup_undo_redo", ur_rect, m.gap, |ui| {
+                            if m.button(ui, pal, Icon::Undo, false, can_undo, undo_tip).clicked()
+                                && let Some(tab) = self.current_tab_mut()
+                                && tab.annotations.undo()
+                            {
+                                let exists = |id: Option<u64>, items: &[Annotation]| {
+                                    id.filter(|&i| items.iter().any(|a| a.id == i))
+                                };
+                                tab.selected_anno_id =
+                                    exists(tab.selected_anno_id, &tab.annotations.items);
+                                tab.editing_freetext_id =
+                                    exists(tab.editing_freetext_id, &tab.annotations.items);
+                                tab.open_note_id = exists(tab.open_note_id, &tab.annotations.items);
+                                tab.creating_comment_id =
+                                    exists(tab.creating_comment_id, &tab.annotations.items);
+                                tab.expanded_margin_anno_id =
+                                    exists(tab.expanded_margin_anno_id, &tab.annotations.items);
+                                tab.auto_save(auto_save);
+                            }
+                            if m.button(ui, pal, Icon::Redo, false, can_redo, redo_tip).clicked()
+                                && let Some(tab) = self.current_tab_mut()
+                                && tab.annotations.redo()
+                            {
+                                tab.auto_save(auto_save);
+                            }
+                        });
+
+                        // Right-side Signature action button with dedicated `Icon::Signature`
+                        let sig_r = Rect::from_center_size(
+                            Pos2::new(row.right() - 14.0 - sig_w * 0.5, markup_y),
+                            Vec2::new(sig_w, m.side),
+                        );
+                        let sig_active = self.tool == ToolMode::Signature || self.signature_modal_open;
+                        let sig_resp = ui
+                            .interact(sig_r, Id::new("markup_sig_btn"), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(t.tool_signature);
+                        let sig_hov = ui.ctx().animate_bool_with_time(
+                            Id::new("markup_sig_hov"),
+                            sig_resp.hovered() && !sig_active,
+                            0.10,
+                        );
+                        if sig_active || sig_resp.is_pointer_button_down_on() {
+                            ui.painter()
+                                .rect_filled(sig_r, CONTROL_RADIUS, pal.active_gray);
+                        } else if sig_hov > 0.01 {
+                            ui.painter().rect_filled(
+                                sig_r,
+                                CONTROL_RADIUS,
+                                with_alpha_factor(pal.hover_gray, sig_hov),
+                            );
+                        }
+                        let sig_ink = if sig_active || sig_resp.hovered() {
+                            pal.ink_primary
+                        } else {
+                            pal.ink_secondary
+                        };
+                        if m.compact {
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(sig_r.center(), Vec2::splat(16.0)),
+                                Icon::Signature,
+                                sig_ink,
+                            );
+                        } else {
+                            let g = ui.painter().layout_no_wrap(sig_lbl.to_owned(), body(), sig_ink);
+                            let total_w = 15.0 + 5.0 + g.size().x;
+                            let sx = (sig_r.center().x - total_w * 0.5).round();
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(
+                                    Pos2::new(sx + 7.5, sig_r.center().y),
+                                    Vec2::splat(15.0),
+                                ),
+                                Icon::Signature,
+                                sig_ink,
+                            );
+                            ui.painter().galley(
+                                Pos2::new(sx + 20.0, sig_r.center().y - g.size().y * 0.5),
+                                g,
+                                sig_ink,
+                            );
+                        }
+                        if sig_resp.clicked() {
+                            self.open_signature_modal();
+                        }
+                    } else {
+                        // Narrow-window overflow button: keeps Undo, Redo, and Signature one click away!
+                        let ov_r = Rect::from_center_size(
+                            Pos2::new(row.right() - 6.0 - m.side * 0.5, markup_y),
+                            Vec2::splat(m.side),
+                        );
+                        let ov_open = matches!(
+                            self.toolbar_dropdown,
+                            Some(ToolbarDropdown::MarkupOverflow { .. })
+                        );
+                        let ov_tip = if is_en {
+                            "Undo, Redo & Signature"
+                        } else {
+                            "撤销、重做与电子签名"
+                        };
+                        let ov_resp = ui
+                            .interact(ov_r, Id::new("markup_overflow_btn"), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(ov_tip);
+                        if ov_open || ov_resp.is_pointer_button_down_on() {
+                            ui.painter()
+                                .rect_filled(ov_r, CONTROL_RADIUS, pal.active_gray);
+                        } else if ov_resp.hovered() {
+                            ui.painter()
+                                .rect_filled(ov_r, CONTROL_RADIUS, pal.hover_gray);
+                        }
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(ov_r.center(), Vec2::splat(16.0)),
+                            Icon::More,
+                            if ov_open || ov_resp.hovered() {
+                                pal.ink_primary
+                            } else {
+                                pal.ink_secondary
+                            },
+                        );
+                        if ov_resp.clicked() {
+                            self.toolbar_dropdown =
+                                (!ov_open).then_some(ToolbarDropdown::MarkupOverflow {
+                                    pos: ov_r.right_bottom() + Vec2::new(0.0, 6.0),
+                                    trigger: ov_r,
+                                });
+                        }
+                    }
+                }
+            });
+    }
+
+    /// Hover-to-reveal floating reading pill in Immersive Fullscreen Mode:
+    /// Document fills 100% of the screen by default; moving pointer to the top edge smoothly
+    /// reveals focused reading controls, search, theme toggle, and exit-fullscreen button.
+    pub(super) fn show_fullscreen_overlay_bar(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        let screen = ctx.content_rect();
+        let has_doc = self
+            .current_tab()
+            .is_some_and(|t| !t.is_blank && t.meta.is_some());
+        let expanded = has_doc && self.markup_open;
+        let keep_open = self.toolbar_dropdown.is_some()
+            || self.doc_find_open
+            || self.global_search_open
+            || self.settings_open
+            || expanded
+            || ctx.egui_wants_keyboard_input();
+
+        let now = ctx.input(|i| i.time);
+        // Use hover_pos().or(latest_pos()) so slamming the pointer to the very top screen edge (y=0)
+        // in Windows fullscreen ALWAYS triggers and never drops to None!
+        let pointer_pos = ctx.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()));
+        let pointer_y = pointer_pos.map(|p| p.y);
+        // Generous top hover detection zone (40px) so users don't have to slam to y=0 to reveal tools.
+        let trigger_zone = 40.0;
+        let stay_zone = if expanded { 172.0 } else { 112.0 };
+        let in_intro_grace = now < self.fullscreen_intro_until;
+        if in_intro_grace {
+            ctx.request_repaint_after(std::time::Duration::from_millis(32));
+            self.fullscreen_bar_revealed = true;
+        } else if keep_open || pointer_y.is_some_and(|y| y <= trigger_zone) {
+            self.fullscreen_bar_revealed = true;
+        } else if self.fullscreen_bar_revealed && pointer_y.is_some_and(|y| y > stay_zone) {
+            self.fullscreen_bar_revealed = false;
+        }
+
+        let reveal_t = ctx.animate_bool_with_time(
+            Id::new("fs_top_bar_anim"),
+            self.fullscreen_bar_revealed,
+            0.16,
+        );
+        // Drive smooth 60fps frames throughout the entire slide-in / slide-out transition
+        if reveal_t > 0.002 && reveal_t < 0.998 {
+            ctx.request_repaint();
+        }
+
+        // Subtle quiet top-center affordance pill + invisible top-edge hover sensor when hidden
+        if reveal_t <= 0.01 {
+            egui::Area::new(Id::new("fs_top_hint_grip"))
+                .order(Order::Foreground)
+                .fixed_pos(Pos2::new(screen.left(), 0.0))
+                .show(ctx, |ui| {
+                    let (strip, sresp) = ui.allocate_exact_size(
+                        Vec2::new(screen.width(), 14.0),
+                        Sense::hover(),
+                    );
+                    if sresp.hovered() {
+                        self.fullscreen_bar_revealed = true;
+                        ctx.request_repaint();
+                    }
+                    let grip = Rect::from_center_size(
+                        Pos2::new(strip.center().x.round(), 6.0),
+                        Vec2::new(44.0, 4.0),
+                    );
+                    ui.painter().rect_filled(
+                        grip,
+                        MICRO_RADIUS,
+                        with_alpha_factor(pal.ink_muted, 0.28),
+                    );
+                });
+            return;
+        }
+
+        let t = self.tr();
+        let ease = ease_out_cubic(reveal_t);
+        let toggle_lbl = if self.tool == ToolMode::Snapshot {
+            t.snapshot
+        } else {
+            t.markup
+        };
+        let (markup_label_w, exit_label_w) = ctx.fonts_mut(|f| {
+            let mw = f
+                .layout_no_wrap(toggle_lbl.to_owned(), body(), pal.ink_primary)
+                .size()
+                .x;
+            let ew = f
+                .layout_no_wrap(t.exit_fullscreen.to_owned(), body(), pal.ink_primary)
+                .size()
+                .x;
+            (mw, ew)
+        });
+        let m = Metrics::new(screen.width(), markup_label_w);
+        let row_h = 44.0;
+        let total_h = row_h + if expanded { MARKUP_HEIGHT } else { 0.0 };
+        let extra_tools_w = if has_doc {
+            m.side * 3.0 + m.gap * 3.0 + 16.0
+        } else {
+            (exit_label_w + 52.0).ceil().max(116.0)
+        };
+        let bar_w = if has_doc {
+            (m.nav_width() + extra_tools_w + 24.0)
+                .max(if expanded { m.markup_width() + 24.0 } else { 0.0 })
+                .min(screen.width() - 24.0)
+        } else {
+            (extra_tools_w + 32.0).min(screen.width() - 24.0)
+        };
+        let target_y = 10.0;
+        let hidden_y = -(total_h + 12.0);
+        let y = hidden_y + (target_y - hidden_y) * ease;
+        let x = (screen.center().x - bar_w * 0.5).round();
+
+        egui::Area::new(Id::new("openpdf_fs_floating_bar"))
+            .order(Order::Foreground)
+            .fixed_pos(Pos2::new(x, y))
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(pal.bg_popover)
+                    .corner_radius(POPOVER_RADIUS)
+                    .stroke(Stroke::new(1.0, pal.line_hair))
+                    .shadow(pal.popover_shadow)
+                    .inner_margin(Margin::symmetric(10, 0))
+                    .show(ui, |ui| {
+                        let inner_w = (bar_w - 20.0).max(80.0);
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                        let (row_r, _) =
+                            ui.allocate_exact_size(Vec2::new(inner_w, row_h), Sense::hover());
+                        if !has_doc {
+                            let exit_r = Rect::from_center_size(
+                                row_r.center(),
+                                Vec2::new(extra_tools_w.min(inner_w), 32.0),
+                            );
+                            let resp = ui
+                                .interact(exit_r, Id::new("fs_blank_exit"), Sense::click())
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            if resp.hovered() {
+                                ui.painter().rect_filled(exit_r, CONTROL_RADIUS, pal.hover_gray);
+                            }
+                            let g = ui
+                                .painter()
+                                .layout_no_wrap(t.exit_fullscreen.to_owned(), body(), pal.ink_primary);
+                            let total_w = 16.0 + 6.0 + g.size().x;
+                            let sx = (exit_r.center().x - total_w * 0.5).round();
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(
+                                    Pos2::new(sx + 8.0, exit_r.center().y),
+                                    Vec2::splat(16.0),
+                                ),
+                                Icon::ExitFullscreen,
+                                pal.ink_primary,
+                            );
+                            ui.painter().galley(
+                                Pos2::new(sx + 22.0, exit_r.center().y - g.size().y * 0.5),
+                                g,
+                                pal.ink_primary,
+                            );
+                            if resp.clicked() {
+                                self.toggle_fullscreen(ctx);
+                            }
+                            return;
+                        }
+
+                        // Left/center: full reading controls
+                        let nav_w = m.nav_width();
+                        let right_w = m.side * 3.0 + m.gap * 3.0 + 8.0;
+                        let content_w = nav_w + right_w;
+                        let start_x = row_r.center().x - content_w * 0.5;
+                        let nav_rect = Rect::from_min_size(
+                            Pos2::new(start_x, row_r.top()),
+                            Vec2::new(nav_w, row_h),
+                        );
+                        group(ui, "fs_reading_nav", nav_rect, m.gap, |ui| {
+                            self.reading_controls(ui, pal, m, expanded)
+                        });
+
+                        let right_rect = Rect::from_min_size(
+                            Pos2::new(nav_rect.right(), row_r.top()),
+                            Vec2::new(right_w, row_h),
+                        );
+                        group(ui, "fs_actions", right_rect, m.gap, |ui| {
+                            subtle_v_sep(ui, pal);
+                            if m.button(
+                                ui,
+                                pal,
+                                Icon::find_action(self.doc_find_open),
+                                self.doc_find_open,
+                                true,
+                                if self.doc_find_open { t.close_search_tip } else { t.find_in_doc_tip },
+                            )
+                            .clicked()
+                            {
+                                self.doc_find_open = !self.doc_find_open;
+                                if self.doc_find_open {
+                                    self.focus_search_input = true;
+                                    self.request_all_text_for_active();
+                                }
+                            }
+                            let theme_icon = if pal.dark { Icon::Sun } else { Icon::Moon };
+                            if m.button(
+                                ui,
+                                pal,
+                                theme_icon,
+                                false,
+                                true,
+                                if pal.dark { t.switch_to_light } else { t.switch_to_dark },
+                            )
+                            .clicked()
+                            {
+                                self.toggle_theme_action(ctx);
+                            }
+                            if m.button(
+                                ui,
+                                pal,
+                                Icon::ExitFullscreen,
+                                false,
+                                true,
+                                t.fullscreen_exit_tip,
+                            )
+                            .clicked()
+                            {
+                                self.toggle_fullscreen(ctx);
+                            }
+                        });
+
+                        if expanded {
+                            let sep_y = row_r.bottom().round() - 0.5;
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(row_r.left() + 4.0, sep_y),
+                                    Pos2::new(row_r.right() - 4.0, sep_y),
+                                ],
+                                Stroke::new(1.0, pal.line_hair),
+                            );
+                            let (mr, _) = ui.allocate_exact_size(
+                                Vec2::new(inner_w, MARKUP_HEIGHT),
+                                Sense::hover(),
+                            );
+                            let bar = Rect::from_center_size(
+                                mr.center(),
+                                Vec2::new(m.markup_width(), MARKUP_HEIGHT),
+                            );
+                            group(ui, "fs_markup_tools", bar, m.gap, |ui| {
+                                self.markup_controls(ui, pal, m)
+                            });
+                        }
+                    });
+            });
+    }
+
+    fn reading_controls(&mut self, ui: &mut Ui, pal: &ThemePalette, m: Metrics, expanded: bool) {
+        let t = self.tr();
+        let Some(tab) = self.current_tab() else {
+            return;
+        };
+        // 1) View / Layout / Rotate dropdown (LEFT of page navigation)
+        let view_icon = match (tab.layout_mode, tab.fit_mode) {
+            (PageLayoutMode::TwoPageSpread, _) => Icon::TwoPage,
+            (_, FitMode::FitWidth) => Icon::FitWidth,
+            (_, FitMode::FitPage) => Icon::FitPage,
+            _ => Icon::SinglePage,
+        };
+        let view_open = matches!(self.toolbar_dropdown, Some(ToolbarDropdown::View { .. }));
+        let view = control(
+            ui,
+            pal,
+            Vec2::new(m.picker, m.side),
+            view_open,
+            t.view_layout_rotate_tip,
+        );
+        let view_ink = if view_open || view.hovered() {
+            pal.ink_primary
+        } else {
+            pal.ink_secondary
+        };
+        paint_icon_animated(
+            ui.painter(),
+            Rect::from_center_size(
+                view.rect.center() - Vec2::new(6.0, 0.0),
+                Vec2::splat(if m.compact { 16.0 } else { ICON_SIZE }),
+            ),
+            Id::new("reader_view_ico"),
+            view_icon,
+            IconVisualState {
+                active: tab.layout_mode == PageLayoutMode::TwoPageSpread,
+                hovered: view.hovered(),
+                down: view.is_pointer_button_down_on(),
+                value: None,
+            },
+            view_ink,
+        );
+        chevron(ui, view.rect, view_ink);
+        if view.clicked() {
+            self.toolbar_dropdown = (!view_open).then_some(ToolbarDropdown::View {
+                pos: view.rect.right_bottom() + Vec2::new(0.0, 6.0),
+                trigger: view.rect,
+            });
+        }
+        subtle_v_sep(ui, pal);
+
+        // 2) Page navigation (< 1 / 11 >) with dedicated tabular-numeral font for zero jitter
+        {
+            let Some(tab) = self.current_tab_mut() else {
+                return;
+            };
+            let count = tab.page_count();
+            let page = tab.current_page;
+            if m.button(ui, pal, Icon::Prev, false, page > 0, t.prev_page)
+                .clicked()
+            {
+                tab.jump_to_page(page.saturating_sub(1));
+            }
+            let entry = centered_singleline_input_with_font(
+                ui,
+                pal,
+                &mut tab.page_input,
+                Vec2::new(m.entry, 26.0),
+                true,
+                "",
+                Id::new(("page_input", tab.doc_id)),
+                tabular_body(),
+            );
+            if entry.lost_focus() {
+                if ui.input(|i| i.key_pressed(Key::Enter))
+                    && let Ok(n) = tab.page_input.trim().parse::<usize>()
+                    && (1..=count).contains(&n)
+                {
+                    tab.jump_to_page_with_history(n - 1);
+                } else {
+                    tab.page_input = (tab.current_page + 1).to_string();
+                }
+            }
+            let (total, _) = ui.allocate_exact_size(Vec2::new(m.total, 24.0), Sense::hover());
+            ui.painter().text(
+                total.center(),
+                Align2::CENTER_CENTER,
+                format!("/ {count}"),
+                tabular_body(),
+                pal.ink_secondary,
+            );
+            if m.button(ui, pal, Icon::Next, false, page + 1 < count, t.next_page)
+                .clicked()
+            {
+                tab.jump_to_page(page + 1);
+            }
+            subtle_v_sep(ui, pal);
+
+            // 3) Zoom (- 180% +) with tabular-numeral font
+            if m.button(ui, pal, Icon::ZoomOut, false, tab.zoom > MIN_ZOOM, t.zoom_out)
+                .clicked()
+            {
+                tab.zoom_around_point(tab.zoom / 1.25, None);
+            }
+            let zoom = control(
+                ui,
+                pal,
+                Vec2::new(m.percent, m.side),
+                false,
+                t.zoom_reset_tip,
+            );
+            ui.painter().text(
+                zoom.rect.center(),
+                Align2::CENTER_CENTER,
+                format!("{}%", (tab.zoom * 100.0).round() as i32),
+                tabular_body(),
+                pal.ink_primary,
+            );
+            if zoom.clicked() {
+                tab.zoom_around_point(1.0, None);
+            }
+            if m.button(ui, pal, Icon::ZoomIn, false, tab.zoom < MAX_ZOOM, t.zoom_in)
+                .clicked()
+            {
+                tab.zoom_around_point(tab.zoom * 1.25, None);
+            }
+        }
+        subtle_v_sep(ui, pal);
+
+        // 4) Markup toggle (RIGHT of zoom controls, adaptive width)
+        let snapshot = self.tool == ToolMode::Snapshot;
+        let toggle_width = m.markup_w;
+        let toggle_icon = if snapshot {
+            Icon::ExitSnapshot
+        } else if expanded {
+            Icon::MarkupActive
+        } else {
+            Icon::MarkupToggle
+        };
+        let tip = if snapshot {
+            t.exit_snapshot_tip
+        } else if expanded {
+            t.collapse_markup_tip
+        } else {
+            t.expand_markup_tip
+        };
+        let r = control(
+            ui,
+            pal,
+            Vec2::new(toggle_width, m.side),
+            expanded || snapshot,
+            tip,
+        );
+        let ink = if expanded || snapshot || r.hovered() {
+            pal.ink_primary
+        } else {
+            pal.ink_secondary
+        };
+        let mk_state = IconVisualState {
+            active: expanded,
+            hovered: r.hovered(),
+            down: r.is_pointer_button_down_on(),
+            value: None,
+        };
+        if m.compact {
+            paint_icon_animated(
+                ui.painter(),
+                Rect::from_center_size(r.rect.center(), Vec2::splat(ICON_SIZE)),
+                Id::new("reader_markup_ico"),
+                toggle_icon,
+                mk_state,
+                ink,
+            );
+        } else {
+            let lbl = if snapshot { t.snapshot } else { t.markup };
+            let g = ui.painter().layout_no_wrap(lbl.to_owned(), body(), ink);
+            let total_w = ICON_SIZE + 6.0 + g.size().x;
+            let sx = (r.rect.center().x - total_w * 0.5).round();
+            paint_icon_animated(
+                ui.painter(),
+                Rect::from_center_size(
+                    Pos2::new(sx + ICON_SIZE * 0.5, r.rect.center().y),
+                    Vec2::splat(ICON_SIZE),
+                ),
+                Id::new("reader_markup_ico"),
+                toggle_icon,
+                mk_state,
+                ink,
+            );
+            ui.painter().galley(
+                Pos2::new(sx + ICON_SIZE + 6.0, r.rect.center().y - g.size().y * 0.5),
+                g,
+                ink,
+            );
+        }
+        if r.clicked() {
+            if snapshot {
+                self.tool = ToolMode::Select;
+            } else {
+                self.toggle_markup();
+            }
+        }
+    }
+
+    fn markup_controls(&mut self, ui: &mut Ui, pal: &ThemePalette, m: Metrics) {
+        let t = self.tr();
+        for (mode, icon) in TOOL_SLOTS {
+            if m.button(ui, pal, icon, self.tool == mode, true, tool_label(mode, t))
+                .clicked()
+            {
+                self.tool = if self.tool == mode {
+                    ToolMode::Select
+                } else {
+                    mode
+                };
+                self.toolbar_dropdown = None;
+                if let Some(tab) = self.current_tab_mut() {
+                    tab.selection = None;
+                }
+            }
+        }
+        subtle_v_sep(ui, pal);
+
+        let size = Vec2::new(m.picker, m.side);
+        let color_open = matches!(self.toolbar_dropdown, Some(ToolbarDropdown::Color { .. }));
+        let color = control(ui, pal, size, color_open, t.anno_color_tip);
+        ui.painter().circle_filled(
+            color.rect.center() - Vec2::new(6.0, 0.0),
+            6.0,
+            self.anno_color.swatch(),
+        );
+        chevron(ui, color.rect, pal.ink_secondary);
+        if color.clicked() {
+            self.toolbar_dropdown = (!color_open).then_some(ToolbarDropdown::Color {
+                pos: color.rect.center_bottom() + Vec2::new(0.0, 6.0),
+                trigger: color.rect,
+            });
+        }
+
+        let width_open = matches!(
+            self.toolbar_dropdown,
+            Some(ToolbarDropdown::StrokeWidth { .. })
+        );
+        let width = control(ui, pal, size, width_open, t.stroke_width_tip);
+        let c = width.rect.center() - Vec2::new(6.0, 0.0);
+        let d = Vec2::new(7.0, 0.0);
+        ui.painter().line_segment(
+            [c - d, c + d],
+            Stroke::new(self.stroke_width, pal.ink_primary),
+        );
+        chevron(ui, width.rect, pal.ink_secondary);
+        if width.clicked() {
+            self.toolbar_dropdown = (!width_open).then_some(ToolbarDropdown::StrokeWidth {
+                pos: width.rect.center_bottom() + Vec2::new(0.0, 6.0),
+                trigger: width.rect,
+            });
+        }
+        subtle_v_sep(ui, pal);
+        let Some(tab) = self.current_tab_mut() else {
+            return;
+        };
+        let has_path = tab.meta.as_ref().is_some_and(|meta| meta.path.is_some());
+        let save = m.button(ui, pal, Icon::SaveNotes, false, has_path, t.save_annotations_tip);
+        if has_path && tab.annotations.dirty {
+            ui.painter().circle_filled(
+                save.rect.right_top() + Vec2::new(-5.0, 5.0),
+                3.0,
+                pal.accent_ink,
+            );
+        }
+        if save.clicked() {
+            tab.force_save();
+            self.show_toast(ui.ctx(), t.saved_annotations_toast);
+        }
+    }
+
+    pub(super) fn view_options(&mut self, ui: &mut Ui, pal: &ThemePalette) -> bool {
+        let t = self.tr();
+        let viewport = self.last_viewport_size;
+        let Some(tab) = self.current_tab_mut() else {
+            return true;
+        };
+        let anchor = tab.current_view_center_y_norm();
+        let mut changed = false;
+        for (fit, icon, label) in [
+            (FitMode::FitWidth, Icon::FitWidth, t.fit_width),
+            (FitMode::FitPage, Icon::FitPage, t.fit_page),
+        ] {
+            if option(ui, pal, icon, label, tab.fit_mode == fit).clicked() {
+                tab.fit_mode = fit;
+                changed = true;
+            }
+        }
+        hairline_h(ui, pal);
+        for (layout, icon, label) in [
+            (
+                PageLayoutMode::SingleContinuous,
+                Icon::SinglePage,
+                t.single_continuous,
+            ),
+            (PageLayoutMode::TwoPageSpread, Icon::TwoPage, t.two_page_spread),
+        ] {
+            if option(ui, pal, icon, label, tab.layout_mode == layout).clicked() {
+                tab.layout_mode = layout;
+                changed = true;
+            }
+        }
+        hairline_h(ui, pal);
+        for (turns, icon, label) in [
+            (3, Icon::RotateCcw, t.rotate_ccw),
+            (1, Icon::RotateCw, t.rotate_cw),
+        ] {
+            if option(ui, pal, icon, label, false).clicked() {
+                tab.rotation_quarters = (tab.rotation_quarters + turns) % 4;
+                changed = true;
+            }
+        }
+        if changed {
+            tab.recompute_fit_zoom(viewport);
+            tab.jump_to_target(
+                tab.current_page,
+                if tab.fit_mode == FitMode::FitPage {
+                    0.5
+                } else {
+                    anchor
+                },
+            );
+        }
+        changed
+    }
+
+    pub(super) fn tab_list(&mut self, ui: &mut Ui, pal: &ThemePalette) -> bool {
+        let mut next = None;
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            let active = idx == self.active_tab;
+            let icon = if tab.is_blank {
+                Icon::BrandMark
+            } else {
+                Icon::Document
+            };
+            let label = truncate_to_width(
+                ui.painter(),
+                tab.display_name(),
+                &body(),
+                ui.available_width() - 56.0,
+            );
+            let resp = option(ui, pal, icon, &label, active).on_hover_text(tab.display_name());
+            if resp.clicked() {
+                next = Some(idx);
+            }
+        }
+        if let Some(idx) = next {
+            self.switch_to_tab(idx);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn switch_to_tab(&mut self, idx: usize) {
+        let was_home = self.current_tab().is_some_and(|t| t.is_blank);
+        self.active_tab = idx;
+        self.context_menu = None;
+        self.context_submenu = None;
+        self.toolbar_dropdown = None;
+        self.autoscroll_anchor = None;
+        if self.tabs[idx].is_blank {
+            self.doc_nav_panel = None;
+            self.doc_find_open = false;
+        } else if was_home && !self.sidebar_open && self.settings.open_sidebar_by_default {
+            self.doc_nav_panel = Some(DocNavPanel::Pages);
+        }
+    }
+}
+
+fn option(
+    ui: &mut Ui,
+    pal: &ThemePalette,
+    icon: Icon,
+    text: &str,
+    selected: bool,
+) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
+    let hov = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.09);
+    let p = ui.painter();
+    if resp.is_pointer_button_down_on() {
+        p.rect_filled(rect, POPOVER_ITEM_RADIUS, pal.active_gray);
+    } else if hov > 0.01 {
+        p.rect_filled(
+            rect,
+            POPOVER_ITEM_RADIUS,
+            with_alpha_factor(pal.hover_gray, hov),
+        );
+    }
+    let icon_color = if selected || resp.hovered() {
+        pal.ink_primary
+    } else {
+        pal.ink_secondary
+    };
+    let l = rect.left_center();
+    paint_icon(
+        p,
+        Rect::from_center_size(l + Vec2::new(18.0, 0.0), Vec2::splat(16.0)),
+        icon,
+        icon_color,
+    );
+    p.text(
+        l + Vec2::new(38.0, 0.0),
+        Align2::LEFT_CENTER,
+        text,
+        body(),
+        pal.ink_primary,
+    );
+    if selected {
+        paint_thin_checkmark(p, rect.right_center() - Vec2::new(15.0, 0.0), pal.accent_ink);
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Reserve space for the list button only when the tabs cannot all fit.
+pub(super) fn tab_window(
+    width: f32,
+    count: usize,
+    active: usize,
+    first: &mut usize,
+) -> (usize, f32) {
+    let capacity = |w: f32| (((w + TAB_GAP) / (112.0 + TAB_GAP)).floor() as usize).max(1);
+    let available = if count > capacity(width) {
+        width - LIST_WIDTH
+    } else {
+        width
+    };
+    let visible = count.min(capacity(available));
+    // Clamp into the range of windows that contain the active tab.
+    let last_start = count.saturating_sub(visible).min(active);
+    let earliest = (active + 1).saturating_sub(visible).min(last_start);
+    *first = (*first).clamp(earliest, last_start);
+    let tab_width = (available + TAB_GAP) / visible.max(1) as f32 - TAB_GAP;
+    (visible, tab_width.clamp(72.0, 224.0))
+}
+
+pub(super) const TAB_GAP: f32 = 4.0;
+pub(super) const LIST_WIDTH: f32 = 36.0;
