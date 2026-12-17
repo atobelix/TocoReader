@@ -58,17 +58,21 @@ jobs:
         shell: pwsh
         run: |
           $v = "${{ steps.ver.outputs.version }}"
-          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
-          if (-not $iscc) {
+          $isccPath = $null
+          $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          if ($cmd) {
+            $isccPath = $cmd.Source
+          } else {
             foreach ($p in @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe")) {
-              if (Test-Path $p) { $iscc = Get-Item $p; break }
+              if (Test-Path $p) { $isccPath = $p; break }
             }
           }
-          if (-not $iscc) {
+          if (-not $isccPath) {
             choco install innosetup -y --no-progress
-            $iscc = Get-Item "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           }
-          & $iscc.FullName "/DMyAppVersion=$v" packaging\tocoreader.iss
+          & $isccPath "/DMyAppVersion=$v" packaging\tocoreader.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4

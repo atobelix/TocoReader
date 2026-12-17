@@ -38,18 +38,20 @@ try {
     Write-Host "  -> Created $ZipPath" -ForegroundColor Green
 
     Write-Host "[4/5] Building Inno Setup Windows Installer (if ISCC.exe is installed)..." -ForegroundColor Cyan
-    $Iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
-    if (-not $Iscc) {
+    $IsccPath = $null
+    $IsccCmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+    if ($IsccCmd) {
+        $IsccPath = $IsccCmd.Source
+    } else {
         $Candidates = @(
             "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
             "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
             "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
         )
-        $Found = $Candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-        if ($Found) { $Iscc = Get-Item $Found }
+        $IsccPath = $Candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
     }
-    if ($Iscc) {
-        & $Iscc.FullName "/DMyAppVersion=$Version" (Join-Path $PSScriptRoot "tocoreader.iss")
+    if ($IsccPath) {
+        & $IsccPath "/DMyAppVersion=$Version" (Join-Path $PSScriptRoot "tocoreader.iss")
         if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
         Write-Host "  -> Created installer in $Dist" -ForegroundColor Green
     } else {
