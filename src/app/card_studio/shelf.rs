@@ -237,13 +237,32 @@ impl TocoReaderApp {
             }
         }
         ui.add_space(6.);
-        if tab_button(
-            ui,
-            pal,
-            if en { "+ New card" } else { "＋ 制作卡片" },
-            false,
-        )
-        .clicked()
+        let new_lbl = if en { "+ New card" } else { "＋ 制作卡片" };
+        let new_tw = ui
+            .painter()
+            .layout_no_wrap(new_lbl.to_owned(), caption(), pal.on_accent)
+            .size()
+            .x;
+        let (new_r, new_resp) =
+            ui.allocate_exact_size(Vec2::new((new_tw + 24.).ceil(), 28.), Sense::click());
+        let new_bg = if new_resp.is_pointer_button_down_on() {
+            with_alpha_factor(pal.brand_accent, 0.85)
+        } else if new_resp.hovered() {
+            with_alpha_factor(pal.brand_accent, 0.92)
+        } else {
+            pal.brand_accent
+        };
+        ui.painter().rect_filled(new_r, 14., new_bg);
+        ui.painter().text(
+            new_r.center(),
+            Align2::CENTER_CENTER,
+            new_lbl,
+            caption(),
+            pal.on_accent,
+        );
+        if new_resp
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .clicked()
         {
             self.new_paper_card();
             return true;

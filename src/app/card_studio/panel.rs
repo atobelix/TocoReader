@@ -223,18 +223,6 @@ impl Editor {
                             if icon(
                                 ui,
                                 p,
-                                Icon::Bookmark,
-                                if is_en { "Save card or style" } else { "收藏卡片或样式" },
-                            ) {
-                                self.list = if self.list == List::Save {
-                                    List::Home
-                                } else {
-                                    List::Save
-                                };
-                            }
-                            if icon(
-                                ui,
-                                p,
                                 Icon::RotateCcw,
                                 if is_en { "Reset style (keep text)" } else { "恢复默认样式，保留文字" },
                             ) {
@@ -271,6 +259,9 @@ impl Editor {
                 }
                 self.preview_panel(&mut child(ui, stage), p);
             });
+        if self.save_menu_open {
+            self.show_save_popover(ctx, p, shelf);
+        }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.back();
         } else if response.backdrop_response.clicked() && self.expanded {
@@ -572,7 +563,6 @@ impl Editor {
                 List::Palette => if is_en { "Palette" } else { "配色" },
                 List::Paper => if is_en { "Paper" } else { "纸张" },
                 List::Favorite => if is_en { "Saved Styles" } else { "收藏样式" },
-                List::Save => if is_en { "Collections" } else { "我的收藏" },
                 List::Settings => if is_en { "Paper & Ink" } else { "纸墨微调" },
                 List::Fonts => if is_en { "Font" } else { "字体" },
                 List::Edges => if is_en { "Binding" } else { "装订" },
@@ -678,37 +668,6 @@ impl Editor {
                     List::Styles => self.grid(ui, p, "style"),
                     List::Palette => self.palette_panel(ui, p),
                     List::Paper => self.grid(ui, p, "paper"),
-                    List::Save => {
-                        for (zh, en, style) in [
-                            ("收藏当前卡片", "Save Card", false),
-                            ("只收藏样式", "Save Style", true),
-                        ] {
-                            if row(ui, p, if is_en { en } else { zh }, "") && !self.saving {
-                                self.saving = self
-                                    .tx
-                                    .send(Work::Collect(Box::new(self.d.clone()), style))
-                                    .is_ok();
-                            }
-                        }
-                        if row(
-                            ui,
-                            p,
-                            if is_en { "Saved Styles" } else { "应用收藏样式" },
-                            "",
-                        ) {
-                            self.favorites = shelf.styles();
-                            self.list = List::Favorite;
-                        }
-                        if row(
-                            ui,
-                            p,
-                            if is_en { "Open Notes" } else { "前往便签墙" },
-                            "",
-                        ) && !self.saving
-                        {
-                            self.wall = true;
-                        }
-                    }
                     List::Favorite => {
                         if self.favorites.is_empty() {
                             small(
@@ -814,7 +773,42 @@ impl Editor {
         );
         child(ui, r).horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.;
-            let w = (r.width() - 6.) * 0.5;
+            // Icon-only collection popover button on the left of Copy Image (36x36 capsule circle)
+            let (bm_r, bm_a) = ui.allocate_exact_size(Vec2::splat(36.), Sense::click());
+            self.save_menu_trigger = bm_r;
+            let bm_bg = if self.save_menu_open {
+                p.active_gray
+            } else if bm_a.hovered() {
+                lerp_color(p.bg_settings_control, p.ink_primary, 0.08)
+            } else {
+                p.bg_settings_control
+            };
+            ui.painter().rect_filled(bm_r, 18., bm_bg);
+            ui.painter().rect_stroke(
+                bm_r,
+                18.,
+                Stroke::new(crate::theme::HAIRLINE_WIDTH, p.line_strong),
+                StrokeKind::Inside,
+            );
+            paint_icon(
+                ui.painter(),
+                Rect::from_center_size(bm_r.center(), Vec2::splat(16.)),
+                Icon::Bookmark,
+                if self.save_menu_open || bm_a.hovered() {
+                    p.ink_primary
+                } else {
+                    p.ink_secondary
+                },
+            );
+            if bm_a
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(if is_en { "Collections" } else { "收藏" })
+                .clicked()
+            {
+                self.save_menu_open = !self.save_menu_open;
+            }
+
+            let w = (r.width() - 36. - 12.) * 0.5;
             if button(ui, p, if is_en { "Copy Image" } else { "复制图片" }, w, false) {
                 self.copy();
             }
@@ -834,6 +828,97 @@ impl Editor {
                 self.save();
             }
         });
+    }
+    fn show_save_popover(&mut self, ctx: &egui::Context, p: &ThemePalette, shelf: &Shelf) {
+        let is_en = self.is_en();
+        let screen = ctx.content_rect();
+        let menu_w = if is_en { 204.0 } else { 184.0 };
+        let anchor_left = self
+            .save_menu_trigger
+            .left()
+            .clamp(8.0, (screen.right() - menu_w - 8.0).max(8.0));
+        let anchor_bottom = (self.save_menu_trigger.top() - 8.0).max(160.0);
+        let mut close_pop = false;
+
+        let resp = egui::Area::new(Id::new("paper_save_popover"))
+            .order(Order::Foreground)
+            .pivot(Align2::LEFT_BOTTOM)
+            .fixed_pos(Pos2::new(anchor_left, anchor_bottom))
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(p.bg_dropdown)
+                    .corner_radius(POPOVER_RADIUS)
+                    .stroke(Stroke::new(1.0, p.dropdown_border))
+                    .shadow(p.popover_shadow)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(menu_w - 16.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                        if menu_row(
+                            ui,
+                            p,
+                            Icon::Bookmark,
+                            if is_en { "Save Card" } else { "收藏当前卡片" },
+                            "",
+                        ) {
+                            if !self.saving {
+                                self.saving = self
+                                    .tx
+                                    .send(Work::Collect(Box::new(self.d.clone()), false))
+                                    .is_ok();
+                            }
+                            close_pop = true;
+                        }
+                        if menu_row(
+                            ui,
+                            p,
+                            Icon::Palette,
+                            if is_en { "Save Style" } else { "只收藏样式" },
+                            "",
+                        ) {
+                            if !self.saving {
+                                self.saving = self
+                                    .tx
+                                    .send(Work::Collect(Box::new(self.d.clone()), true))
+                                    .is_ok();
+                            }
+                            close_pop = true;
+                        }
+                        hairline_h(ui, p);
+                        if menu_row(
+                            ui,
+                            p,
+                            Icon::ColStar,
+                            if is_en { "Saved Styles" } else { "应用收藏样式" },
+                            "",
+                        ) {
+                            self.favorites = shelf.styles();
+                            self.list = List::Favorite;
+                            close_pop = true;
+                        }
+                        if menu_row(
+                            ui,
+                            p,
+                            Icon::NoteWall,
+                            if is_en { "Open Notes" } else { "前往便签墙" },
+                            "",
+                        ) {
+                            if !self.saving {
+                                self.wall = true;
+                            }
+                            close_pop = true;
+                        }
+                    });
+            });
+
+        if close_pop {
+            self.save_menu_open = false;
+        } else if ctx.input(|i| i.pointer.any_pressed()) {
+            let ptr = ctx.input(|i| i.pointer.interact_pos()).unwrap_or(Pos2::ZERO);
+            if !resp.response.rect.contains(ptr) && !self.save_menu_trigger.contains(ptr) {
+                self.save_menu_open = false;
+            }
+        }
     }
     fn styles(&mut self, ui: &mut Ui, p: &ThemePalette) {
         let data = pack();

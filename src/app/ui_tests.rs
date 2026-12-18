@@ -1379,6 +1379,9 @@ fn phase3_note_wall_and_hd_journal_excerpt_card_export() {
     assert!((r_notes.center().y - r_filter.center().y).abs() < 6.0);
     assert!(label(&out_wall, "便签墙汇总验证").is_some());
     assert!(label(&out_wall, "#灵感").is_some());
+    // Clear, visible "制作卡片" pill on sticky notes and blue "＋ 制作卡片" in the top bar
+    assert!(label(&out_wall, "制作卡片").is_some());
+    assert!(label(&out_wall, "＋ 制作卡片").is_some());
     // Color & tag filter lives inside the Filter popover
     app.note_wall_filter_open = true;
     let out_filter = settle(&ctx, &mut app, size);

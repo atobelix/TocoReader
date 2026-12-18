@@ -408,8 +408,6 @@ impl Foot {
         let z = self.size;
         let c = g.colors[1];
         let top = h - self.height();
-        let face = g.face;
-        g.face = 1;
         for (i, row) in self.labels.iter().enumerate() {
             g.fitted(
                 row,
@@ -470,7 +468,6 @@ impl Foot {
         if has_brand_text {
             g.fitted(&self.brand, x, y, z, allowance, c);
         }
-        g.face = face;
     }
 }
 struct Row {
@@ -1028,7 +1025,7 @@ impl Renderer {
                 if row.kind == 2 && (i == 0 || rows[i - 1].kind != 2) {
                     g.rect([left, top - 10., 19., 1.3], accent, 0.95);
                 }
-                g.face = if row.kind == 0 { face } else { 1 };
+                g.face = face;
                 let ink = if row.kind == 1 && ratio(colors[0], accent) >= 4.5 {
                     accent
                 } else {

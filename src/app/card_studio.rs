@@ -192,7 +192,6 @@ enum List {
     Palette,
     Paper,
     Favorite,
-    Save,
     Settings,
     Fonts,
     Edges,
@@ -355,6 +354,8 @@ struct Editor {
     notice: Option<(String, Instant)>,
     ignored: Option<[String; 4]>,
     favorites: Vec<(String, Look)>,
+    save_menu_open: bool,
+    save_menu_trigger: Rect,
     wall: bool,
     close: bool,
     wrong: bool,
@@ -388,6 +389,8 @@ impl Editor {
             notice: None,
             ignored: None,
             favorites: Vec::new(),
+            save_menu_open: false,
+            save_menu_trigger: Rect::NOTHING,
             wall: false,
             close: false,
             wrong: false,
@@ -478,7 +481,9 @@ impl Editor {
     }
 
     fn back(&mut self) {
-        if self.expanded {
+        if self.save_menu_open {
+            self.save_menu_open = false;
+        } else if self.expanded {
             self.expanded = false
         } else if self.list != List::Home {
             self.list = List::Home;

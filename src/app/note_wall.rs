@@ -958,8 +958,21 @@ impl TocoReaderApp {
                                                 }
                                             }
 
+                                            // Clear, self-explanatory "制作卡片" / "Make Card" pill at bottom-right of each sticky note
+                                            let card_btn_lbl = if is_en { "Card" } else { "制作卡片" };
+                                            let card_btn_tw = ui
+                                                .painter()
+                                                .layout_no_wrap(
+                                                    card_btn_lbl.to_owned(),
+                                                    caption(),
+                                                    np.ink_secondary,
+                                                )
+                                                .size()
+                                                .x;
+                                            let card_pill_w = (card_btn_tw + 26.0).ceil();
+
                                             // Quiet bottom source caption (with pasted image count badge if any)
-                                            let foot_y = card_r.bottom() - insets.bottom - 6.0;
+                                            let foot_y = card_r.bottom() - insets.bottom - 7.0;
                                             let foot_str = if entry.images.is_empty() {
                                                 format!("{} · P.{}", entry.doc_title, entry.page + 1)
                                             } else {
@@ -975,7 +988,7 @@ impl TocoReaderApp {
                                                 ui.painter(),
                                                 &foot_str,
                                                 &tabular_caption(),
-                                                (text_w - 42.0).max(30.0),
+                                                (text_w - card_pill_w - 8.0).max(30.0),
                                             );
                                             ui.painter().text(
                                                 Pos2::new(tx, foot_y),
@@ -994,13 +1007,12 @@ impl TocoReaderApp {
                                                 wall_dark,
                                             );
 
-                                            // Single hover quick action: open native Paper Studio for this note
                                             let btn_save_r = Rect::from_center_size(
                                                 Pos2::new(
-                                                    card_r.right() - insets.right - 5.0,
+                                                    card_r.right() - insets.right - card_pill_w * 0.5,
                                                     foot_y,
                                                 ),
-                                                Vec2::splat(20.0),
+                                                Vec2::new(card_pill_w, 22.0),
                                             );
                                             let r_save = ui
                                                 .interact(
@@ -1008,26 +1020,36 @@ impl TocoReaderApp {
                                                     Id::new(("nw_save_card", idx, entry.anno_id)),
                                                     Sense::click(),
                                                 )
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .on_hover_text(t.save_excerpt_card);
-                                            if cresp.hovered() || r_save.hovered() {
-                                                if r_save.hovered() {
-                                                    ui.painter().rect_filled(
-                                                        btn_save_r,
-                                                        MICRO_RADIUS,
-                                                        np.tag_bg,
-                                                    );
-                                                }
-                                                paint_icon(
-                                                    ui.painter(),
-                                                    Rect::from_center_size(
-                                                        btn_save_r.center(),
-                                                        Vec2::splat(14.5),
-                                                    ),
-                                                    Icon::SaveCard,
-                                                    np.ink_secondary,
-                                                );
-                                            }
+                                                .on_hover_cursor(CursorIcon::PointingHand);
+                                            let pill_bg = if r_save.hovered() {
+                                                pal.brand_accent_soft
+                                            } else if cresp.hovered() {
+                                                lerp_color(np.tag_bg, pal.brand_accent_soft, 0.4)
+                                            } else {
+                                                np.tag_bg
+                                            };
+                                            let pill_fg = if r_save.hovered() {
+                                                pal.accent_ink
+                                            } else {
+                                                np.ink_secondary
+                                            };
+                                            ui.painter().rect_filled(btn_save_r, 11.0, pill_bg);
+                                            paint_icon(
+                                                ui.painter(),
+                                                Rect::from_center_size(
+                                                    Pos2::new(btn_save_r.left() + 12.0, btn_save_r.center().y),
+                                                    Vec2::splat(12.5),
+                                                ),
+                                                Icon::SaveCard,
+                                                pill_fg,
+                                            );
+                                            ui.painter().text(
+                                                Pos2::new(btn_save_r.left() + 21.0, btn_save_r.center().y),
+                                                Align2::LEFT_CENTER,
+                                                card_btn_lbl,
+                                                caption(),
+                                                pill_fg,
+                                            );
                                             if r_save.clicked() {
                                                 open_card_draft = Some(card_studio::CardDraft::new(
                                                     entry.quote.clone(),
