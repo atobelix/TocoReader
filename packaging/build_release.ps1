@@ -38,7 +38,9 @@ try {
     $ZipPath = Join-Path $Dist "TocoReader-v$Version-windows-x64-portable.zip"
     if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
     Compress-Archive -Path "$Stage\*" -DestinationPath $ZipPath -CompressionLevel Optimal
-    Remove-Item -Recurse -Force $Stage
+    for ($i = 0; $i -lt 10 -and (Test-Path $Stage); $i++) {
+        try { Remove-Item -Recurse -Force $Stage -ErrorAction Stop } catch { Start-Sleep -Seconds 1 }
+    }
     Write-Host "  -> Created $ZipPath" -ForegroundColor Green
 
     Write-Host "[4/5] Building Inno Setup Windows Installer (if ISCC.exe is installed)..." -ForegroundColor Cyan

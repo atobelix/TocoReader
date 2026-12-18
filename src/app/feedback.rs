@@ -266,7 +266,7 @@ impl TocoReaderApp {
         let mut delete_hist_id: Option<String> = None;
 
         egui::Area::new(Id::new("feedback_backdrop"))
-            .order(Order::Foreground)
+            .order(Order::Middle)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
@@ -571,78 +571,82 @@ impl TocoReaderApp {
                                     });
                                 }
 
-                                // 5) Footer: low-emphasis GitHub Issue link on left + Submit capsule on right
+                                // 5) Footer: low-emphasis GitHub Issue link on left + Submit capsule on right (exact vertical center alignment)
                                 ui.add_space(2.0);
-                                ui.horizontal(|ui| {
-                                    let gh_lbl = if is_en {
-                                        "GitHub Issues ↗"
-                                    } else {
-                                        "GitHub Issue ↗"
-                                    };
-                                    let gh_resp = ui
-                                        .add(
-                                            egui::Label::new(
-                                                RichText::new(gh_lbl)
-                                                    .font(caption())
-                                                    .color(with_alpha_factor(pal.ink_muted, 0.8)),
-                                            )
-                                            .sense(Sense::click()),
-                                        )
-                                        .on_hover_cursor(CursorIcon::PointingHand);
-                                    if gh_resp.clicked() {
-                                        open_issue_direct = true;
-                                    }
-
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let can_submit =
-                                            !self.feedback.description.trim().is_empty();
-                                        let submit_lbl =
-                                            if is_en { "Submit Feedback" } else { "提交反馈" };
-                                        let tw = ui
-                                            .painter()
-                                            .layout_no_wrap(
-                                                submit_lbl.to_owned(),
-                                                body(),
-                                                pal.on_accent,
-                                            )
-                                            .size()
-                                            .x;
-                                        let (br, bresp) = ui.allocate_exact_size(
-                                            Vec2::new((tw + 32.0).max(96.0), 34.0),
-                                            if can_submit {
-                                                Sense::click()
-                                            } else {
-                                                Sense::hover()
-                                            },
-                                        );
-                                        let bg = if !can_submit {
-                                            pal.brand_accent_disabled_bg
-                                        } else if bresp.hovered() {
-                                            with_alpha_factor(pal.brand_accent, 0.92)
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(inner_w, 34.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        let gh_lbl = if is_en {
+                                            "GitHub Issues ↗"
                                         } else {
-                                            pal.brand_accent
+                                            "GitHub Issue ↗"
                                         };
-                                        ui.painter().rect_filled(br, 17.0, bg);
-                                        ui.painter().text(
-                                            br.center(),
-                                            Align2::CENTER_CENTER,
-                                            submit_lbl,
-                                            body(),
-                                            if can_submit {
-                                                pal.on_accent
-                                            } else {
-                                                pal.brand_accent_disabled_fg
-                                            },
-                                        );
-                                        if can_submit
-                                            && bresp
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .clicked()
-                                        {
-                                            do_submit = true;
+                                        let gh_resp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(gh_lbl)
+                                                        .font(caption())
+                                                        .color(with_alpha_factor(pal.ink_muted, 0.85)),
+                                                )
+                                                .sense(Sense::click()),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand);
+                                        if gh_resp.clicked() {
+                                            open_issue_direct = true;
                                         }
-                                    });
-                                });
+
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let can_submit =
+                                                !self.feedback.description.trim().is_empty();
+                                            let submit_lbl =
+                                                if is_en { "Submit Feedback" } else { "提交反馈" };
+                                            let tw = ui
+                                                .painter()
+                                                .layout_no_wrap(
+                                                    submit_lbl.to_owned(),
+                                                    body(),
+                                                    pal.on_accent,
+                                                )
+                                                .size()
+                                                .x;
+                                            let (br, bresp) = ui.allocate_exact_size(
+                                                Vec2::new((tw + 32.0).max(96.0), 34.0),
+                                                if can_submit {
+                                                    Sense::click()
+                                                } else {
+                                                    Sense::hover()
+                                                },
+                                            );
+                                            let bg = if !can_submit {
+                                                pal.brand_accent_disabled_bg
+                                            } else if bresp.hovered() {
+                                                with_alpha_factor(pal.brand_accent, 0.92)
+                                            } else {
+                                                pal.brand_accent
+                                            };
+                                            ui.painter().rect_filled(br, 17.0, bg);
+                                            ui.painter().text(
+                                                br.center(),
+                                                Align2::CENTER_CENTER,
+                                                submit_lbl,
+                                                body(),
+                                                if can_submit {
+                                                    pal.on_accent
+                                                } else {
+                                                    pal.brand_accent_disabled_fg
+                                                },
+                                            );
+                                            if can_submit
+                                                && bresp
+                                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                                    .clicked()
+                                            {
+                                                do_submit = true;
+                                            }
+                                        });
+                                    },
+                                );
                             }
                             FeedbackView::History => {
                                 if self.feedback.history.is_empty() {

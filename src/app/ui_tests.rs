@@ -2037,12 +2037,24 @@ fn help_modal_footer_menu_and_alt_shortcut_hiding() {
     assert!(label(&out, "Ctrl+,").is_none(), "shortcuts stay hidden without Alt");
     app.footer_menu_open = false;
 
-    // 2) Focused Feedback modal renders compose & history views cleanly in both languages
+    // 2) Focused Feedback modal renders compose & history views cleanly in both languages,
+    //    clicking inside the modal must NOT close it (backdrop sits on Order::Middle, never Foreground),
+    //    and GitHub Issue link aligns on the exact same vertical centerline as Submit Feedback.
     app.feedback.open_compose();
     let zh = settle(&ctx, &mut app, size);
     assert!(label(&zh, "反馈").is_some());
     assert!(label(&zh, "附带诊断日志").is_some());
-    assert!(label(&zh, "提交反馈").is_some());
+    let gh_r = label(&zh, "GitHub Issue ↗").expect("GitHub Issue link");
+    let sub_r = label(&zh, "提交反馈").expect("Submit button");
+    assert!(
+        (gh_r.center().y - sub_r.center().y).abs() < 3.0,
+        "GitHub Issue link ({:?}) and Submit button ({:?}) must align on one row",
+        gh_r,
+        sub_r
+    );
+    let kind_r = label(&zh, "功能建议").expect("Feature pill");
+    click(&ctx, &mut app, size, kind_r.center().x, kind_r.center().y);
+    assert!(app.feedback.open, "clicking inside feedback modal must keep it open");
     app.settings.language = AppLanguage::EnUs;
     let en = settle(&ctx, &mut app, size);
     assert!(label(&en, "Feedback").is_some());

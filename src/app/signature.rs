@@ -113,13 +113,13 @@ impl TocoReaderApp {
                 }
             });
 
-        let modal_w = 504.0f32.min((screen.width() - 36.0).max(340.0));
+        let modal_w = 660.0f32.min((screen.width() - 40.0).max(380.0));
         let has_saved = !self.settings.saved_signatures.is_empty();
-        let modal_h = if has_saved { 430.0 } else { 334.0 };
-        let pos = Pos2::new(
-            (screen.center().x - modal_w * 0.5).round(),
-            (screen.center().y - modal_h * 0.5).round(),
-        );
+        let pad_h = if has_saved {
+            (screen.height() * 0.28).clamp(180.0, 236.0)
+        } else {
+            (screen.height() * 0.34).clamp(200.0, 268.0)
+        };
 
         // Serene drafting surface matching Light/Dark palette (zero blinding white slab in Dark mode!)
         let surface_bg = if pal.dark {
@@ -143,7 +143,7 @@ impl TocoReaderApp {
 
         egui::Area::new(Id::new("sig_studio_modal"))
             .order(Order::Foreground)
-            .fixed_pos(pos)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 Frame::NONE
                     .fill(pal.bg_popover)
@@ -197,8 +197,8 @@ impl TocoReaderApp {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                                     for (idx, sig) in saved_snapshot.iter().enumerate() {
-                                        let card_w = ((iw - 16.0) / 3.0).clamp(112.0, 148.0);
-                                        let card_h = 56.0;
+                                        let card_w = ((iw - 16.0) / 3.0).clamp(124.0, 198.0);
+                                        let card_h = 62.0;
                                         let (cr, resp) = ui.allocate_exact_size(
                                             Vec2::new(card_w, card_h),
                                             Sense::click(),
@@ -432,8 +432,7 @@ impl TocoReaderApp {
                             });
                         });
 
-                        // 4) Serene low-glare handwritten signing pad
-                        let pad_h = 148.0;
+                        // 4) Spacious low-glare handwritten signing pad
                         let (pad_r, pad_resp) =
                             ui.allocate_exact_size(Vec2::new(iw, pad_h), Sense::click_and_drag());
                         let p = ui.painter();
@@ -445,7 +444,7 @@ impl TocoReaderApp {
                             StrokeKind::Inside,
                         );
                         // Delicate signing baseline
-                        let base_y = pad_r.bottom() - 32.0;
+                        let base_y = pad_r.bottom() - (pad_h * 0.22).clamp(32.0, 48.0);
                         p.line_segment(
                             [
                                 Pos2::new(pad_r.left() + 24.0, base_y),
