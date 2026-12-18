@@ -371,6 +371,46 @@ fn rasterize_svg_icon(svg: &str, size_px: u16) -> ColorImage {
     downsample_white_mask(&pixmap, size_px, ss)
 }
 
+/// Strip trailing keyboard shortcut hints like `(Ctrl+O)`, `（Ctrl+F）`, or `· Esc` from tooltips
+/// unless the user is actively holding `Alt` to peek shortcuts.
+pub fn strip_shortcut_when_no_alt(ctx: &egui::Context, tip: &str) -> String {
+    if tip.is_empty() || ctx.input(|i| i.modifiers.alt) {
+        return tip.to_owned();
+    }
+    let looks_like_shortcut = |s: &str| {
+        let u = s.trim();
+        u.contains("Ctrl")
+            || u.contains("Alt")
+            || u.contains("Shift")
+            || u.contains("Cmd")
+            || u.contains("Esc")
+            || u.contains("F11")
+            || u.contains("Enter")
+            || u == "H"
+            || u == "V"
+    };
+    let mut out = tip.trim().to_owned();
+    for (open, close) in [('(', ')'), ('（', '）')] {
+        if out.ends_with(close)
+            && let Some(idx) = out.rfind(open)
+        {
+            let inner = &out[idx + open.len_utf8()..out.len() - close.len_utf8()];
+            if looks_like_shortcut(inner) {
+                out.truncate(idx);
+                out = out.trim_end().to_owned();
+            }
+        }
+    }
+    if let Some(idx) = out.rfind(" · ") {
+        let tail = &out[idx + " · ".len()..];
+        if looks_like_shortcut(tail) {
+            out.truncate(idx);
+            out = out.trim_end().to_owned();
+        }
+    }
+    out
+}
+
 /// Render a modern rounded icon-only toolbar button with smooth grayscale hover/active animation.
 pub fn icon_button(
     ui: &mut Ui,
@@ -435,7 +475,10 @@ pub fn icon_button_sized(
     }
 
     if enabled && !tooltip.is_empty() {
-        response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tooltip)
+        let clean = strip_shortcut_when_no_alt(ui.ctx(), tooltip);
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(clean)
     } else {
         response
     }
@@ -549,6 +592,23 @@ pub fn build_app_window_icon() -> egui::IconData {
         width: 128,
         height: 128,
     }
+}
+
+/// Encode the monochrome white `BrandMark` glyph at `size_px` as an RGBA8 PNG for card watermarking.
+pub fn build_monochrome_brand_png(size_px: u16) -> Vec<u8> {
+    let img = rasterize_brand_mark(size_px);
+    let mut raw = Vec::with_capacity(img.pixels.len() * 4);
+    for px in &img.pixels {
+        raw.extend_from_slice(&[255, 255, 255, px.a()]);
+    }
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, size_px as u32, size_px as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    if let Ok(mut w) = enc.write_header() {
+        let _ = w.write_image_data(&raw);
+    }
+    out
 }
 
 /// Paint an icon at exact 1:1 physical pixel resolution & snapped pixel alignment tinted with `color`.

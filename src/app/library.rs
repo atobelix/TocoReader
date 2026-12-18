@@ -184,7 +184,7 @@ impl TocoReaderApp {
         let cur_menu = self.library_menu.clone();
         let mut open_file_req: Option<PathBuf> = None;
         let mut quick_add_col: Option<String> = None;
-        let mut open_new_col_modal = false;
+        let open_new_col_modal = false;
         let mut open_col_icon_editor: Option<String> = None;
         let mut import_to_default = false;
         let mut toggle_menu_req: Option<Option<LibraryMenuKind>> = None;
@@ -351,6 +351,7 @@ impl TocoReaderApp {
                     }
 
                     let indent = indent + 20.0;
+                    let is_missing = !path.exists();
                     paint_icon(
                         p,
                         Rect::from_center_size(
@@ -358,7 +359,13 @@ impl TocoReaderApp {
                             Vec2::splat(15.5),
                         ),
                         Icon::Document,
-                        if is_reading { pal.ink_primary } else { pal.ink_muted },
+                        if is_missing {
+                            with_alpha_factor(pal.ink_muted, 0.5)
+                        } else if is_reading {
+                            pal.ink_primary
+                        } else {
+                            pal.ink_muted
+                        },
                     );
                     if editing_file_alias.as_ref() == Some(path) {
                         let edit_r = Rect::from_min_max(
@@ -396,7 +403,9 @@ impl TocoReaderApp {
                             Align2::LEFT_CENTER,
                             disp,
                             font,
-                            if is_reading || menu_open_here {
+                            if is_missing {
+                                with_alpha_factor(pal.ink_muted, 0.65)
+                            } else if is_reading || menu_open_here {
                                 pal.ink_primary
                             } else {
                                 lerp_color(pal.ink_secondary, pal.ink_primary, 0.35 + hov * 0.65)
@@ -730,59 +739,24 @@ impl TocoReaderApp {
                     ui.add_space(6.0);
                 }
 
-                // 2) 分类 (User Collections)
-                if draw_section_header(
-                    ui,
-                    "sec_cols",
-                    t.categories_section,
-                    &mut self.collections_section_collapsed,
-                    Some((Icon::NewCategory, t.new_category)),
-                ) {
-                    open_new_col_modal = true;
-                }
-                if !self.collections_section_collapsed || !q.is_empty() {
-                    if normal_cols.is_empty() {
-                        let w = ui.available_width();
-                        let (er, eresp) =
-                            ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
-                        paint_icon(
-                            ui.painter(),
-                            Rect::from_center_size(er.left_center() + Vec2::new(16.0, 0.0), Vec2::splat(16.0)),
-                            Icon::NewCategory,
-                            if eresp.hovered() { pal.ink_primary } else { pal.ink_muted },
-                        );
-                        ui.painter().text(
-                            Pos2::new(er.left() + 32.0, er.center().y),
-                            Align2::LEFT_CENTER,
-                            t.no_categories,
-                            caption(),
-                            if eresp.hovered() {
-                                pal.ink_secondary
-                            } else {
-                                pal.ink_muted
-                            },
-                        );
-                        if eresp.on_hover_text(t.click_to_new_category).clicked() {
-                            open_new_col_modal = true;
-                        }
-                    } else {
-                        render_collection_list(
-                            ui,
-                            &normal_cols,
-                            "col",
-                            &self.collapsed_collections,
-                            &self.expanded_collections_full,
-                            &self.settings,
-                            &self.editing_file_alias,
-                            &mut self.editing_file_alias_buf,
-                            &mut draw_file_row,
-                            &mut render_col_menu_req,
-                            &mut open_col_icon_editor,
-                            &mut quick_add_col,
-                            &mut toggle_col_collapse,
-                            &mut toggle_col_full,
-                        );
-                    }
+                // 2) User Collections directly at top level (no redundant `分类 >` header row)
+                if !normal_cols.is_empty() {
+                    render_collection_list(
+                        ui,
+                        &normal_cols,
+                        "col",
+                        &self.collapsed_collections,
+                        &self.expanded_collections_full,
+                        &self.settings,
+                        &self.editing_file_alias,
+                        &mut self.editing_file_alias_buf,
+                        &mut draw_file_row,
+                        &mut render_col_menu_req,
+                        &mut open_col_icon_editor,
+                        &mut quick_add_col,
+                        &mut toggle_col_collapse,
+                        &mut toggle_col_full,
+                    );
                 }
 
                 // 3) 未归类 (Only shown if user explicitly placed files in default library area)

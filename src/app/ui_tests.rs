@@ -192,18 +192,21 @@ fn small_window_in_both_themes() {
     for theme in [AppTheme::Light, AppTheme::Dark] {
         app.settings.app_theme = theme;
         apply_theme(&ctx, theme);
-        // Verify macro workspace tabs (资料库 / 最近打开) with active-only text labels
+        // Verify vertical primary sidebar navigation (打开文件 / 最近打开 / 便签墙) and direct Settings footer
         app.sidebar_open = true;
         app.doc_nav_panel = None;
-        for (tab_kind, expected_lbl) in [
-            (SidebarTab::Library, "资料库"),
-            (SidebarTab::Recent, "最近打开"),
-        ] {
-            app.sidebar_tab = tab_kind;
-            let out = settle(&ctx, &mut app, size);
+        let out = settle(&ctx, &mut app, size);
+        for expected_lbl in ["打开文件", "最近打开", "便签墙", "设置"] {
             assert!(label(&out, expected_lbl).is_some(), "missing {expected_lbl}");
-            assert!(app.tabs[0].last_canvas_inner_rect.width() > 410.);
         }
+        assert!(app.tabs[0].last_canvas_inner_rect.width() > 410.);
+        // Verify Recent tab is opened & reused without duplicating tabs
+        let before_tabs = app.tabs.len();
+        app.open_recent_tab();
+        app.open_recent_tab();
+        assert!(app.on_recent_tab());
+        assert_eq!(app.tabs.len(), before_tabs + 1);
+        app.request_close_tab(app.active_tab);
         // Verify unified 4-in-1 document inspector drawer (页面 / 目录 / 书签 / 标注)
         app.sidebar_open = false;
         for (panel, expected_lbl) in [
@@ -722,7 +725,9 @@ fn english_ui_and_min_window_layout_never_truncate_or_overflow() {
     let home = settle(&ctx, &mut app, min_size);
     let open_lbl = label(&home, "Open File").expect("English Open File button");
     assert!(min_rect.contains_rect(open_lbl), "Open File must stay inside 760x500");
-    assert!(label(&home, "Library").is_some());
+    assert!(label(&home, "Recent").is_some());
+    assert!(label(&home, "Notes").is_some());
+    assert!(label(&home, "Settings").is_some());
 
     // 2) Reader toolbar + markup bar + menus in English at 1320x860 and minimum 760x500
     app.sidebar_open = false;
@@ -1387,10 +1392,6 @@ fn phase3_note_wall_and_hd_journal_excerpt_card_export() {
     app.tabs[0].annotations.add_tag(aid, "灵感");
 
     app.sidebar_open = true;
-    app.sidebar_tab = SidebarTab::NoteWall;
-    let out_sb = settle(&ctx, &mut app, size);
-    assert!(label(&out_sb, "展开便签卡片墙 (1)").is_some());
-
     let n = app.tabs.len();
     app.open_note_wall_tab();
     app.open_note_wall_tab();
@@ -1399,6 +1400,12 @@ fn phase3_note_wall_and_hd_journal_excerpt_card_export() {
     let out_wall = settle(&ctx, &mut app, size);
     assert!(label(&out_wall, "便签墙汇总验证").is_some());
     assert!(label(&out_wall, "#灵感").is_some());
+    assert!(label(&out_wall, "筛选").is_some());
+    // Color & tag filter lives inside the Filter popover
+    app.note_wall_filter_open = true;
+    let out_filter = settle(&ctx, &mut app, size);
+    assert!(label(&out_filter, "按颜色筛选").is_some());
+    app.note_wall_filter_open = false;
 }
 
 #[test]
@@ -1987,9 +1994,56 @@ fn native_paper_studio_navigation_and_controls() {
     click_text("精选样式",&mut app);
     click_text("返回",&mut app);
     click_text("内容",&mut app);
-    let out=settle(&ctx,&mut app,size);
-    assert!(label(&out,"保存 PNG").is_some());
-    assert!(label(&out,"复制图片").is_some());
-    assert!(label(&out,"作者").is_some());
+    let out = settle(&ctx, &mut app, size);
+    assert!(label(&out, "保存 PNG").is_some());
+    assert!(label(&out, "复制图片").is_some());
+    assert!(label(&out, "作者").is_some());
+    assert!(label(&out, "品牌角标 · 留空使用 TocoReader").is_none());
+    assert!(label(&out, "装饰随版式更新").is_none());
     assert!(app.card_export_modal.is_some());
+    // Switch to English -> card studio UI localizes cleanly
+    app.settings.language = AppLanguage::EnUs;
+    let out_en = settle(&ctx, &mut app, size);
+    assert!(label(&out_en, "Save PNG").is_some());
+    assert!(label(&out_en, "Copy Image").is_some());
+    assert!(label(&out_en, "Export Excerpt Card").is_some());
+}
+
+#[test]
+fn help_modal_footer_menu_and_alt_shortcut_hiding() {
+    let ctx = egui::Context::default();
+    let mut app = fixture(&ctx);
+    let size = Vec2::new(1280., 800.);
+    app.sidebar_open = true;
+
+    // 1) Footer expand menu shows Theme / Check Updates / Help & Feedback (no Open File / Reopen Tab)
+    app.footer_menu_open = true;
+    app.footer_menu_trigger = Rect::from_min_size(Pos2::new(180., 760.), Vec2::splat(30.));
+    let out = settle(&ctx, &mut app, size);
+    assert!(label(&out, "检查更新").is_some());
+    assert!(label(&out, "帮助与反馈").is_some());
+    assert!(label(&out, "恢复刚关闭的标签页").is_none());
+    assert!(label(&out, "Ctrl+,").is_none(), "shortcuts stay hidden without Alt");
+    app.footer_menu_open = false;
+
+    // 2) Help & Feedback modal renders cleanly in both languages
+    app.help_open = true;
+    let zh = settle(&ctx, &mut app, size);
+    assert!(label(&zh, "帮助与反馈").is_some());
+    assert!(label(&zh, "复制诊断与版本信息").is_some());
+    app.settings.language = AppLanguage::EnUs;
+    let en = settle(&ctx, &mut app, size);
+    assert!(label(&en, "Help & Feedback").is_some());
+    assert!(label(&en, "Copy Diagnostics Summary").is_some());
+    app.help_open = false;
+
+    // 3) Tooltip shortcut stripping works when Alt is not held
+    assert_eq!(
+        crate::icons::strip_shortcut_when_no_alt(&ctx, "打开 PDF (Ctrl+O)"),
+        "打开 PDF"
+    );
+    assert_eq!(
+        crate::icons::strip_shortcut_when_no_alt(&ctx, "返回上一级 · Esc"),
+        "返回上一级"
+    );
 }

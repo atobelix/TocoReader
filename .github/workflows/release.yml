@@ -49,6 +49,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target\release\TocoReader.exe $stage
           Copy-Item assets\toco.ico $stage
+          New-Item -ItemType Directory -Force -Path "$stage\assets\card-studio" | Out-Null
+          Copy-Item assets\card-studio\pack.bin "$stage\assets\card-studio"
+          Copy-Item assets\card-studio\LICENSE-Huiwen.txt "$stage\assets\card-studio"
           Copy-Item LICENSE $stage
           Copy-Item THIRD_PARTY_NOTICES.md $stage
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\TocoReader-v$v-windows-x64-portable.zip" -CompressionLevel Optimal
@@ -114,9 +117,11 @@ jobs:
         run: |
           V="${{ steps.ver.outputs.version }}"
           APP="dist/TocoReader.app"
-          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/card-studio"
           cp "target/${{ matrix.target }}/release/TocoReader" "$APP/Contents/MacOS/TocoReader"
           chmod +x "$APP/Contents/MacOS/TocoReader"
+          cp assets/card-studio/pack.bin "$APP/Contents/Resources/card-studio/pack.bin"
+          cp assets/card-studio/LICENSE-Huiwen.txt "$APP/Contents/Resources/card-studio/LICENSE-Huiwen.txt"
           sed "s/__VERSION__/$V/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
 
           ICONSET="dist/TocoReader.iconset"
@@ -176,9 +181,11 @@ jobs:
 
           # 1) Portable tar.gz
           STAGE="dist/TocoReader-v${V}-linux-x64"
-          mkdir -p "$STAGE"
+          mkdir -p "$STAGE/assets/card-studio"
           cp target/release/TocoReader "$STAGE/"
           cp assets/toco-color-512.png "$STAGE/tocoreader.png"
+          cp assets/card-studio/pack.bin "$STAGE/assets/card-studio/pack.bin"
+          cp assets/card-studio/LICENSE-Huiwen.txt "$STAGE/assets/card-studio/LICENSE-Huiwen.txt"
           cp packaging/linux/tocoreader.desktop "$STAGE/"
           cp LICENSE THIRD_PARTY_NOTICES.md "$STAGE/"
           tar -czf "dist/TocoReader-v${V}-linux-x64.tar.gz" -C dist "TocoReader-v${V}-linux-x64"
@@ -187,9 +194,12 @@ jobs:
           # 2) Debian/Ubuntu .deb
           DEB="dist/deb_pkg"
           mkdir -p "$DEB/DEBIAN" "$DEB/usr/bin" "$DEB/usr/share/applications" \
-                   "$DEB/usr/share/icons/hicolor/512x512/apps" "$DEB/usr/share/doc/tocoreader"
+                   "$DEB/usr/share/icons/hicolor/512x512/apps" "$DEB/usr/share/doc/tocoreader" \
+                   "$DEB/usr/share/tocoreader/card-studio"
           cp target/release/TocoReader "$DEB/usr/bin/TocoReader"
           chmod 0755 "$DEB/usr/bin/TocoReader"
+          cp assets/card-studio/pack.bin "$DEB/usr/share/tocoreader/card-studio/pack.bin"
+          cp assets/card-studio/LICENSE-Huiwen.txt "$DEB/usr/share/tocoreader/card-studio/LICENSE-Huiwen.txt"
           cp packaging/linux/tocoreader.desktop "$DEB/usr/share/applications/tocoreader.desktop"
           cp assets/toco-color-512.png "$DEB/usr/share/icons/hicolor/512x512/apps/tocoreader.png"
           cp LICENSE THIRD_PARTY_NOTICES.md "$DEB/usr/share/doc/tocoreader/"
@@ -234,4 +244,17 @@ jobs:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           name: TocoReader ${{ github.event.inputs.tag || github.ref_name }}
           generate_release_notes: true
+          body: |
+            ### 📥 我该下载哪个文件？ / Which file should I download?
+
+            | 你的设备 / Your Device | 推荐下载 / Recommended Download | 说明 / Notes |
+            | :--- | :--- | :--- |
+            | **Windows 电脑（推荐）** | `...-windows-x64-setup.exe` | 标准安装向导，支持双击自动关联 `.pdf` 与软件内自动更新 / Standard installer |
+            | **Windows 免安装便携版** | `...-windows-x64-portable.zip` | 解压即用（保留目录内 `assets` 文件夹即可） / Unzip and run |
+            | **Mac（M1 / M2 / M3 / M4 芯片）** | `...-macos-arm64.dmg` | 2020 年底及之后的绝大多数 Mac（Apple Silicon） |
+            | **Mac（Intel 芯片）** | `...-macos-x64.dmg` | 较早期 Intel 处理器 Mac |
+            | **Linux（Ubuntu / Debian / Mint）** | `...-linux-x64.deb` | 双击或 `sudo apt install ./TocoReader-*.deb` 安装 |
+            | **Linux 通用压缩包** | `...-linux-x64.tar.gz` | 适用于 Arch / Fedora 等其他发行版 |
+
+            > 校验文件：`SHA256SUMS.txt` 用于自动更新与手动核验安装包完整性。
           files: release-assets/*

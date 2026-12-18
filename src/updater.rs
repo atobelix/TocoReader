@@ -376,6 +376,22 @@ fn curl_fetch_text(url: &str, timeout_secs: u32) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|e| format!("Invalid UTF-8 response: {e}"))
 }
 
+/// Strictly allow downloads only from official GitHub / GitHub Release CDN HTTPS endpoints.
+pub fn is_allowed_download_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host_l = host.to_ascii_lowercase();
+    match host_l.as_str() {
+        "github.com" => {
+            path.starts_with("atobelix/TocoReader/releases/")
+        }
+        "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => !path.is_empty(),
+        _ => false,
+    }
+}
+
 fn fetch_latest_release(current_version: &str) -> Result<Option<UpdateRelease>, String> {
     let json = curl_fetch_text(RELEASES_LATEST_API, 12)?;
     let mut rel = match parse_release_if_newer(&json, current_version, current_platform_target())? {
@@ -383,13 +399,14 @@ fn fetch_latest_release(current_version: &str) -> Result<Option<UpdateRelease>, 
         None => return Ok(None),
     };
 
-    // Optionally fetch SHA256SUMS.txt if present in the same release to verify download integrity
+    // Fetch SHA256SUMS.txt from an allowed GitHub release URL so downloads enforce fail-closed verification
     if let Ok(parsed) = serde_json::from_str::<GhRelease>(&json)
         && let Some(ref mut asset) = rel.asset
         && let Some(sums) = parsed
             .assets
             .iter()
             .find(|a| a.name.to_ascii_uppercase().contains("SHA256SUMS"))
+        && is_allowed_download_url(&sums.browser_download_url)
         && let Ok(sums_text) = curl_fetch_text(&sums.browser_download_url, 10)
     {
         asset.expected_sha256 = lookup_sha256_in_sums(&sums_text, &asset.name);
@@ -557,6 +574,14 @@ fn download_asset_with_progress(
     repaint: &egui::Context,
     cancel: &AtomicBool,
 ) -> Result<(PathBuf, bool), String> {
+    if !is_allowed_download_url(&asset.download_url) {
+        return Err("Refusing update download from untrusted host".into());
+    }
+    let expected = asset.expected_sha256.as_deref().ok_or_else(|| {
+        "Release SHA256SUMS.txt checksum is missing; refusing unverified installer download"
+            .to_owned()
+    })?;
+
     let dir = crate::paths::updates_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create updates directory: {e}"))?;
     let safe_name: String = asset
@@ -627,20 +652,17 @@ fn download_asset_with_progress(
     }
 
     let bytes = std::fs::read(&part_path).map_err(|e| format!("Failed to read download: {e}"))?;
-    let mut verified = false;
-    if let Some(expected) = &asset.expected_sha256 {
-        let digest = crate::pdf_crypto::sha256(&bytes);
-        let mut actual = String::with_capacity(64);
-        for b in digest {
-            use std::fmt::Write;
-            let _ = write!(&mut actual, "{b:02x}");
-        }
-        if !actual.eq_ignore_ascii_case(expected) {
-            let _ = std::fs::remove_file(&part_path);
-            return Err("Downloaded file failed SHA-256 integrity verification".into());
-        }
-        verified = true;
+    let digest = crate::pdf_crypto::sha256(&bytes);
+    let mut actual = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut actual, "{b:02x}");
     }
+    if !actual.eq_ignore_ascii_case(expected) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("Downloaded file failed SHA-256 integrity verification".into());
+    }
+    let verified = true;
 
     let _ = std::fs::remove_file(&final_path);
     std::fs::rename(&part_path, &final_path)
@@ -758,5 +780,21 @@ mod tests {
             lookup_sha256_in_sums(sums, "TocoReader-v0.2.0-windows-x64-setup.exe").as_deref(),
             Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
         );
+
+        assert!(is_allowed_download_url(
+            "https://github.com/atobelix/TocoReader/releases/download/v0.1.1/TocoReader-v0.1.1-windows-x64-setup.exe"
+        ));
+        assert!(is_allowed_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/asset"
+        ));
+        assert!(!is_allowed_download_url(
+            "http://github.com/atobelix/TocoReader/releases/download/v0.1.1/setup.exe"
+        ));
+        assert!(!is_allowed_download_url(
+            "https://evil.example.com/TocoReader-setup.exe"
+        ));
+        assert!(!is_allowed_download_url(
+            "https://github.com/other/repo/releases/download/v1.0.0/setup.exe"
+        ));
     }
 }

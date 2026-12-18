@@ -746,6 +746,39 @@ fn note_index_dir() -> Option<PathBuf> {
     Some(crate::paths::note_index_dir())
 }
 
+fn write_text_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = path.with_file_name(format!(
+        ".{}.tmp_{}_{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("sidecar"),
+        std::process::id(),
+        stamp
+    ));
+    let mut file = std::fs::File::create(&tmp)?;
+    let write_res = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        // Windows rename onto an existing read-only/locked file can fail; attempt replace fallback cleanly
+        if std::fs::copy(&tmp, path).is_ok() {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct AnnotationStore {
     pub items: Vec<Annotation>,
@@ -933,12 +966,12 @@ impl AnnotationStore {
             content_fingerprint: fp,
         };
         let json = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-        std::fs::write(&sidecar, &json).map_err(|e| e.to_string())?;
+        write_text_atomic(&sidecar, json.as_bytes()).map_err(|e| e.to_string())?;
         if let Some(m) = mirror {
             if let Some(parent) = m.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::fs::write(&m, &json);
+            let _ = write_text_atomic(&m, json.as_bytes());
         }
         self.dirty = false;
         Ok(())

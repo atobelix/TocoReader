@@ -2,12 +2,12 @@
 
 All notable changes to **TocoReader** are documented in this file.
 
-## [0.1.1]
+## [0.1.1] - 2026-12-18
 
-- Added the native Rust paper editor. It renders textured bookmarks, multi-page reading cards and mixed Chinese/Latin vertical text. Copy, PNG and ZIP use the same rasterizer.
-- Moved the note wall into a document tab with separate collections for cards and reusable styles. Styles omit personal content.
-- Added optional contrast adjustment, undo, ornament unlocking, case-insensitive palette import and independent metadata controls.
-- Kept classic card export and unified TocoReader naming across the application.
+### Highlights
+- **Native Rust Excerpt Card Studio (External Lazy `pack.bin`)**: Full paper & ink card studio with monochrome TocoReader mark styles (Icon + Text / Icon Only / Text Only), stroked top navigation bar, concentric capsule export buttons, cross-platform serif font probing, and full EN/ZH UI — now loaded lazily from external `assets/card-studio/pack.bin` via OS mmap so `TocoReader.exe` stays ~15 MB.
+- **Streamlined Sidebar, Note Wall & Help Modal**: Clean vertical primary sidebar navigation (Open File / Recent tab / Note Wall tab), 3-action library toolbar, direct Settings footer + expandable popover (Theme / Check Updates / Help & Feedback / Shortcuts), top-bar update badge left of Pin, cleaner Note Wall with collapsible Filter popover, and Alt-only keyboard shortcut hints.
+- **Security & Data Integrity Hardening**: Fail-closed SHA-256 verification and GitHub HTTPS host allowlist for auto-updates; authenticated per-user single-instance IPC (random token / 0600 Unix socket, UNC rejection); OS keyring-backed password storage on macOS/Linux (never plaintext hex); OS CSPRNG IVs in `pdf_crypto`; atomic sidecar saves; LRU reading history (200 docs); offline/unmounted library paths preserved safely.
 
 ## [0.1.0] - 2026-12-17
 

@@ -1086,56 +1086,70 @@ impl TocoReaderApp {
                             );
                         }
 
-                        // "Remember password for this PDF" checkbox row
-                        let (chk_row, chk_resp) =
-                            ui.allocate_exact_size(Vec2::new(inner_w, 24.0), Sense::click());
-                        let chk_resp = chk_resp.on_hover_cursor(CursorIcon::PointingHand);
-                        if chk_resp.clicked() {
-                            prompt.remember = !prompt.remember;
-                        }
-                        let box_sz = 15.0;
-                        let cbox = Rect::from_center_size(
-                            Pos2::new(chk_row.left() + box_sz * 0.5, chk_row.center().y),
-                            Vec2::splat(box_sz),
-                        );
-                        let p = ui.painter();
-                        if prompt.remember {
-                            p.rect_filled(cbox, MICRO_RADIUS, pal.brand_accent);
-                            p.line(
-                                vec![
-                                    Pos2::new(cbox.left() + 3.5, cbox.center().y + 0.3),
-                                    Pos2::new(cbox.center().x - 0.8, cbox.bottom() - 3.6),
-                                    Pos2::new(cbox.right() - 3.2, cbox.top() + 3.8),
-                                ],
-                                Stroke::new(1.6, pal.on_accent),
+                        // "Remember password for this PDF" checkbox row (only when OS provides secure storage)
+                        let secure_pw_ok = crate::sys_integration::supports_secure_password_storage();
+                        if secure_pw_ok {
+                            let (chk_row, chk_resp) =
+                                ui.allocate_exact_size(Vec2::new(inner_w, 24.0), Sense::click());
+                            let chk_resp = chk_resp.on_hover_cursor(CursorIcon::PointingHand);
+                            if chk_resp.clicked() {
+                                prompt.remember = !prompt.remember;
+                            }
+                            let box_sz = 15.0;
+                            let cbox = Rect::from_center_size(
+                                Pos2::new(chk_row.left() + box_sz * 0.5, chk_row.center().y),
+                                Vec2::splat(box_sz),
+                            );
+                            let p = ui.painter();
+                            if prompt.remember {
+                                p.rect_filled(cbox, MICRO_RADIUS, pal.brand_accent);
+                                p.line(
+                                    vec![
+                                        Pos2::new(cbox.left() + 3.5, cbox.center().y + 0.3),
+                                        Pos2::new(cbox.center().x - 0.8, cbox.bottom() - 3.6),
+                                        Pos2::new(cbox.right() - 3.2, cbox.top() + 3.8),
+                                    ],
+                                    Stroke::new(1.6, pal.on_accent),
+                                );
+                            } else {
+                                p.rect_filled(cbox, MICRO_RADIUS, pal.bg_input);
+                                p.rect_stroke(
+                                    cbox,
+                                    MICRO_RADIUS,
+                                    Stroke::new(
+                                        1.0,
+                                        if chk_resp.hovered() {
+                                            pal.ink_secondary
+                                        } else {
+                                            pal.line_strong
+                                        },
+                                    ),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            p.text(
+                                Pos2::new(cbox.right() + 8.0, chk_row.center().y),
+                                Align2::LEFT_CENTER,
+                                t.password_remember,
+                                caption(),
+                                if chk_resp.hovered() {
+                                    pal.ink_primary
+                                } else {
+                                    pal.ink_secondary
+                                },
                             );
                         } else {
-                            p.rect_filled(cbox, MICRO_RADIUS, pal.bg_input);
-                            p.rect_stroke(
-                                cbox,
-                                MICRO_RADIUS,
-                                Stroke::new(
-                                    1.0,
-                                    if chk_resp.hovered() {
-                                        pal.ink_secondary
-                                    } else {
-                                        pal.line_strong
-                                    },
-                                ),
-                                StrokeKind::Inside,
+                            prompt.remember = false;
+                            ui.label(
+                                RichText::new(if is_en {
+                                    "System keyring unavailable; password will not be stored on disk."
+                                } else {
+                                    "未检测到系统密钥环，密码仅用于本次会话且不会明文落盘。"
+                                })
+                                .font(caption())
+                                .color(pal.ink_muted),
                             );
                         }
-                        p.text(
-                            Pos2::new(cbox.right() + 8.0, chk_row.center().y),
-                            Align2::LEFT_CENTER,
-                            t.password_remember,
-                            caption(),
-                            if chk_resp.hovered() {
-                                pal.ink_primary
-                            } else {
-                                pal.ink_secondary
-                            },
-                        );
 
                         ui.add_space(4.0);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1154,6 +1168,261 @@ impl TocoReaderApp {
             self.cancel_password_prompt();
         } else if submit {
             self.submit_password_prompt(ctx);
+        }
+    }
+
+    /// Clean, neutral Help & Feedback modal (quick guide, shortcut peek tip, diagnostics copy, log locate, GitHub Issues).
+    pub(super) fn show_help_feedback_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        if !self.help_open {
+            return;
+        }
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let screen = ctx.content_rect();
+        let w = 480.0f32.min(screen.width() - 40.0);
+
+        let mut close_now = false;
+        let mut open_shortcuts = false;
+        let mut check_updates = false;
+        let mut toast_msg: Option<String> = None;
+
+        egui::Area::new(Id::new("help_feedback_backdrop"))
+            .order(Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(r, CornerRadius::ZERO, pal.modal_backdrop);
+                if resp.clicked() {
+                    close_now = true;
+                }
+            });
+
+        egui::Area::new(Id::new("help_feedback_modal"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(pal.bg_popover)
+                    .corner_radius(MODAL_RADIUS)
+                    .stroke(Stroke::new(1.0, pal.dropdown_border))
+                    .shadow(pal.popover_shadow)
+                    .inner_margin(Margin::same(22))
+                    .show(ui, |ui| {
+                        let inner_w = (w - 44.0).max(260.0);
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+
+                        // Header
+                        let (hdr, _) =
+                            ui.allocate_exact_size(Vec2::new(inner_w, 30.0), Sense::hover());
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(
+                                Pos2::new(hdr.left() + 12.0, hdr.center().y),
+                                Vec2::splat(20.0),
+                            ),
+                            Icon::BrandMark,
+                            pal.ink_primary,
+                        );
+                        ui.painter().text(
+                            Pos2::new(hdr.left() + 30.0, hdr.center().y),
+                            Align2::LEFT_CENTER,
+                            if is_en { "Help & Feedback" } else { "帮助与反馈" },
+                            heading(16.0),
+                            pal.ink_primary,
+                        );
+                        ui.painter().text(
+                            Pos2::new(hdr.right() - 34.0, hdr.center().y),
+                            Align2::RIGHT_CENTER,
+                            format!("v{}", env!("CARGO_PKG_VERSION")),
+                            tabular_caption(),
+                            pal.ink_muted,
+                        );
+                        let close_r = Rect::from_center_size(
+                            Pos2::new(hdr.right() - 12.0, hdr.center().y),
+                            Vec2::splat(26.0),
+                        );
+                        let cresp = ui
+                            .interact(close_r, Id::new("help_modal_close"), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        if cresp.hovered() {
+                            ui.painter().rect_filled(close_r, CONTROL_RADIUS, pal.hover_gray);
+                        }
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(close_r.center(), Vec2::splat(14.0)),
+                            Icon::Close,
+                            if cresp.hovered() {
+                                pal.ink_primary
+                            } else {
+                                pal.ink_secondary
+                            },
+                        );
+                        if cresp.clicked() {
+                            close_now = true;
+                        }
+
+                        // Quick usage cards inside calm recessed surface
+                        Frame::NONE
+                            .fill(pal.bg_subtle)
+                            .corner_radius(POPOVER_ITEM_RADIUS)
+                            .stroke(Stroke::new(crate::theme::HAIRLINE_WIDTH, pal.line_hair))
+                            .inner_margin(Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_width((inner_w - 28.0).max(200.0));
+                                ui.spacing_mut().item_spacing.y = 8.0;
+                                let tips: [(&str, &str); 3] = if is_en {
+                                    [
+                                        (
+                                            "Hold Alt to Peek Shortcuts",
+                                            "Menus and buttons stay uncluttered by default; hold Alt anytime to reveal keyboard shortcuts.",
+                                        ),
+                                        (
+                                            "Notes, Note Wall & Card Studio",
+                                            "Select text to highlight or add margin notes, review all notes in Note Wall, and export crisp excerpt cards.",
+                                        ),
+                                        (
+                                            "Split View & Citation Preview",
+                                            "Hover footnotes/citations for a live mini-preview, or open Split View from the reader toolbar.",
+                                        ),
+                                    ]
+                                } else {
+                                    [
+                                        (
+                                            "按住 Alt 随时查看快捷键",
+                                            "界面默认保持安静克制，按住 Alt 键即可在菜单与按钮提示中显示对应快捷键。",
+                                        ),
+                                        (
+                                            "批注、便签墙与摘录卡片",
+                                            "划词可高亮或添加页边便签；在左侧打开便签墙统一回顾，并一键导出纸墨摘录卡片。",
+                                        ),
+                                        (
+                                            "分屏对照与文献小窗预览",
+                                            "悬停文内引用或目录链接可原地预览目标内容，也可从工具栏开启左右分屏对照阅读。",
+                                        ),
+                                    ]
+                                };
+                                for (idx, (title, desc)) in tips.into_iter().enumerate() {
+                                    if idx > 0 {
+                                        hairline_h(ui, pal);
+                                    }
+                                    ui.label(
+                                        RichText::new(title)
+                                            .font(body())
+                                            .color(pal.ink_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new(desc)
+                                            .font(caption())
+                                            .color(pal.ink_secondary),
+                                    );
+                                }
+                            });
+
+                        // Action list rows
+                        Frame::NONE
+                            .fill(pal.bg_surface)
+                            .corner_radius(POPOVER_ITEM_RADIUS)
+                            .stroke(Stroke::new(crate::theme::HAIRLINE_WIDTH, pal.line_hair))
+                            .inner_margin(Margin::same(6))
+                            .show(ui, |ui| {
+                                ui.set_width((inner_w - 12.0).max(200.0));
+                                ui.spacing_mut().item_spacing.y = 2.0;
+
+                                if menu_row(
+                                    ui,
+                                    pal,
+                                    Icon::Keyboard,
+                                    if is_en { "Keyboard Shortcuts Reference" } else { "查看完整快捷键列表" },
+                                    "",
+                                ) {
+                                    open_shortcuts = true;
+                                    close_now = true;
+                                }
+                                if menu_row(
+                                    ui,
+                                    pal,
+                                    Icon::Link,
+                                    if is_en { "Report a Bug or Suggest a Feature (GitHub)" } else { "反馈问题或提交建议（GitHub Issues）" },
+                                    "",
+                                ) {
+                                    let url = "https://github.com/atobelix/TocoReader/issues/new/choose";
+                                    if let Err(e) = crate::sys_integration::open_external_url(url) {
+                                        toast_msg = Some(e);
+                                    } else {
+                                        close_now = true;
+                                    }
+                                }
+                                if menu_row(
+                                    ui,
+                                    pal,
+                                    Icon::Copy,
+                                    if is_en { "Copy Diagnostics Summary" } else { "复制诊断与版本信息" },
+                                    "",
+                                ) {
+                                    let diag = format!(
+                                        "TocoReader v{}\nOS: {} ({})\nTheme: {:?}\nLog: {}",
+                                        env!("CARGO_PKG_VERSION"),
+                                        std::env::consts::OS,
+                                        std::env::consts::ARCH,
+                                        self.settings.app_theme,
+                                        crate::logger::log_file_path().display()
+                                    );
+                                    ctx.copy_text(diag);
+                                    toast_msg = Some(if is_en {
+                                        "Diagnostics info copied to clipboard".into()
+                                    } else {
+                                        "已复制诊断与版本信息到剪贴板".into()
+                                    });
+                                }
+                                if menu_row(
+                                    ui,
+                                    pal,
+                                    Icon::FolderOpen,
+                                    if is_en { "Reveal Diagnostic Log File" } else { "打开本地诊断日志目录" },
+                                    "",
+                                ) {
+                                    let log_path = crate::logger::log_file_path();
+                                    if !log_path.exists() {
+                                        crate::logger::write_entry(
+                                            &log_path,
+                                            "INFO",
+                                            "help",
+                                            "Diagnostic log opened from Help & Feedback",
+                                        );
+                                    }
+                                    if let Err(e) = crate::sys_integration::reveal_in_explorer(&log_path) {
+                                        toast_msg = Some(e);
+                                    }
+                                }
+                                if menu_row(
+                                    ui,
+                                    pal,
+                                    Icon::Update,
+                                    if is_en { "Check for Updates" } else { "检查软件更新" },
+                                    "",
+                                ) {
+                                    check_updates = true;
+                                    close_now = true;
+                                }
+                            });
+                    });
+            });
+
+        if close_now {
+            self.help_open = false;
+        }
+        if open_shortcuts {
+            self.settings_section = SettingsSection::Shortcuts;
+            self.settings_open = true;
+        }
+        if check_updates {
+            self.updater.modal_open = true;
+            if self.updater.status.release().is_none() {
+                self.updater.start_check(ctx, true);
+            }
+        }
+        if let Some(msg) = toast_msg {
+            self.show_toast(ctx, msg);
         }
     }
 

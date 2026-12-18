@@ -153,10 +153,54 @@ fn asset(root: &Path, relative: &str) -> io::Result<PathBuf> {
 #[derive(Debug)]
 enum Source {
     Directory(PathBuf),
-    Embedded(BTreeMap<String, &'static [u8]>),
+    Embedded {
+        raw: &'static [u8],
+        index: BTreeMap<String, (usize, usize)>,
+    },
+    Mapped {
+        mmap: memmap2::Mmap,
+        index: BTreeMap<String, (usize, usize)>,
+    },
+}
+fn parse_bundle_index(raw: &[u8]) -> io::Result<BTreeMap<String, (usize, usize)>> {
+    let (prefix, rest) = raw.split_at_checked(4).ok_or_else(|| invalid("bad pack"))?;
+    let n = u32::from_le_bytes(prefix.try_into().unwrap()) as usize;
+    let (header, data) = rest
+        .split_at_checked(n)
+        .ok_or_else(|| invalid("bad pack index"))?;
+    let entries: Vec<(String, usize)> =
+        serde_json::from_slice(header).map_err(io::Error::other)?;
+    let mut map = BTreeMap::new();
+    let mut off = 4 + n;
+    let mut rem = data.len();
+    for (name, len) in entries {
+        if len > rem {
+            return Err(invalid("truncated pack"));
+        }
+        if map.insert(name, (off, len)).is_some() {
+            return Err(invalid("duplicate entry"));
+        }
+        off += len;
+        rem -= len;
+    }
+    if rem != 0 {
+        return Err(invalid("trailing data"));
+    }
+    Ok(map)
 }
 impl Source {
     fn load(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
+        let decode_blob = |blob: &[u8]| -> io::Result<Vec<u8>> {
+            if name.ends_with(".ttf") {
+                let mut out = Vec::new();
+                flate2::read::ZlibDecoder::new(blob)
+                    .take((limit + 1) as u64)
+                    .read_to_end(&mut out)?;
+                Ok(out)
+            } else {
+                Ok(blob.to_vec())
+            }
+        };
         let bytes = match self {
             Self::Directory(root) => {
                 let f = asset(root, name)?;
@@ -165,19 +209,17 @@ impl Source {
                 }
                 fs::read(f)?
             }
-            Self::Embedded(map) => {
-                let blob = *map
+            Self::Embedded { raw, index } => {
+                let &(off, len) = index
                     .get(name)
                     .ok_or_else(|| invalid(format!("missing {name}")))?;
-                if name.ends_with(".ttf") {
-                    let mut out = Vec::new();
-                    flate2::read::ZlibDecoder::new(blob)
-                        .take((limit + 1) as u64)
-                        .read_to_end(&mut out)?;
-                    out
-                } else {
-                    blob.to_vec()
-                }
+                decode_blob(&raw[off..off + len])?
+            }
+            Self::Mapped { mmap, index } => {
+                let &(off, len) = index
+                    .get(name)
+                    .ok_or_else(|| invalid(format!("missing {name}")))?;
+                decode_blob(&mmap[off..off + len])?
             }
         };
         if bytes.len() > limit {
@@ -210,29 +252,19 @@ impl Pack {
     pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
         Self::load(Source::Directory(root.as_ref().canonicalize()?))
     }
-    /// Immutable, lazy asset archive. The index contains byte lengths, never file-system paths to open.
+    /// Immutable, lazy asset archive loaded from an external read-only `pack.bin` via OS mmap.
+    /// Zero heap copy of the archive; pages are faulted in on demand only when rendering cards.
+    pub fn open_bundle_file(path: impl AsRef<Path>) -> io::Result<Self> {
+        let file = fs::File::open(path)?;
+        // SAFETY: `pack.bin` is a read-only application asset bundle shipped alongside the binary.
+        let mmap = unsafe { memmap2::Mmap::map(&file)? };
+        let index = parse_bundle_index(&mmap)?;
+        Self::load(Source::Mapped { mmap, index })
+    }
+    /// Immutable, lazy asset archive from static bytes.
     pub fn bundled(raw: &'static [u8]) -> io::Result<Self> {
-        let (prefix, raw) = raw.split_at_checked(4).ok_or_else(|| invalid("bad pack"))?;
-        let n = u32::from_le_bytes(prefix.try_into().unwrap()) as usize;
-        let (header, mut data) = raw
-            .split_at_checked(n)
-            .ok_or_else(|| invalid("bad pack index"))?;
-        let entries: Vec<(String, usize)> =
-            serde_json::from_slice(header).map_err(io::Error::other)?;
-        let mut map = BTreeMap::new();
-        for (name, len) in entries {
-            let (item, rest) = data
-                .split_at_checked(len)
-                .ok_or_else(|| invalid("truncated pack"))?;
-            if map.insert(name, item).is_some() {
-                return Err(invalid("duplicate entry"));
-            }
-            data = rest;
-        }
-        if !data.is_empty() {
-            return Err(invalid("trailing data"));
-        }
-        Self::load(Source::Embedded(map))
+        let index = parse_bundle_index(raw)?;
+        Self::load(Source::Embedded { raw, index })
     }
     fn load(root: Source) -> io::Result<Self> {
         let m: Manifest = json(&root, "manifest.json")?;
@@ -420,7 +452,14 @@ impl Pack {
 mod tests {
     use super::*;
     fn pack() -> Pack {
-        Pack::open(Path::new(env!("CARGO_MANIFEST_DIR")).join("../pack")).unwrap()
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pack");
+        if dir.is_dir() {
+            Pack::open(dir).unwrap()
+        } else {
+            let bundle = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/card-studio/pack.bin");
+            Pack::open_bundle_file(bundle).unwrap()
+        }
     }
     #[test]
     fn every_style_resolves() {

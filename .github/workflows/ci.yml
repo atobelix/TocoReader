@@ -33,7 +33,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run unit tests
-        run: cargo test --locked
+        run: |
+          cargo test --locked
+          cargo test --manifest-path vendor/card-pack/Cargo.toml
+
+      - name: Clippy lint check
+        run: cargo clippy --all-targets --locked
 
       - name: Check release compilation
         run: cargo check --release --locked

@@ -474,6 +474,10 @@ pub(super) fn paint_tapered_divider(
     painter.add(egui::Shape::mesh(mesh));
 }
 
+pub(super) fn strip_shortcut_when_no_alt(ctx: &egui::Context, tip: &str) -> String {
+    crate::icons::strip_shortcut_when_no_alt(ctx, tip)
+}
+
 pub(super) fn sidebar_mini_button(
     ui: &mut Ui,
     pal: &ThemePalette,
@@ -513,8 +517,9 @@ pub(super) fn sidebar_mini_button(
         },
         ink,
     );
+    let clean_tip = strip_shortcut_when_no_alt(ui.ctx(), tip);
     resp.on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(tip)
+        .on_hover_text(clean_tip)
 }
 
 pub(super) fn menu_row_option(
@@ -606,7 +611,7 @@ pub(super) fn menu_row(ui: &mut Ui, pal: &ThemePalette, icon: Icon, label: &str,
         body(),
         pal.ink_primary,
     );
-    if !shortcut.is_empty() {
+    if !shortcut.is_empty() && ui.ctx().input(|i| i.modifiers.alt) {
         p.text(
             Pos2::new(rect.right() - 10.0, rect.center().y),
             Align2::RIGHT_CENTER,

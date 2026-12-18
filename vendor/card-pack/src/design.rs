@@ -53,6 +53,15 @@ impl Default for Look {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum BrandStyle {
+    #[default]
+    Full,
+    Icon,
+    Text,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Design {
@@ -75,9 +84,7 @@ pub struct Design {
     #[serde(default)]
     pub avatar: String,
     #[serde(default)]
-    pub logo: String,
-    #[serde(default)]
-    pub watermark: String,
+    pub brand_style: BrandStyle,
     #[serde(default = "yes")]
     pub show_quote: bool,
     #[serde(default = "yes")]
@@ -266,16 +273,13 @@ impl Design {
             (&d.book, 96),
             (&d.by, 56),
             (&d.username, 24),
-            (&d.watermark, 32),
         ] {
             if t.encode_utf16().count() > n {
                 return Err(invalid("文本超过当前参数长度上限"));
             }
         }
-        for url in [&d.avatar, &d.logo] {
-            if !url.is_empty() {
-                picture(url)?;
-            }
+        if !d.avatar.is_empty() {
+            picture(&d.avatar)?;
         }
         Ok(d)
     }
@@ -304,14 +308,15 @@ impl Design {
             .collect::<Vec<_>>()
             .join("  ")
     }
-    pub fn brand(&self) -> &str {
-        if !self.show_brand {
-            ""
-        } else if self.watermark.trim().is_empty() && self.logo.is_empty() {
+    pub fn brand(&self) -> &'static str {
+        if self.show_brand && matches!(self.brand_style, BrandStyle::Full | BrandStyle::Text) {
             "TocoReader"
         } else {
-            self.watermark.trim()
+            ""
         }
+    }
+    pub fn show_brand_icon(&self) -> bool {
+        self.show_brand && matches!(self.brand_style, BrandStyle::Full | BrandStyle::Icon)
     }
     pub fn quote(&self) -> &str {
         if self.show_quote {

@@ -29,6 +29,10 @@ try {
     New-Item -ItemType Directory -Force -Path $Stage | Out-Null
     Copy-Item (Join-Path $Root "target\release\TocoReader.exe") $Stage
     Copy-Item (Join-Path $Root "assets\toco.ico") $Stage
+    $CardDest = Join-Path $Stage "assets\card-studio"
+    New-Item -ItemType Directory -Force -Path $CardDest | Out-Null
+    Copy-Item (Join-Path $Root "assets\card-studio\pack.bin") $CardDest
+    Copy-Item (Join-Path $Root "assets\card-studio\LICENSE-Huiwen.txt") $CardDest
     Copy-Item (Join-Path $Root "LICENSE") $Stage
     Copy-Item (Join-Path $Root "THIRD_PARTY_NOTICES.md") $Stage
     $ZipPath = Join-Path $Dist "TocoReader-v$Version-windows-x64-portable.zip"

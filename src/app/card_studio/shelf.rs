@@ -144,27 +144,33 @@ impl Shelf {
         self.confirming = None;
         self.preview.clear();
     }
-    pub fn save(&mut self, value: Value) -> Result<&'static str, &'static str> {
-        let mut item: Item = serde_json::from_value(value).map_err(|_| "无效的收藏")?;
+    pub fn save(&mut self, value: Value, is_en: bool) -> Result<&'static str, &'static str> {
+        let mut item: Item =
+            serde_json::from_value(value).map_err(|_| if is_en { "Invalid item" } else { "无效的收藏" })?;
         self.section = persist(&folder(), &mut item)?;
         self.invalidate();
         Ok(if self.section == Section::Cards {
-            "卡片已收藏"
+            if is_en { "Card saved" } else { "卡片已收藏" }
+        } else if is_en {
+            "Style saved"
         } else {
             "样式已收藏"
         })
     }
     pub(super) fn styles(&self) -> Vec<(String, Look)> {
+        let Some(p) = try_pack() else {
+            return Vec::new();
+        };
         entries(&folder(), Section::Styles)
             .iter()
-            .filter_map(|p| {
-                let item = read(p)?;
+            .filter_map(|path| {
+                let item = read(path)?;
                 if item.kind != "style" {
                     return None;
                 }
                 let mut raw = item.data;
                 raw["body"] = json!("");
-                Some((item.label, Design::import(pack(), raw).ok()?.look))
+                Some((item.label, Design::import(p, raw).ok()?.look))
             })
             .collect()
     }
@@ -251,15 +257,6 @@ impl TocoReaderApp {
             shelf.loaded = Some(section);
         }
         let styles = section == Section::Styles;
-        let help = match (styles, en) {
-            (true, true) => {
-                "Open a style to edit it, or apply it to a new selection in the card editor."
-            }
-            (true, false) => "点选样式可继续调整。也可在新摘录的收藏菜单里套用样式。",
-            (false, true) => "Open a saved card to edit or export a copy.",
-            (false, false) => "点选卡片可继续编辑或导出。再次收藏会保留原卡片。",
-        };
-        ui.label(RichText::new(help).font(caption()).color(pal.ink_muted));
         if shelf.files.is_empty() {
             ui.add_space((ui.available_height() * 0.3).max(12.));
             ui.vertical_centered(|ui| {

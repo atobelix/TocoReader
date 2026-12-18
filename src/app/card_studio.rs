@@ -11,19 +11,66 @@ use std::{
 };
 use tocoreader_card_pack::{
     Bitmap, Pack,
-    design::{Design, Look, hex, load_picture},
+    design::{BrandStyle, Design, Look, hex, load_picture},
     render::{Page, Renderer, save_atomic},
 };
 mod panel;
 mod shelf;
 use shelf::{Section, Shelf, tab_button};
 
-fn pack() -> &'static Pack {
-    static DATA: OnceLock<Pack> = OnceLock::new();
+fn resolve_pack_bundle_path() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("assets").join("card-studio").join("pack.bin"));
+        candidates.push(dir.join("card-studio").join("pack.bin"));
+        candidates.push(dir.join("pack.bin"));
+        if let Some(parent) = dir.parent() {
+            // macOS TocoReader.app/Contents/MacOS/../Resources/card-studio/pack.bin
+            candidates.push(parent.join("Resources").join("card-studio").join("pack.bin"));
+            // Linux /usr/bin/../share/tocoreader/card-studio/pack.bin
+            candidates.push(
+                parent
+                    .join("share")
+                    .join("tocoreader")
+                    .join("card-studio")
+                    .join("pack.bin"),
+            );
+        }
+    }
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("card-studio")
+            .join("pack.bin"),
+    );
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("assets").join("card-studio").join("pack.bin"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn try_pack() -> Option<&'static Pack> {
+    static DATA: OnceLock<Option<Pack>> = OnceLock::new();
     DATA.get_or_init(|| {
-        Pack::bundled(include_bytes!("../../assets/card-studio/pack.bin"))
-            .expect("validated TocoReader card pack")
+        let path = resolve_pack_bundle_path()?;
+        match Pack::open_bundle_file(&path) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                crate::logger::log_error(
+                    "card_studio",
+                    &format!("Failed to load external card pack '{}': {e}", path.display()),
+                );
+                None
+            }
+        }
     })
+    .as_ref()
+}
+
+fn pack() -> &'static Pack {
+    try_pack().expect("TocoReader card studio pack.bin not found")
 }
 fn first_chars(s: &str, max_utf16: usize) -> &str {
     let mut n = 0;
@@ -49,7 +96,7 @@ fn content(state: &CardExportModalState) -> Value {
         "book":first_chars(title,96), "author":"",
         "by": if spec.lang == ResolvedLang::EnUs {format!("p. {page}")} else {format!("第 {page} 页")},
         "showBrand":spec.show_brand, "showQuote":spec.show_quote, "showNote":spec.show_note,
-        "showSource":spec.show_source, "showTags":spec.show_tags, "watermark":""
+        "showSource":spec.show_source, "showTags":spec.show_tags
     });
     if let Some(Value::Object(params)) = &state.saved {
         value.as_object_mut().unwrap().extend(params.clone());
@@ -110,7 +157,8 @@ enum Done {
     Thumb(String, Bitmap),
     Saved,
     Collected(Value),
-    Error(String),
+    PreviewError(String),
+    ActionError(String),
 }
 fn execute(r: &mut Renderer, job: Work) -> std::io::Result<Done> {
     let p = pack();
@@ -141,19 +189,24 @@ fn execute(r: &mut Renderer, job: Work) -> std::io::Result<Done> {
             let mut sample = Design::sample(p);
             let (data, label) = if style {
                 sample.look = d.look.clone();
-                let l = p.layouts.iter().find(|v| v.id == d.look.frame).unwrap();
+                let l_name = p
+                    .layouts
+                    .iter()
+                    .find(|v| v.id == d.look.frame)
+                    .or_else(|| p.layouts.first())
+                    .map_or("Layout", |v| v.name.as_str());
                 let pal = p
                     .palettes
                     .iter()
                     .find(|v| Some(&v.id) == d.look.palette.as_ref())
                     .map_or("自定义", |v| v.name.as_str());
-                (json!(d.look), format!("{} · {}", l.name, pal))
+                (json!(d.look), format!("{l_name} · {pal}"))
             } else {
                 sample = *d;
                 let line = [sample.quote(), sample.notes(), "摘录卡片"]
                     .into_iter()
                     .find(|s| !s.is_empty())
-                    .unwrap();
+                    .unwrap_or("摘录卡片");
                 (
                     json!(sample),
                     line.chars()
@@ -180,20 +233,33 @@ fn worker(ctx: egui::Context) -> (mpsc::Sender<Work>, Receiver<Done>) {
     let (tx, tasks) = mpsc::channel();
     let (results, rx) = mpsc::channel();
     std::thread::spawn(move || {
+        let Some(p) = try_pack() else {
+            let _ = results.send(Done::PreviewError("Card studio pack.bin missing".into()));
+            ctx.request_repaint();
+            return;
+        };
+        let brand_png = crate::icons::build_monochrome_brand_png(64);
         let mut r = match Renderer::new(
-            pack(),
+            p,
             include_bytes!("../../assets/fonts/NotoSansSC-Regular.otf"),
-            include_bytes!("../../assets/toco-color-128.png"),
+            &brand_png,
         ) {
             Ok(r) => r,
             Err(e) => {
-                let _ = results.send(Done::Error(e.to_string()));
+                let _ = results.send(Done::PreviewError(e.to_string()));
                 ctx.request_repaint();
                 return;
             }
         };
         for job in tasks {
-            let result = execute(&mut r, job).unwrap_or_else(|e| Done::Error(e.to_string()));
+            let is_preview = matches!(job, Work::Preview(..));
+            let result = execute(&mut r, job).unwrap_or_else(|e| {
+                if is_preview {
+                    Done::PreviewError(e.to_string())
+                } else {
+                    Done::ActionError(e.to_string())
+                }
+            });
             if results.send(result).is_err() {
                 break;
             }
@@ -211,8 +277,8 @@ fn texture(ctx: &egui::Context, b: &Bitmap) -> TextureHandle {
 }
 struct Editor {
     baseline: Design,
-    brand: TextureHandle,
     dark: Option<bool>,
+    lang: ResolvedLang,
     d: Design,
     undo: Vec<Design>,
     last_edit: Instant,
@@ -242,26 +308,17 @@ struct Editor {
     wrong: bool,
 }
 impl Editor {
-    fn new(ctx: &egui::Context, state: &CardExportModalState) -> Self {
+    fn new(ctx: &egui::Context, state: &CardExportModalState, lang: ResolvedLang) -> Self {
         let mut raw = json!(Design::sample(pack()));
         raw.as_object_mut()
             .unwrap()
             .extend(content(state).as_object().unwrap().clone());
         let d: Design = serde_json::from_value(raw).unwrap_or_else(|_| Design::sample(pack()));
         let (tx, rx) = worker(ctx.clone());
-        let ico = crate::icons::build_app_window_icon();
-        let brand = ctx.load_texture(
-            "paper-toucan",
-            ColorImage::from_rgba_unmultiplied(
-                [ico.width as usize, ico.height as usize],
-                &ico.rgba,
-            ),
-            TextureOptions::LINEAR,
-        );
         Self {
             baseline: d.clone(),
-            brand,
             dark: None,
+            lang,
             d,
             tab: Tab::Styles,
             list: List::Home,
@@ -291,26 +348,40 @@ impl Editor {
             wrong: false,
         }
     }
+    fn is_en(&self) -> bool {
+        self.lang == ResolvedLang::EnUs
+    }
+    fn tr<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
+        if self.is_en() { en } else { zh }
+    }
     fn say(&mut self, text: impl Into<String>) {
         self.notice = Some((text.into(), Instant::now() + Duration::from_secs(3)));
     }
     fn tick(&mut self, ctx: &egui::Context, shelf: &mut Shelf) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Done::Error(e) => {
-                    self.saving = false;
+                Done::PreviewError(e) => {
                     self.busy = false;
-                    self.thumb_busy = false;
                     self.wrong = true;
-                    self.say(format!("操作未完成 · {e}"))
+                    let prefix = self.tr("预览失败 · ", "Preview failed · ");
+                    self.say(format!("{prefix}{e}"));
+                }
+                Done::ActionError(e) => {
+                    // Saving / collecting errors must NEVER stall future preview renders!
+                    self.saving = false;
+                    self.thumb_busy = false;
+                    let prefix = self.tr("操作未完成 · ", "Action failed · ");
+                    self.say(format!("{prefix}{e}"));
                 }
                 Done::Saved => {
                     self.saving = false;
-                    self.say("已保存");
+                    let msg = self.tr("已保存", "Saved").to_owned();
+                    self.say(msg);
                 }
                 Done::Collected(item) => {
                     self.saving = false;
-                    match shelf.save(item) {
+                    let is_en = self.is_en();
+                    match shelf.save(item, is_en) {
                         Ok(t) | Err(t) => self.say(t),
                     }
                 }
@@ -365,7 +436,8 @@ impl Editor {
             self.list = List::Home;
             self.filter.clear();
         } else if self.saving {
-            self.say("请等待保存完成")
+            let msg = self.tr("请等待保存完成", "Wait for save to finish").to_owned();
+            self.say(msg);
         } else {
             self.close = true;
         }
@@ -375,9 +447,20 @@ impl Editor {
             return;
         }
         let (ext, name) = if zip {
-            ("zip", "TocoReader-全部摘录.zip".into())
+            (
+                "zip",
+                self.tr("TocoReader-全部摘录.zip", "TocoReader-cards.zip")
+                    .to_owned(),
+            )
         } else {
-            ("png", format!("TocoReader-摘录-{}.png", self.page + 1))
+            (
+                "png",
+                if self.is_en() {
+                    format!("TocoReader-card-{}.png", self.page + 1)
+                } else {
+                    format!("TocoReader-摘录-{}.png", self.page + 1)
+                },
+            )
         };
         if let Some(path) = rfd::FileDialog::new()
             .set_file_name(name)
@@ -392,15 +475,27 @@ impl Editor {
     }
     fn copy(&mut self) {
         if self.drawn != self.id {
-            self.say("请等待预览更新");
+            let msg = self.tr("请等待预览更新", "Wait for preview to finish").to_owned();
+            self.say(msg);
             return;
         }
         if let Some((_, b)) = &self.preview {
-            if copy_rgba_to_clipboard(b.width as usize, b.height as usize, &b.rgba).is_ok() {
-                self.say("图片已复制");
+            let ok = crate::sys_integration::copy_rgba_unpremultiplied_to_clipboard(
+                b.width as usize,
+                b.height as usize,
+                &b.rgba,
+            )
+            .is_ok();
+            let msg = if ok {
+                self.tr("图片已复制", "Image copied")
             } else {
-                self.say("剪贴板正忙，请重试或保存 PNG");
+                self.tr(
+                    "剪贴板正忙，请重试或保存 PNG",
+                    "Clipboard busy; retry or save PNG",
+                )
             }
+            .to_owned();
+            self.say(msg);
         }
     }
     fn parameters(&mut self, import: bool) {
@@ -409,7 +504,7 @@ impl Editor {
             if let Some(path) = dialog.pick_file() {
                 let read = || -> std::io::Result<Design> {
                     if path.metadata()?.len() > 2_000_000 {
-                        return Err(std::io::Error::other("参数文件过大"));
+                        return Err(std::io::Error::other("Preset file too large"));
                     }
                     let value = serde_json::from_slice(&fs::read(path)?)?;
                     Design::import(pack(), value)
@@ -419,31 +514,51 @@ impl Editor {
                         self.d = d;
                         self.list = List::Home;
                         self.tab = Tab::Styles;
-                        self.say("已导入参数")
+                        let msg = self.tr("已导入参数", "Parameters imported").to_owned();
+                        self.say(msg);
                     }
-                    Err(_) => self.say("无法导入，请检查文件和参数格式"),
+                    Err(_) => {
+                        let msg = self
+                            .tr(
+                                "无法导入，请检查文件和参数格式",
+                                "Failed to import; check file format",
+                            )
+                            .to_owned();
+                        self.say(msg);
+                    }
                 }
             }
-        } else if let Some(path) = dialog.set_file_name("TocoReader-排版参数.json").save_file()
+        } else if let Some(path) = dialog
+            .set_file_name(self.tr("TocoReader-排版参数.json", "TocoReader-preset.json"))
+            .save_file()
         {
             let data = serde_json::to_vec_pretty(&self.d).unwrap();
-            self.say(if save_atomic(&path, |f| f.write_all(&data)).is_ok() {
-                "排版参数已保存"
+            let msg = if save_atomic(&path, |f| f.write_all(&data)).is_ok() {
+                self.tr("排版参数已保存", "Parameters saved")
             } else {
-                "无法保存参数"
-            })
+                self.tr("无法保存参数", "Failed to save parameters")
+            }
+            .to_owned();
+            self.say(msg);
         }
     }
 }
 impl TocoReaderApp {
     pub(super) fn show_paper_studio(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        let lang = self.lang();
         let Some(state) = self.card_export_modal.as_mut() else {
             return;
         };
+        if try_pack().is_none() {
+            // Gracefully fall back to classic single-file exporter if external pack.bin is unavailable
+            state.classic = true;
+            return;
+        }
         let e = self
             .studio
             .editor
-            .get_or_insert_with(|| Box::new(Editor::new(ctx, state)));
+            .get_or_insert_with(|| Box::new(Editor::new(ctx, state, lang)));
+        e.lang = lang;
         e.tick(ctx, &mut self.studio.shelf);
         e.ui(ctx, pal, &mut self.studio.shelf);
         if e.classic {
@@ -482,10 +597,11 @@ mod tests {
     #[test]
     fn native_reader_preview_export_and_style_boundaries() {
         let p = pack();
+        let brand_png = crate::icons::build_monochrome_brand_png(64);
         let mut renderer = Renderer::new(
             p,
             include_bytes!("../../assets/fonts/NotoSansSC-Regular.otf"),
-            include_bytes!("../../assets/toco-color-128.png"),
+            &brand_png,
         )
         .unwrap();
         let state = CardExportModalState::new(crate::card_export::ExcerptCardSpec::with_defaults(
@@ -499,7 +615,7 @@ mod tests {
             false,
             ResolvedLang::ZhCn,
         ));
-        let d = Editor::new(&egui::Context::default(), &state).d;
+        let d = Editor::new(&egui::Context::default(), &state, ResolvedLang::ZhCn).d;
         assert_eq!(
             (&*d.body, &*d.book, &*d.by, &*d.tags),
             ("TocoReader 2026 年", "文集", "第 3 页", "灵感")

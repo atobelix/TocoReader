@@ -131,6 +131,13 @@ fn wrap(text: &str, max: f32, down: bool) -> Vec<String> {
     lines
 }
 
+#[derive(Clone, Copy)]
+enum BlitTint {
+    None,
+    Ornament { dual: bool, spot: bool },
+    Solid(Rgb),
+}
+
 impl Canvas<'_> {
     #[inline]
     fn ink(&mut self, x: i32, y: i32, col: Rgb, alpha: f32) {
@@ -250,7 +257,7 @@ impl Canvas<'_> {
         [sw, sh]: [u32; 2],
         area: Box4,
         mask: &str,
-        tint: Option<(bool, bool)>,
+        tint: BlitTint,
         focus: f32,
     ) {
         let [x, y, w, h] = area.map(|v| v * self.s);
@@ -309,17 +316,19 @@ impl Canvas<'_> {
                             ((v + ((d as f32 + 0.5) / n as f32 - 0.5) / k) as u32).min(lim - 1)
                         };
                         let p = ((offset(b, dy, sh) * sw + offset(a, dx, sw)) * 4) as usize;
-                        let col = if let Some((dual, spot)) = tint {
-                            self.colors[if dual
-                                && spot
-                                && bytes[p] as i16 - bytes[p + 1] as i16 > 40
-                            {
-                                3
-                            } else {
-                                2
-                            }]
-                        } else {
-                            [bytes[p], bytes[p + 1], bytes[p + 2]]
+                        let col = match tint {
+                            BlitTint::Ornament { dual, spot } => {
+                                self.colors[if dual
+                                    && spot
+                                    && bytes[p] as i16 - bytes[p + 1] as i16 > 40
+                                {
+                                    3
+                                } else {
+                                    2
+                                }]
+                            }
+                            BlitTint::Solid(rgb_col) => rgb_col,
+                            BlitTint::None => [bytes[p], bytes[p + 1], bytes[p + 2]],
                         };
                         let alpha = bytes[p + 3] as u32;
                         for t in 0..3 {
@@ -360,7 +369,7 @@ impl Foot {
             ""
         }
         .to_string();
-        let logo = d.show_brand && (!d.logo.is_empty() || d.brand() == "TocoReader");
+        let logo = d.show_brand_icon();
         let brand = d.brand().to_string();
         let size = if w <= 210. { 8.2 } else { 9.1 };
         let allow = (w - 26.) * if name.is_empty() && !avatar { 1. } else { 0.52 };
@@ -423,32 +432,45 @@ impl Foot {
                 [img.width(), img.height()],
                 [tx, y - a * 0.5, a, a],
                 "avatar",
-                None,
+                BlitTint::None,
                 0.5,
             );
             tx += a + 4.;
         }
         g.fitted(&self.name, tx, y, z, w - self.allow - tx - 18., c);
-        let allowance = self.allow - if self.logo { a + 4. } else { 0. };
-        let x = w - 14. - (em(&self.brand) * z).min(allowance);
-        if self.logo {
-            let user = if d.logo.is_empty() {
-                None
+        let has_brand_text = !self.brand.is_empty();
+        let allowance = self.allow
+            - if self.logo {
+                a + if has_brand_text { 4. } else { 0. }
             } else {
-                picture(&d.logo).ok()
+                0.
             };
-            if let Some(img) = user.as_ref().or(logo) {
-                g.blit(
-                    img,
-                    [img.width(), img.height()],
-                    [x - a - 3., y - a * 0.5, a, a],
-                    "",
-                    None,
-                    0.5,
-                );
-            }
+        let brand_w = if has_brand_text {
+            (em(&self.brand) * z).min(allowance)
+        } else {
+            0.
+        };
+        let x = w - 14. - brand_w;
+        if self.logo
+            && let Some(img) = logo
+        {
+            let icon_x = if has_brand_text {
+                x - a - 3.
+            } else {
+                w - 14. - a
+            };
+            g.blit(
+                img,
+                [img.width(), img.height()],
+                [icon_x, y - a * 0.5, a, a],
+                "",
+                BlitTint::Solid(c),
+                0.5,
+            );
         }
-        g.fitted(&self.brand, x, y, z, allowance, c);
+        if has_brand_text {
+            g.fitted(&self.brand, x, y, z, allowance, c);
+        }
         g.face = face;
     }
 }
@@ -558,7 +580,10 @@ impl Canvas<'_> {
                     h * scale,
                 ],
                 if scene { mask } else { "" },
-                Some((art.mode == "dual", d.look.spot)),
+                BlitTint::Ornament {
+                    dual: art.mode == "dual",
+                    spot: d.look.spot,
+                },
                 if scene {
                     art.focus_x.unwrap_or(0.5)
                 } else {
@@ -958,11 +983,27 @@ impl Renderer {
         }
         if l.face == "serif" && !self.serif_loaded {
             self.serif_loaded = true;
-            if let Some(win) = std::env::var_os("WINDIR")
-                && let Ok(bytes) = fs::read(Path::new(&win).join("Fonts/simsun.ttc"))
-                && let Ok(font) = FontArc::try_from_vec(bytes)
-            {
-                self.fonts[2] = font;
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(win) = std::env::var_os("WINDIR") {
+                candidates.push(Path::new(&win).join("Fonts/simsun.ttc"));
+                candidates.push(Path::new(&win).join("Fonts/msyh.ttc"));
+            }
+            for p in [
+                "/System/Library/Fonts/Supplemental/Songti.ttc",
+                "/System/Library/Fonts/STSong.ttf",
+                "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+            ] {
+                candidates.push(PathBuf::from(p));
+            }
+            for cand in candidates {
+                if let Ok(bytes) = fs::read(&cand)
+                    && let Ok(font) = FontArc::try_from_vec(bytes)
+                {
+                    self.fonts[2] = font;
+                    break;
+                }
             }
         }
         let face = match l.face.as_str() {
@@ -1131,7 +1172,14 @@ impl Renderer {
 mod test_native {
     use super::*;
     fn pack() -> Pack {
-        Pack::open(Path::new(env!("CARGO_MANIFEST_DIR")).join("../pack")).unwrap()
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pack");
+        if dir.is_dir() {
+            Pack::open(dir).unwrap()
+        } else {
+            let bundle = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/card-studio/pack.bin");
+            Pack::open_bundle_file(bundle).unwrap()
+        }
     }
     #[test]
     fn test_palette_pins_visibility_and_repair() {

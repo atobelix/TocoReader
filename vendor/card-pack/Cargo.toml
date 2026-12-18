@@ -7,6 +7,7 @@ description = "Local TocoReader paper and excerpt card assets, with no GUI or br
 
 [dependencies]
 png = "0.18"
+memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ab_glyph = "0.2"

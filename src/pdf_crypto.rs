@@ -127,7 +127,7 @@ impl PdfStringEncryptor {
             }
             StrCipher::Aes128 => {
                 let key = self.object_key(obj_num, gen_num, true);
-                let iv = derive_iv(&self.file_key, obj_num, gen_num, plaintext.len());
+                let iv = random_iv();
                 let ct = aes_cbc_encrypt(&key, &iv, plaintext, true);
                 let mut out = Vec::with_capacity(16 + ct.len());
                 out.extend_from_slice(&iv);
@@ -135,7 +135,7 @@ impl PdfStringEncryptor {
                 out
             }
             StrCipher::Aes256 => {
-                let iv = derive_iv(&self.file_key, obj_num, gen_num, plaintext.len());
+                let iv = random_iv();
                 let ct = aes_cbc_encrypt(&self.file_key, &iv, plaintext, true);
                 let mut out = Vec::with_capacity(16 + ct.len());
                 out.extend_from_slice(&iv);
@@ -182,17 +182,58 @@ fn resolve_v4_str_cipher(dict: &Dict<'_>) -> Result<StrCipher, String> {
     }
 }
 
-fn derive_iv(file_key: &[u8], obj_num: u32, gen_num: u16, len: usize) -> [u8; 16] {
-    let mut seed = Vec::with_capacity(file_key.len() + 24);
-    seed.extend_from_slice(b"OpenPDF-AES-IV-v1");
-    seed.extend_from_slice(file_key);
-    seed.extend_from_slice(&obj_num.to_le_bytes());
-    seed.extend_from_slice(&gen_num.to_le_bytes());
-    seed.extend_from_slice(&(len as u64).to_le_bytes());
+/// Generate a 16-byte random IV using the operating system's CSPRNG (zero extra crates).
+pub fn random_bytes_16() -> [u8; 16] {
+    let mut buf = [0u8; 16];
+    #[cfg(target_os = "windows")]
+    {
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut std::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            return buf;
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+            && f.read_exact(&mut buf).is_ok()
+        {
+            return buf;
+        }
+    }
+    // Defensive fallback if OS RNG is unavailable
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut seed = Vec::with_capacity(32);
+    seed.extend_from_slice(b"TocoReader-CSPRNG-Fallback");
+    seed.extend_from_slice(&now.to_le_bytes());
+    seed.extend_from_slice(&std::process::id().to_le_bytes());
     let h = sha256(&seed);
-    let mut iv = [0u8; 16];
-    iv.copy_from_slice(&h[..16]);
-    iv
+    buf.copy_from_slice(&h[..16]);
+    buf
+}
+
+fn random_iv() -> [u8; 16] {
+    random_bytes_16()
 }
 
 const PW_PAD: [u8; 32] = [

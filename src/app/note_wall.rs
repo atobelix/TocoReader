@@ -242,6 +242,7 @@ impl TocoReaderApp {
     }
 
     /// Compact cross-document notes list inside the left workspace sidebar (`SidebarTab::NoteWall`).
+    #[allow(dead_code)]
     pub(super) fn show_note_wall_sidebar_panel(&mut self, ui: &mut Ui, pal: &ThemePalette) {
         let lang = self.lang();
         let is_en = lang == ResolvedLang::EnUs;
@@ -479,127 +480,319 @@ impl TocoReaderApp {
                         if self.show_card_shelf(ui, pal) {
                             return;
                         }
-                        // Note title, count and search
+                        // Clean single-row search + Filter button (zero redundant "便签墙 0" title; colors & tags tucked inside Filter popover)
+                        let has_active_filter =
+                            self.note_wall_color.is_some() || self.note_wall_tag.is_some();
+                        let mut filter_btn_rect = Rect::NOTHING;
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(t.note_wall)
-                                    .font(heading(18.0))
-                                    .color(pal.ink_primary),
+                            // Compact search pill on the left
+                            let search_w = (ui.available_width() - 96.0).clamp(160.0, 280.0);
+                            let (search_r, _) =
+                                ui.allocate_exact_size(Vec2::new(search_w, 28.0), Sense::hover());
+                            ui.painter()
+                                .rect_filled(search_r, CONTROL_RADIUS, pal.bg_input);
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(
+                                    Pos2::new(search_r.left() + 14.0, search_r.center().y),
+                                    Vec2::splat(13.0),
+                                ),
+                                Icon::Search,
+                                pal.ink_muted,
                             );
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format!("{}", filtered.len()))
-                                    .font(tabular_caption())
-                                    .color(pal.ink_muted),
+                            let edit_r = Rect::from_min_max(
+                                Pos2::new(search_r.left() + 26.0, search_r.top() + 4.0),
+                                Pos2::new(search_r.right() - 8.0, search_r.bottom() - 4.0),
+                            );
+                            ui.scope_builder(
+                                egui::UiBuilder::new()
+                                    .max_rect(edit_r)
+                                    .layout(Layout::left_to_right(Align::Center)),
+                                |ui| {
+                                    ui.add_sized(
+                                        edit_r.size(),
+                                        TextEdit::singleline(&mut self.note_wall_query)
+                                            .id_salt("note_wall_search_edit")
+                                            .frame(Frame::NONE)
+                                            .margin(Margin::ZERO)
+                                            .vertical_align(Align::Center)
+                                            .font(caption())
+                                            .text_color(pal.ink_primary)
+                                            .hint_text(if is_en {
+                                                "Search notes, quotes, #tags…"
+                                            } else {
+                                                "搜索便签、摘录或 #标签…"
+                                            }),
+                                    );
+                                },
                             );
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                // Compact search pill
-                                let (search_r, _) =
-                                    ui.allocate_exact_size(Vec2::new(ui.available_width().min(220.0), 28.0), Sense::hover());
+                            // Filter button with active indicator dot
+                            ui.add_space(6.0);
+                            let flbl = if is_en { "Filter" } else { "筛选" };
+                            let ftw = ui
+                                .painter()
+                                .layout_no_wrap(flbl.to_owned(), caption(), pal.ink_primary)
+                                .size()
+                                .x;
+                            let (fr, fresp) = ui.allocate_exact_size(
+                                Vec2::new(ftw + if has_active_filter { 44.0 } else { 34.0 }, 28.0),
+                                Sense::click(),
+                            );
+                            filter_btn_rect = fr;
+                            let fresp = fresp.on_hover_cursor(CursorIcon::PointingHand);
+                            let f_open = self.note_wall_filter_open;
+                            if f_open || has_active_filter {
                                 ui.painter()
-                                    .rect_filled(search_r, CONTROL_RADIUS, pal.bg_input);
-                                paint_icon(
-                                    ui.painter(),
-                                    Rect::from_center_size(
-                                        Pos2::new(search_r.left() + 14.0, search_r.center().y),
-                                        Vec2::splat(13.0),
-                                    ),
-                                    Icon::Search,
-                                    pal.ink_muted,
+                                    .rect_filled(fr, CONTROL_RADIUS, pal.active_gray);
+                            } else if fresp.hovered() {
+                                ui.painter()
+                                    .rect_filled(fr, CONTROL_RADIUS, pal.hover_gray);
+                            }
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(
+                                    Pos2::new(fr.left() + 14.0, fr.center().y),
+                                    Vec2::splat(13.5),
+                                ),
+                                if has_active_filter {
+                                    Icon::FilterActive
+                                } else {
+                                    Icon::Filter
+                                },
+                                if f_open || has_active_filter || fresp.hovered() {
+                                    pal.ink_primary
+                                } else {
+                                    pal.ink_secondary
+                                },
+                            );
+                            ui.painter().text(
+                                Pos2::new(fr.left() + 26.0, fr.center().y),
+                                Align2::LEFT_CENTER,
+                                flbl,
+                                caption(),
+                                if f_open || has_active_filter || fresp.hovered() {
+                                    pal.ink_primary
+                                } else {
+                                    pal.ink_secondary
+                                },
+                            );
+                            if has_active_filter {
+                                ui.painter().circle_filled(
+                                    Pos2::new(fr.right() - 10.0, fr.center().y),
+                                    3.2,
+                                    pal.brand_accent,
                                 );
-                                let edit_r = Rect::from_min_max(
-                                    Pos2::new(search_r.left() + 26.0, search_r.top() + 4.0),
-                                    Pos2::new(search_r.right() - 8.0, search_r.bottom() - 4.0),
+                            }
+                            if fresp.clicked() {
+                                self.note_wall_filter_open = !self.note_wall_filter_open;
+                            }
+
+                            // Active filter summary chip (click to clear quickly)
+                            if let Some(c) = self.note_wall_color {
+                                ui.add_space(4.0);
+                                let chip_lbl = format!("{} ×", c.name_for(lang));
+                                let cw = ui
+                                    .painter()
+                                    .layout_no_wrap(chip_lbl.clone(), caption(), pal.ink_primary)
+                                    .size()
+                                    .x;
+                                let (cr, cresp) = ui.allocate_exact_size(
+                                    Vec2::new(cw + 26.0, 24.0),
+                                    Sense::click(),
                                 );
-                                ui.scope_builder(
-                                    egui::UiBuilder::new()
-                                        .max_rect(edit_r)
-                                        .layout(Layout::left_to_right(Align::Center)),
-                                    |ui| {
-                                        ui.add_sized(
-                                            edit_r.size(),
-                                            TextEdit::singleline(&mut self.note_wall_query)
-                                                .id_salt("note_wall_search_edit")
-                                                .frame(Frame::NONE)
-                                                .margin(Margin::ZERO)
-                                                .vertical_align(Align::Center)
-                                                .font(caption())
-                                                .text_color(pal.ink_primary)
-                                                .hint_text(if is_en {
-                                                    "Filter notes, quotes, #tags…"
-                                                } else {
-                                                    "筛选便签、摘录或 #标签…"
-                                                }),
-                                        );
-                                    },
+                                ui.painter()
+                                    .rect_filled(cr, CONTROL_RADIUS, pal.bg_subtle);
+                                ui.painter().circle_filled(
+                                    Pos2::new(cr.left() + 10.0, cr.center().y),
+                                    4.0,
+                                    c.swatch(),
                                 );
-                            });
+                                ui.painter().text(
+                                    Pos2::new(cr.left() + 19.0, cr.center().y),
+                                    Align2::LEFT_CENTER,
+                                    chip_lbl,
+                                    caption(),
+                                    pal.ink_secondary,
+                                );
+                                if cresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    self.note_wall_color = None;
+                                }
+                            }
+                            if let Some(ref tf) = self.note_wall_tag.clone() {
+                                ui.add_space(4.0);
+                                let chip_lbl = format!("#{tf} ×");
+                                let cw = ui
+                                    .painter()
+                                    .layout_no_wrap(chip_lbl.clone(), caption(), pal.accent_ink)
+                                    .size()
+                                    .x;
+                                let (cr, cresp) = ui.allocate_exact_size(
+                                    Vec2::new(cw + 16.0, 24.0),
+                                    Sense::click(),
+                                );
+                                ui.painter()
+                                    .rect_filled(cr, CONTROL_RADIUS, pal.brand_accent_soft);
+                                ui.painter().text(
+                                    cr.center(),
+                                    Align2::CENTER_CENTER,
+                                    chip_lbl,
+                                    caption(),
+                                    pal.accent_ink,
+                                );
+                                if cresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    self.note_wall_tag = None;
+                                }
+                            }
                         });
 
-                        // 2) Filter bar: 5 color dots + dynamic #tags
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                            for c in AnnoColor::ALL {
-                                let active = self.note_wall_color == Some(c);
-                                let (cr, resp) =
-                                    ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-                                let resp = resp
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(c.name_for(lang));
-                                if active {
-                                    ui.painter().circle_stroke(
-                                        cr.center(),
-                                        9.0,
-                                        Stroke::new(1.4, c.stroke()),
-                                    );
-                                }
-                                ui.painter().circle_filled(cr.center(), 6.0, c.swatch());
-                                if resp.clicked() {
-                                    self.note_wall_color = if active { None } else { Some(c) };
+                        if self.note_wall_filter_open {
+                            let pop_w = 276.0f32.min((ctx.content_rect().width() - 24.0).max(200.0));
+                            let pop_pos = Pos2::new(
+                                filter_btn_rect
+                                    .left()
+                                    .clamp(10.0, (ctx.content_rect().right() - pop_w - 10.0).max(10.0)),
+                                filter_btn_rect.bottom() + 6.0,
+                            );
+                            let pop_resp = egui::Area::new(Id::new("note_wall_filter_popover"))
+                                .order(Order::Foreground)
+                                .fixed_pos(pop_pos)
+                                .show(ctx, |ui| {
+                                    Frame::NONE
+                                        .fill(pal.bg_dropdown)
+                                        .corner_radius(POPOVER_RADIUS)
+                                        .stroke(Stroke::new(1.0, pal.dropdown_border))
+                                        .shadow(pal.popover_shadow)
+                                        .inner_margin(Margin::same(12))
+                                        .show(ui, |ui| {
+                                            ui.set_width(pop_w - 24.0);
+                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(if is_en { "By Color" } else { "按颜色筛选" })
+                                                        .font(caption())
+                                                        .color(pal.ink_muted),
+                                                );
+                                                if has_active_filter {
+                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                        if ui
+                                                            .add(
+                                                                egui::Label::new(
+                                                                    RichText::new(if is_en { "Reset" } else { "重置" })
+                                                                        .font(caption())
+                                                                        .color(pal.accent_ink),
+                                                                )
+                                                                .sense(Sense::click()),
+                                                            )
+                                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                                            .clicked()
+                                                        {
+                                                            self.note_wall_color = None;
+                                                            self.note_wall_tag = None;
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                                for c in AnnoColor::ALL {
+                                                    let active = self.note_wall_color == Some(c);
+                                                    let (cr, resp) = ui.allocate_exact_size(
+                                                        Vec2::splat(24.0),
+                                                        Sense::click(),
+                                                    );
+                                                    let resp = resp
+                                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                                        .on_hover_text(c.name_for(lang));
+                                                    if active {
+                                                        ui.painter().circle_stroke(
+                                                            cr.center(),
+                                                            10.0,
+                                                            Stroke::new(1.5, c.stroke()),
+                                                        );
+                                                    }
+                                                    ui.painter().circle_filled(
+                                                        cr.center(),
+                                                        6.5,
+                                                        c.swatch(),
+                                                    );
+                                                    if resp.clicked() {
+                                                        self.note_wall_color =
+                                                            if active { None } else { Some(c) };
+                                                    }
+                                                }
+                                            });
+                                            if !all_tags.is_empty() {
+                                                hairline_h(ui, pal);
+                                                ui.label(
+                                                    RichText::new(if is_en { "By Tag" } else { "按标签筛选" })
+                                                        .font(caption())
+                                                        .color(pal.ink_muted),
+                                                );
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                                    for tg in all_tags.iter().take(16) {
+                                                        let active = self
+                                                            .note_wall_tag
+                                                            .as_deref()
+                                                            .is_some_and(|x| x.eq_ignore_ascii_case(tg));
+                                                        let lbl = format!("#{tg}");
+                                                        let tw = ui
+                                                            .painter()
+                                                            .layout_no_wrap(
+                                                                lbl.clone(),
+                                                                caption(),
+                                                                pal.ink_primary,
+                                                            )
+                                                            .size()
+                                                            .x;
+                                                        let (tr, resp) = ui.allocate_exact_size(
+                                                            Vec2::new(tw + 16.0, 22.0),
+                                                            Sense::click(),
+                                                        );
+                                                        let resp = resp
+                                                            .on_hover_cursor(CursorIcon::PointingHand);
+                                                        ui.painter().rect_filled(
+                                                            tr,
+                                                            CONTROL_RADIUS,
+                                                            if active {
+                                                                pal.brand_accent_soft
+                                                            } else {
+                                                                pal.bg_subtle
+                                                            },
+                                                        );
+                                                        ui.painter().text(
+                                                            tr.center(),
+                                                            Align2::CENTER_CENTER,
+                                                            lbl,
+                                                            caption(),
+                                                            if active {
+                                                                pal.accent_ink
+                                                            } else {
+                                                                pal.ink_secondary
+                                                            },
+                                                        );
+                                                        if resp.clicked() {
+                                                            self.note_wall_tag = if active {
+                                                                None
+                                                            } else {
+                                                                Some(tg.clone())
+                                                            };
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        });
+                                });
+                            if ctx.input(|i| i.pointer.any_pressed()) {
+                                let ptr = ctx.input(|i| i.pointer.interact_pos()).unwrap_or(Pos2::ZERO);
+                                if !pop_resp.response.rect.contains(ptr)
+                                    && !filter_btn_rect.contains(ptr)
+                                {
+                                    self.note_wall_filter_open = false;
                                 }
                             }
-                            if !all_tags.is_empty() {
-                                ui.add_space(6.0);
-                                for tg in all_tags.iter().take(12) {
-                                    let active = self
-                                        .note_wall_tag
-                                        .as_deref()
-                                        .is_some_and(|x| x.eq_ignore_ascii_case(tg));
-                                    let lbl = format!("#{tg}");
-                                    let tw = ui
-                                        .painter()
-                                        .layout_no_wrap(lbl.clone(), caption(), pal.ink_primary)
-                                        .size()
-                                        .x;
-                                    let (tr, resp) = ui.allocate_exact_size(
-                                        Vec2::new(tw + 16.0, 22.0),
-                                        Sense::click(),
-                                    );
-                                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                                    ui.painter().rect_filled(
-                                        tr,
-                                        CONTROL_RADIUS,
-                                        if active {
-                                            pal.brand_accent_soft
-                                        } else {
-                                            pal.bg_subtle
-                                        },
-                                    );
-                                    ui.painter().text(
-                                        tr.center(),
-                                        Align2::CENTER_CENTER,
-                                        lbl,
-                                        caption(),
-                                        if active { pal.accent_ink } else { pal.ink_secondary },
-                                    );
-                                    if resp.clicked() {
-                                        self.note_wall_tag =
-                                            if active { None } else { Some(tg.clone()) };
-                                    }
-                                }
-                            }
-                        });
+                        }
 
                         // 3) Pure neutral grayscale wall stage following the app theme (zero warm/yellow cast)
                         let stage_bg = if pal.dark {

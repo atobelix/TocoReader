@@ -2645,9 +2645,9 @@ fn show_about_section(
             "启动时自动检查更新"
         },
         if is_en {
-            "Show a quiet update button beside the theme switch when a new release arrives"
+            "Show a quiet update indicator beside the Pin button in the top bar when a new release arrives"
         } else {
-            "有新版本时在左下角主题切换按钮旁静默提示"
+            "有新版本时在顶部栏置顶按钮左侧显示更新提示"
         },
         &mut settings.auto_check_updates,
     ) {

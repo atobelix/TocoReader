@@ -103,6 +103,7 @@ pub struct LaunchOptions {
     pub initial_page: Option<usize>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarTab {
     Library,
@@ -611,6 +612,7 @@ struct PendingZoomAnchor {
     cursor_in_view: Vec2,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ToolbarDropdown {
     Color { pos: Pos2, trigger: Rect },
@@ -679,6 +681,7 @@ struct DocTab {
     doc_id: u64,
     is_blank: bool,
     is_note_wall: bool,
+    is_recent: bool,
     pending_name: String,
     meta: Option<DocumentMeta>,
     load_error: Option<String>,
@@ -783,6 +786,7 @@ impl DocTab {
             doc_id,
             is_blank: false,
             is_note_wall: false,
+            is_recent: false,
             pending_name,
             meta: None,
             load_error: None,
@@ -1380,6 +1384,8 @@ pub struct TocoReaderApp {
     pinned_section_collapsed: bool,
     collections_section_collapsed: bool,
     default_section_collapsed: bool,
+    help_open: bool,
+    note_wall_filter_open: bool,
     default_section_expanded_full: bool,
     collapsed_collections: HashSet<String>,
     expanded_collections_full: HashSet<String>,
@@ -1572,6 +1578,8 @@ impl TocoReaderApp {
             pinned_section_collapsed: false,
             collections_section_collapsed: false,
             default_section_collapsed: false,
+            help_open: false,
+            note_wall_filter_open: false,
             default_section_expanded_full: false,
             collapsed_collections: HashSet::new(),
             expanded_collections_full: HashSet::new(),
@@ -1714,6 +1722,7 @@ impl TocoReaderApp {
             || self.password_prompt.is_some()
             || self.page_thumb_menu.is_some()
             || self.updater.modal_open
+            || self.help_open
     }
 
     fn lang(&self) -> ResolvedLang {
@@ -1889,6 +1898,30 @@ impl TocoReaderApp {
         tab.is_blank = true;
         self.tabs.push(tab);
         self.switch_to_tab(self.tabs.len() - 1);
+    }
+
+    pub(super) fn on_recent_tab(&self) -> bool {
+        self.current_tab().is_some_and(|tab| tab.is_recent)
+    }
+
+    pub(super) fn open_recent_tab(&mut self) {
+        let index = self
+            .tabs
+            .iter()
+            .position(|t| t.is_recent)
+            .unwrap_or_else(|| {
+                let mut tab = DocTab::new(
+                    self.next_doc_id,
+                    self.tr().recent.to_owned(),
+                    &self.settings,
+                );
+                self.next_doc_id += 1;
+                tab.is_blank = true;
+                tab.is_recent = true;
+                self.tabs.push(tab);
+                self.tabs.len() - 1
+            });
+        self.switch_to_tab(index);
     }
 
     fn open_file_path(&mut self, path: PathBuf) {
@@ -3916,6 +3949,10 @@ impl TocoReaderApp {
         if esc {
             if self.updater.modal_open {
                 self.updater.modal_open = false;
+            } else if self.help_open {
+                self.help_open = false;
+            } else if self.note_wall_filter_open {
+                self.note_wall_filter_open = false;
             } else if self.password_prompt.is_some() {
                 self.cancel_password_prompt();
             } else if self.pending_delete_pages.is_some() {
@@ -4318,6 +4355,7 @@ impl TocoReaderApp {
         self.show_card_export_modal(&ctx, &pal);
         self.show_signature_modal(&ctx, &pal);
         self.show_update_modal(&ctx, &pal);
+        self.show_help_feedback_modal(&ctx, &pal);
         self.show_page_thumb_context_menu(&ctx, &pal);
         self.show_busy_op_pill(&ctx, &pal);
 

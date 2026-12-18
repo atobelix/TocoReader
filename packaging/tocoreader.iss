@@ -3,7 +3,7 @@
 
 #define MyAppName "TocoReader"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.1.1"
 #endif
 #define MyAppPublisher "atolix (TocoReader)"
 #define MyAppURL "https://github.com/atobelix/TocoReader"
@@ -44,6 +44,8 @@ Name: "registerpdf"; Description: "Register TocoReader in Windows Open With (.pd
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\toco.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\card-studio\pack.bin"; DestDir: "{app}\assets\card-studio"; Flags: ignoreversion
+Source: "..\assets\card-studio\LICENSE-Huiwen.txt"; DestDir: "{app}\assets\card-studio"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 

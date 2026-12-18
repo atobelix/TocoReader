@@ -1,62 +1,176 @@
 use eframe::egui;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-const IPC_ADDR: &str = "127.0.0.1:47821";
-const IPC_MAGIC: &str = "TOCOREADER_IPC_V1";
+const IPC_MAGIC_V2: &str = "TOCOREADER_IPC_V2";
+const IPC_MAX_FILES: usize = 64;
+const IPC_MAX_LINE_BYTES: usize = 4096;
 
-/// If an existing TocoReader instance is already listening on loopback, forward file paths to it
-/// so double-clicking another `.pdf` in the OS file manager opens as a new tab in the existing window.
-pub fn try_forward_to_existing_instance(files: &[PathBuf]) -> bool {
-    let Ok(mut stream) =
-        TcpStream::connect_timeout(&IPC_ADDR.parse().unwrap(), Duration::from_millis(160))
-    else {
+fn is_safe_local_ipc_path(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > IPC_MAX_LINE_BYTES || raw.contains('\0') {
         return false;
-    };
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
-    let mut payload = String::from(IPC_MAGIC);
-    payload.push('\n');
-    for f in files {
-        let abs = std::fs::canonicalize(f).unwrap_or_else(|_| f.clone());
-        payload.push_str(&abs.to_string_lossy());
-        payload.push('\n');
     }
-    payload.push_str("END\n");
-    stream.write_all(payload.as_bytes()).is_ok()
+    // Reject Windows UNC network paths (`\\server\share`) so local IPC cannot trigger SMB egress
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return false;
+    }
+    true
 }
 
-/// Start single-instance loopback listener in a background thread.
-pub fn spawn_ipc_listener(tx: Sender<Vec<PathBuf>>, repaint_ctx: egui::Context) {
-    let Ok(listener) = TcpListener::bind(IPC_ADDR) else {
-        return;
-    };
-    let _ = std::thread::Builder::new()
-        .name("tocoreader-ipc".to_owned())
-        .spawn(move || {
-            for conn in listener.incoming().flatten() {
-                let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
-                let mut reader = BufReader::new(conn);
-                let mut header = String::new();
-                if reader.read_line(&mut header).is_ok() && header.trim() == IPC_MAGIC {
-                    let mut paths = Vec::new();
-                    for line in reader.lines().map_while(Result::ok) {
-                        let t = line.trim();
-                        if t == "END" {
-                            break;
-                        }
-                        if !t.is_empty() {
-                            paths.push(PathBuf::from(t));
-                        }
-                    }
-                    let _ = tx.send(paths);
-                    repaint_ctx.request_repaint();
-                }
+#[cfg(target_os = "windows")]
+fn ipc_lock_path() -> PathBuf {
+    crate::paths::cache_dir().join("ipc.lock")
+}
+
+#[cfg(not(target_os = "windows"))]
+fn ipc_socket_path() -> PathBuf {
+    crate::paths::cache_dir().join("ipc.sock")
+}
+
+/// If an existing TocoReader instance for the current user is already listening, forward file paths
+/// to it (authenticated with a per-user random token on Windows or a 0600 Unix socket on POSIX).
+pub fn try_forward_to_existing_instance(files: &[PathBuf]) -> bool {
+    let mut payload = String::new();
+    #[cfg(target_os = "windows")]
+    {
+        use std::net::{SocketAddr, TcpStream};
+        let Ok(lock_txt) = std::fs::read_to_string(ipc_lock_path()) else {
+            return false;
+        };
+        let mut parts = lock_txt.split_whitespace();
+        let Some(port) = parts.next().and_then(|p| p.parse::<u16>().ok()) else {
+            return false;
+        };
+        let Some(token) = parts.next() else {
+            return false;
+        };
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(160)) else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+        payload.push_str(IPC_MAGIC_V2);
+        payload.push(' ');
+        payload.push_str(token);
+        payload.push('\n');
+        for f in files.iter().take(IPC_MAX_FILES) {
+            let abs = std::fs::canonicalize(f).unwrap_or_else(|_| f.clone());
+            let s = abs.to_string_lossy();
+            let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            if is_safe_local_ipc_path(clean) {
+                payload.push_str(clean);
+                payload.push('\n');
             }
-        });
+        }
+        payload.push_str("END\n");
+        stream.write_all(payload.as_bytes()).is_ok()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::os::unix::net::UnixStream;
+        let sock = ipc_socket_path();
+        let Ok(mut stream) = UnixStream::connect(&sock) else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+        payload.push_str(IPC_MAGIC_V2);
+        payload.push('\n');
+        for f in files.iter().take(IPC_MAX_FILES) {
+            let abs = std::fs::canonicalize(f).unwrap_or_else(|_| f.clone());
+            let s = abs.to_string_lossy();
+            if is_safe_local_ipc_path(&s) {
+                payload.push_str(&s);
+                payload.push('\n');
+            }
+        }
+        payload.push_str("END\n");
+        stream.write_all(payload.as_bytes()).is_ok()
+    }
+}
+
+/// Start authenticated per-user single-instance IPC listener in a background thread.
+pub fn spawn_ipc_listener(tx: Sender<Vec<PathBuf>>, repaint_ctx: egui::Context) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::net::TcpListener;
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            return;
+        };
+        let Ok(port) = listener.local_addr().map(|a| a.port()) else {
+            return;
+        };
+        let token = encode_hex(&crate::pdf_crypto::random_bytes_16());
+        let lock_path = ipc_lock_path();
+        if let Some(parent) = lock_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&lock_path, format!("{port} {token}\n"));
+        let expected_header = format!("{IPC_MAGIC_V2} {token}");
+
+        let _ = std::thread::Builder::new()
+            .name("tocoreader-ipc".to_owned())
+            .spawn(move || {
+                for conn in listener.incoming().flatten() {
+                    let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut reader = BufReader::new(conn.take(256 * 1024));
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).is_ok() && header.trim() == expected_header {
+                        let mut paths = Vec::new();
+                        for line in reader.lines().map_while(Result::ok).take(IPC_MAX_FILES + 2) {
+                            let t = line.trim();
+                            if t == "END" {
+                                break;
+                            }
+                            if is_safe_local_ipc_path(t) && paths.len() < IPC_MAX_FILES {
+                                paths.push(PathBuf::from(t));
+                            }
+                        }
+                        let _ = tx.send(paths);
+                        repaint_ctx.request_repaint();
+                    }
+                }
+            });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        let sock = ipc_socket_path();
+        if let Some(parent) = sock.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::remove_file(&sock);
+        let Ok(listener) = UnixListener::bind(&sock) else {
+            return;
+        };
+        let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
+        let _ = std::thread::Builder::new()
+            .name("tocoreader-ipc".to_owned())
+            .spawn(move || {
+                for conn in listener.incoming().flatten() {
+                    let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut reader = BufReader::new(conn.take(256 * 1024));
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).is_ok() && header.trim() == IPC_MAGIC_V2 {
+                        let mut paths = Vec::new();
+                        for line in reader.lines().map_while(Result::ok).take(IPC_MAX_FILES + 2) {
+                            let t = line.trim();
+                            if t == "END" {
+                                break;
+                            }
+                            if is_safe_local_ipc_path(t) && paths.len() < IPC_MAX_FILES {
+                                paths.push(PathBuf::from(t));
+                            }
+                        }
+                        let _ = tx.send(paths);
+                        repaint_ctx.request_repaint();
+                    }
+                }
+            });
+    }
 }
 
 /// Open an external http/https/mailto URL safely in the default system browser via native OS API.
@@ -141,6 +255,36 @@ pub fn build_dib_24bpp(
         }
     }
     Ok(dib)
+}
+
+/// Copy an **unpremultiplied** (straight-alpha) RGBA8 bitmap to the OS clipboard cleanly,
+/// converting to premultiplied before Windows DIB compositing so translucent edges never halo.
+pub fn copy_rgba_unpremultiplied_to_clipboard(
+    width: usize,
+    height: usize,
+    rgba_straight: &[u8],
+) -> Result<(), String> {
+    if width == 0
+        || height == 0
+        || rgba_straight.len() != width.saturating_mul(height).saturating_mul(4)
+    {
+        return Err("Invalid image dimensions".into());
+    }
+    let mut premul = Vec::with_capacity(rgba_straight.len());
+    for px in rgba_straight.chunks_exact(4) {
+        let a = px[3] as u16;
+        if a == 255 {
+            premul.extend_from_slice(px);
+        } else if a == 0 {
+            premul.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            premul.push(((px[0] as u16 * a + 127) / 255) as u8);
+            premul.push(((px[1] as u16 * a + 127) / 255) as u8);
+            premul.push(((px[2] as u16 * a + 127) / 255) as u8);
+            premul.push(px[3]);
+        }
+    }
+    copy_rgba_to_clipboard(width, height, &premul)
 }
 
 /// Copy a premultiplied RGBA bitmap directly to the OS clipboard as a crisp image:
@@ -816,6 +960,28 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
 
 /// Encrypt a short UTF-8 secret (e.g. remembered PDF password) using Windows DPAPI
 /// (`CryptProtectData`, bound to the current Windows user account) with zero external crates.
+/// Returns `true` if the current OS provides secure local credential storage (Windows DPAPI,
+/// macOS Keychain, or Linux `secret-tool`). Never silently degrades to plaintext storage.
+pub fn supports_secure_password_storage() -> bool {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        true
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        Command::new("secret-tool")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok()
+    }
+}
+
+/// Encrypt / store a short UTF-8 secret (e.g. remembered PDF password) in the OS credential store:
+/// - Windows: DPAPI (`CryptProtectData`, bound to current user account)
+/// - macOS: Keychain (`security add-generic-password`, only an opaque account token is saved to JSON)
+/// - Linux: `secret-tool` (libsecret); returns `None` if unavailable (never stores plaintext hex!)
 pub fn protect_secret(plaintext: &str) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
@@ -882,13 +1048,53 @@ pub fn protect_secret(plaintext: &str) -> Option<String> {
         };
         Some(protected)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        Some(format!("hex:{}", encode_hex(plaintext.as_bytes())))
+        let acct = encode_hex(&crate::pdf_crypto::random_bytes_16());
+        let ok = Command::new("security")
+            .args([
+                "add-generic-password",
+                "-U",
+                "-s",
+                "TocoReader",
+                "-a",
+                &acct,
+                "-w",
+                plaintext,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        ok.then(|| format!("keychain:{acct}"))
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        use std::process::Stdio;
+        let acct = encode_hex(&crate::pdf_crypto::random_bytes_16());
+        let mut child = Command::new("secret-tool")
+            .args([
+                "store",
+                "--label=TocoReader PDF Password",
+                "service",
+                "TocoReader",
+                "account",
+                &acct,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(plaintext.as_bytes()).ok()?;
+        }
+        let ok = child.wait().is_ok_and(|s| s.success());
+        ok.then(|| format!("secret-tool:{acct}"))
     }
 }
 
-/// Decrypt a secret previously protected by `protect_secret`.
+/// Decrypt / fetch a secret previously stored by `protect_secret`.
 pub fn unprotect_secret(encoded: &str) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
@@ -956,11 +1162,30 @@ pub fn unprotect_secret(encoded: &str) -> Option<String> {
         };
         plain
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        let hex_part = encoded.strip_prefix("hex:")?;
-        let bytes = decode_hex(hex_part)?;
-        String::from_utf8(bytes).ok()
+        let acct = encoded.strip_prefix("keychain:")?;
+        let out = Command::new("security")
+            .args(["find-generic-password", "-s", "TocoReader", "-a", acct, "-w"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8(out.stdout).ok()?;
+        Some(s.trim_end_matches(['\r', '\n']).to_owned())
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let acct = encoded.strip_prefix("secret-tool:")?;
+        let out = Command::new("secret-tool")
+            .args(["lookup", "service", "TocoReader", "account", acct])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8(out.stdout).ok()
     }
 }
 

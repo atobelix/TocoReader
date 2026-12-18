@@ -18,7 +18,11 @@ impl TocoReaderApp {
                 let win_btn_w = 46.0;
                 let win_controls_w = win_btn_w * 3.0;
                 let util_btn_w = 36.0;
-                let util_controls_w = util_btn_w * 2.0 + 4.0; // Pin + Hamburger Menu
+                let show_titlebar_update = self.updater.status.should_show_badge(
+                    self.settings.skipped_update_version.as_deref(),
+                );
+                let util_controls_w =
+                    util_btn_w * if show_titlebar_update { 3.0 } else { 2.0 } + 4.0;
                 let win_x0 = full_rect.right() - win_controls_w;
                 let util_x0 = win_x0 - util_controls_w;
 
@@ -132,6 +136,11 @@ impl TocoReaderApp {
                             paint_icon(p, Rect::from_center_size(
                                 Pos2::new(tab_rect.left() + 17.0, tab_rect.center().y), Vec2::splat(15.0)),
                                 Icon::NoteWall, pal.ink_secondary);
+                            tab_rect.left() + 29.0
+                        } else if tab.is_recent {
+                            paint_icon(p, Rect::from_center_size(
+                                Pos2::new(tab_rect.left() + 17.0, tab_rect.center().y), Vec2::splat(15.0)),
+                                Icon::Recent, pal.ink_secondary);
                             tab_rect.left() + 29.0
                         } else if tab.has_session_edits() {
                             p.circle_filled(
@@ -284,10 +293,102 @@ impl TocoReaderApp {
                     }
                 }
 
-                // Pin (Always-on-top) + Hamburger Menu (☰) right beside the standard Windows 3 buttons
+                // Update badge (left of Pin when a new version is available) + Pin + Hamburger Menu (☰)
                 {
+                    let is_en = self.lang() == ResolvedLang::EnUs;
+                    let mut util_cursor = util_x0;
+                    if show_titlebar_update {
+                        let upd_rect = Rect::from_center_size(
+                            Pos2::new(util_cursor + util_btn_w * 0.5, full_rect.center().y),
+                            Vec2::splat(28.0),
+                        );
+                        util_cursor += util_btn_w;
+                        let upd_tip = match &self.updater.status {
+                            crate::updater::UpdateStatus::Available(r) => {
+                                if is_en {
+                                    format!("Update available: v{}", r.version)
+                                } else {
+                                    format!("发现新版本 v{}", r.version)
+                                }
+                            }
+                            crate::updater::UpdateStatus::Downloading {
+                                downloaded,
+                                total,
+                                ..
+                            } => {
+                                let pct = if *total > 0 {
+                                    ((*downloaded as f32 / *total as f32) * 100.0).round() as u32
+                                } else {
+                                    0
+                                };
+                                if is_en {
+                                    format!("Downloading update ({pct}%)")
+                                } else {
+                                    format!("正在下载更新 ({pct}%)")
+                                }
+                            }
+                            crate::updater::UpdateStatus::ReadyToInstall { release, .. } => {
+                                if is_en {
+                                    format!("Ready to install v{}", release.version)
+                                } else {
+                                    format!("v{} 已就绪，点击安装", release.version)
+                                }
+                            }
+                            _ => {
+                                if is_en {
+                                    "Software Update".into()
+                                } else {
+                                    "软件更新".into()
+                                }
+                            }
+                        };
+                        let uresp = ui
+                            .interact(upd_rect, Id::new("titlebar_update_btn"), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(upd_tip);
+                        let uhov = ui.ctx().animate_bool_with_time(
+                            Id::new("titlebar_update_hov"),
+                            uresp.hovered(),
+                            0.10,
+                        );
+                        if self.updater.modal_open || uresp.is_pointer_button_down_on() {
+                            ui.painter()
+                                .rect_filled(upd_rect, CONTROL_RADIUS, pal.active_gray);
+                        } else if uhov > 0.01 {
+                            ui.painter().rect_filled(
+                                upd_rect,
+                                CONTROL_RADIUS,
+                                with_alpha_factor(pal.hover_gray, uhov),
+                            );
+                        }
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(upd_rect.center(), Vec2::splat(16.0)),
+                            Icon::Update,
+                            lerp_color(pal.ink_secondary, pal.ink_primary, uhov),
+                        );
+                        let dot_c = Pos2::new(upd_rect.right() - 6.0, upd_rect.top() + 6.0);
+                        let dot_col = match self.updater.status {
+                            crate::updater::UpdateStatus::ReadyToInstall { .. } => {
+                                if pal.dark {
+                                    Color32::from_rgb(88, 202, 138)
+                                } else {
+                                    Color32::from_rgb(38, 166, 91)
+                                }
+                            }
+                            _ => pal.brand_accent,
+                        };
+                        ui.painter().circle_filled(dot_c, 3.0, dot_col);
+                        if uresp.clicked() {
+                            self.updater.modal_open = true;
+                            self.footer_menu_open = false;
+                            self.toolbar_dropdown = None;
+                            self.library_menu = None;
+                        }
+                    }
+
                     let pin_rect = Rect::from_center_size(
-                        Pos2::new(util_x0 + util_btn_w * 0.5, full_rect.center().y),
+                        Pos2::new(util_cursor + util_btn_w * 0.5, full_rect.center().y),
                         Vec2::splat(28.0),
                     );
                     let pin_resp = ui
@@ -336,7 +437,7 @@ impl TocoReaderApp {
 
                     let menu_open = matches!(self.toolbar_dropdown, Some(ToolbarDropdown::MainMenu { .. }));
                     let menu_rect = Rect::from_center_size(
-                        Pos2::new(util_x0 + util_btn_w * 1.5, full_rect.center().y),
+                        Pos2::new(util_cursor + util_btn_w * 1.5, full_rect.center().y),
                         Vec2::splat(28.0),
                     );
                     let menu_resp = ui
@@ -1433,62 +1534,27 @@ impl TocoReaderApp {
                             }
                         }
 
-                        // Ensure sidebar_tab stays in macro space (Library, Recent, or NoteWall)
-                        if !matches!(
-                            self.sidebar_tab,
-                            SidebarTab::Library | SidebarTab::Recent | SidebarTab::NoteWall
-                        ) {
-                            self.sidebar_tab = SidebarTab::Library;
-                        }
-
-                        // 2) Macro 2-tab switcher (Library / Recent): primary navigation, left-aligned,
-                        //    slightly larger typography/icon & generous breathing padding
+                        // 2) Clean vertical 3-item primary navigation: Open File / Recent / Note Wall
                         ui.add_space(6.0);
-                        let (nav_r, _) = ui.allocate_exact_size(
-                            Vec2::new(target_w, 42.0),
-                            Sense::hover(),
-                        );
                         let lang = self.lang();
                         let t = strings(lang);
                         let is_en = lang == ResolvedLang::EnUs;
-                        let macro_font = FontId::proportional(15.0);
-                        let macro_tabs = [
-                            (SidebarTab::Library, Icon::Library, t.library),
-                            (SidebarTab::Recent, Icon::Recent, t.recent),
-                            (SidebarTab::NoteWall, Icon::NoteWall, t.note_wall),
+                        let nav_items: [(usize, Icon, &str, bool); 3] = [
+                            (0, Icon::Open, t.open_file, false),
+                            (1, Icon::Recent, t.recent, self.on_recent_tab()),
+                            (2, Icon::NoteWall, t.note_wall, self.on_note_wall()),
                         ];
-                        let tab_widths: Vec<f32> = macro_tabs
-                            .iter()
-                            .map(|&(tab_kind, _, label)| {
-                                if self.sidebar_tab == tab_kind {
-                                    let tw = ui
-                                        .painter()
-                                        .layout_no_wrap(label.to_owned(), macro_font.clone(), pal.ink_primary)
-                                        .size()
-                                        .x;
-                                    (tw + 48.0).ceil()
-                                } else {
-                                    36.0
-                                }
-                            })
-                            .collect();
-                        let tabs_gap = 8.0;
-                        let mut cx = nav_r.left() + 12.0;
-                        for (idx, ((tab_kind, icon, label), w)) in
-                            macro_tabs.into_iter().zip(tab_widths.into_iter()).enumerate()
-                        {
-                            let active = self.sidebar_tab == tab_kind;
-                            let br = Rect::from_min_size(
-                                Pos2::new(cx, nav_r.center().y - 17.0),
-                                Vec2::new(w, 34.0),
+                        for (idx, icon, label, active) in nav_items {
+                            let (row_r, _) = ui.allocate_exact_size(
+                                Vec2::new(target_w, 34.0),
+                                Sense::hover(),
                             );
-                            cx += w + tabs_gap;
+                            let br = row_r.shrink2(Vec2::new(10.0, 1.0));
                             let resp = ui
-                                .interact(br, Id::new(("sb_macro_tab", idx)), Sense::click())
+                                .interact(br, Id::new(("sb_vnav", idx)), Sense::click())
                                 .on_hover_cursor(CursorIcon::PointingHand);
-                            let resp = if active { resp } else { resp.on_hover_text(label) };
                             let hov = ui.ctx().animate_bool_with_time(
-                                Id::new(("sb_macro_hov", idx)),
+                                Id::new(("sb_vnav_hov", idx)),
                                 resp.hovered() && !active,
                                 0.10,
                             );
@@ -1507,15 +1573,13 @@ impl TocoReaderApp {
                             } else {
                                 lerp_color(pal.ink_secondary, pal.ink_primary, hov)
                             };
-                            let icon_c = if active {
-                                Pos2::new(br.left() + 19.0, br.center().y)
-                            } else {
-                                br.center()
-                            };
                             paint_icon_animated(
                                 ui.painter(),
-                                Rect::from_center_size(icon_c, Vec2::splat(17.5)),
-                                Id::new(("sb_macro_ico", idx)),
+                                Rect::from_center_size(
+                                    Pos2::new(br.left() + 18.0, br.center().y),
+                                    Vec2::splat(16.5),
+                                ),
+                                Id::new(("sb_vnav_ico", idx)),
                                 icon,
                                 IconVisualState {
                                     active,
@@ -1525,24 +1589,24 @@ impl TocoReaderApp {
                                 },
                                 ink,
                             );
-                            if active {
-                                ui.painter().text(
-                                    Pos2::new(br.left() + 35.0, br.center().y),
-                                    Align2::LEFT_CENTER,
-                                    label,
-                                    macro_font.clone(),
-                                    ink,
-                                );
-                            }
+                            ui.painter().text(
+                                Pos2::new(br.left() + 36.0, br.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                body(),
+                                ink,
+                            );
                             if resp.clicked() {
-                                self.sidebar_tab = tab_kind;
-                                if tab_kind == SidebarTab::NoteWall {
-                                    self.open_note_wall_tab();
+                                match idx {
+                                    0 => self.open_files_dialog(),
+                                    1 => self.open_recent_tab(),
+                                    2 => self.open_note_wall_tab(),
+                                    _ => {}
                                 }
                             }
                         }
 
-                        // Subtle divider placed right beneath primary Library/Recent tabs
+                        // Subtle divider right beneath primary vertical navigation
                         ui.add_space(6.0);
                         {
                             let (dr, _) = ui.allocate_exact_size(Vec2::new(target_w, 1.0), Sense::hover());
@@ -1553,22 +1617,14 @@ impl TocoReaderApp {
                             );
                         }
 
-                        // 3) Centered secondary contextual action bar right below the divider
+                        // 3) Centered 3-button Library quick action bar (New Category / Fold-Unfold / Sort)
                         ui.add_space(5.0);
                         let (act_r, _) = ui.allocate_exact_size(
                             Vec2::new(target_w, 34.0),
                             Sense::hover(),
                         );
-                        let btn_cnt: usize = match self.sidebar_tab {
-                            SidebarTab::Library => 4,
-                            SidebarTab::Recent => {
-                                if self.settings.recent_files.is_empty() { 2 } else { 3 }
-                            }
-                            _ => 0,
-                        };
-                        let act_gap = 8.0;
-                        let act_total_w =
-                            btn_cnt as f32 * 26.0 + btn_cnt.saturating_sub(1) as f32 * act_gap;
+                        let act_gap: f32 = 10.0;
+                        let act_total_w: f32 = 3.0 * 26.0 + 2.0 * act_gap;
                         let centered_act_r = Rect::from_center_size(
                             act_r.center(),
                             Vec2::new(act_total_w.min(target_w - 16.0), 30.0),
@@ -1579,167 +1635,82 @@ impl TocoReaderApp {
                                 .layout(Layout::left_to_right(Align::Center)),
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = act_gap;
-                                match self.sidebar_tab {
-                                    SidebarTab::Library => {
-                                        // New folder / category
-                                        if sidebar_mini_button(
-                                            ui,
-                                            pal,
-                                            "lib_act_new",
-                                            Icon::NewCategory,
-                                            false,
-                                            t.new_category,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.open_new_collection_dialog(None);
-                                        }
-                                        // Open local PDF
-                                        if icon_button_sized(
-                                            ui,
-                                            pal,
-                                            Icon::Open,
-                                            Vec2::splat(26.0),
-                                            15.0,
-                                            false,
-                                            true,
-                                            t.open_file_tip,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.open_files_dialog();
-                                        }
-                                        // Fold / Unfold all folders
-                                        let all_collapsed = !self.settings.collections.is_empty()
-                                            && self.settings.collections.iter().all(|c| {
-                                                self.collapsed_collections.contains(&c.id)
-                                            });
-                                        if sidebar_mini_button(
-                                            ui,
-                                            pal,
-                                            "lib_act_fold",
-                                            if all_collapsed { Icon::UnfoldAll } else { Icon::FoldAll },
-                                            false,
-                                            if all_collapsed {
-                                                t.unfold_all_categories
-                                            } else {
-                                                t.fold_all_categories
-                                            },
-                                        )
-                                        .clicked()
-                                        {
-                                            if all_collapsed {
-                                                self.collapsed_collections.clear();
-                                            } else {
-                                                for c in &self.settings.collections {
-                                                    self.collapsed_collections.insert(c.id.clone());
-                                                }
-                                            }
-                                        }
-                                        // Sort dropdown menu
-                                        let sort_open = matches!(
-                                            self.toolbar_dropdown,
-                                            Some(ToolbarDropdown::LibrarySort { .. })
-                                        );
-                                        let sort_tip = if is_en {
-                                            format!("Sort: {}", self.library_sort.label_for(lang))
-                                        } else {
-                                            format!("排序方式：{}", self.library_sort.label_for(lang))
-                                        };
-                                        let sresp = sidebar_mini_button(
-                                            ui,
-                                            pal,
-                                            "lib_act_sort",
-                                            Icon::Sort,
-                                            sort_open
-                                                || self.library_sort != LibrarySortMode::Default,
-                                            &sort_tip,
-                                        );
-                                        if sresp.clicked() {
-                                            self.toolbar_dropdown = (!sort_open).then_some(
-                                                ToolbarDropdown::LibrarySort {
-                                                    pos: Pos2::new(
-                                                        sresp.rect.left(),
-                                                        sresp.rect.bottom() + 6.0,
-                                                    ),
-                                                    trigger: sresp.rect,
-                                                },
-                                            );
+                                // 1) New folder / category
+                                if sidebar_mini_button(
+                                    ui,
+                                    pal,
+                                    "lib_act_new",
+                                    Icon::NewCategory,
+                                    false,
+                                    t.new_category,
+                                )
+                                .clicked()
+                                {
+                                    self.open_new_collection_dialog(None);
+                                }
+                                // 2) Fold / Unfold all folders
+                                let all_collapsed = !self.settings.collections.is_empty()
+                                    && self.settings.collections.iter().all(|c| {
+                                        self.collapsed_collections.contains(&c.id)
+                                    });
+                                if sidebar_mini_button(
+                                    ui,
+                                    pal,
+                                    "lib_act_fold",
+                                    if all_collapsed { Icon::UnfoldAll } else { Icon::FoldAll },
+                                    false,
+                                    if all_collapsed {
+                                        t.unfold_all_categories
+                                    } else {
+                                        t.fold_all_categories
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    if all_collapsed {
+                                        self.collapsed_collections.clear();
+                                    } else {
+                                        for c in &self.settings.collections {
+                                            self.collapsed_collections.insert(c.id.clone());
                                         }
                                     }
-                                    SidebarTab::Recent => {
-                                        if icon_button_sized(
-                                            ui,
-                                            pal,
-                                            Icon::Open,
-                                            Vec2::splat(26.0),
-                                            15.0,
-                                            false,
-                                            true,
-                                            t.open_file_tip,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.open_files_dialog();
-                                        }
-                                        let sort_open = matches!(
-                                            self.toolbar_dropdown,
-                                            Some(ToolbarDropdown::RecentSort { .. })
-                                        );
-                                        let sort_val = if self.recent_sort_by_name {
-                                            t.sort_by_name
-                                        } else {
-                                            t.sort_by_recent
-                                        };
-                                        let sort_tip = if is_en {
-                                            format!("Sort: {sort_val}")
-                                        } else {
-                                            format!("排序方式：{sort_val}")
-                                        };
-                                        let sresp = sidebar_mini_button(
-                                            ui,
-                                            pal,
-                                            "rec_act_sort",
-                                            Icon::Sort,
-                                            sort_open || self.recent_sort_by_name,
-                                            &sort_tip,
-                                        );
-                                        if sresp.clicked() {
-                                            self.toolbar_dropdown = (!sort_open).then_some(
-                                                ToolbarDropdown::RecentSort {
-                                                    pos: Pos2::new(
-                                                        sresp.rect.left(),
-                                                        sresp.rect.bottom() + 6.0,
-                                                    ),
-                                                    trigger: sresp.rect,
-                                                },
-                                            );
-                                        }
-                                        if !self.settings.recent_files.is_empty()
-                                            && icon_button_sized(
-                                                ui,
-                                                pal,
-                                                Icon::Trash,
-                                                Vec2::splat(26.0),
-                                                14.5,
-                                                false,
-                                                true,
-                                                t.clear_recent_history,
-                                            )
-                                            .clicked()
-                                        {
-                                            self.settings.recent_files.clear();
-                                            self.settings.save();
-                                        }
-                                    }
-                                    _ => {}
+                                }
+                                // 3) Sort dropdown menu
+                                let sort_open = matches!(
+                                    self.toolbar_dropdown,
+                                    Some(ToolbarDropdown::LibrarySort { .. })
+                                );
+                                let sort_tip = if is_en {
+                                    format!("Sort: {}", self.library_sort.label_for(lang))
+                                } else {
+                                    format!("排序方式：{}", self.library_sort.label_for(lang))
+                                };
+                                let sresp = sidebar_mini_button(
+                                    ui,
+                                    pal,
+                                    "lib_act_sort",
+                                    Icon::Sort,
+                                    sort_open
+                                        || self.library_sort != LibrarySortMode::Default,
+                                    &sort_tip,
+                                );
+                                if sresp.clicked() {
+                                    self.toolbar_dropdown = (!sort_open).then_some(
+                                        ToolbarDropdown::LibrarySort {
+                                            pos: Pos2::new(
+                                                sresp.rect.left(),
+                                                sresp.rect.bottom() + 6.0,
+                                            ),
+                                            trigger: sresp.rect,
+                                        },
+                                    );
                                 }
                             },
                         );
 
                         ui.add_space(4.0);
 
-                        // 4) Main panel body
+                        // 4) Curated Library body
                         Frame::NONE
                             .inner_margin(Margin {
                                 left: 10,
@@ -1750,17 +1721,12 @@ impl TocoReaderApp {
                             .show(ui, |ui| {
                                 ui.set_width((target_w - 20.0).max(80.0));
                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                match self.sidebar_tab {
-                                    SidebarTab::Library => self.show_library_panel(ui, pal),
-                                    SidebarTab::Recent => self.show_recent_sidebar_panel(ui, pal),
-                                    SidebarTab::NoteWall => self.show_note_wall_sidebar_panel(ui, pal),
-                                    _ => self.show_library_panel(ui, pal),
-                                }
+                                self.show_library_panel(ui, pal);
                             });
                     },
                 );
 
-                // 5) Clean minimal bottom-left footer (app pill + right-side theme toggle)
+                // 5) Clean bottom-left footer: [Settings primary button] + [Expand menu chevron] (no duplicate brand logo!)
                 let footer_rect = Rect::from_min_size(
                     Pos2::new(full_rect.left(), full_rect.bottom() - footer_h),
                     Vec2::new(target_w, footer_h),
@@ -1784,204 +1750,109 @@ impl TocoReaderApp {
                     |ui| {
                         ui.set_clip_rect(clip_footer);
                         let row_rect = ui.max_rect();
-                        let theme_w = 32.0;
-                        let show_update_btn = self.updater.status.should_show_badge(
-                            self.settings.skipped_update_version.as_deref(),
-                        );
-                        let right_controls_w = if show_update_btn {
-                            theme_w * 2.0 + 4.0
-                        } else {
-                            theme_w
-                        };
-                        let menu_btn_r = Rect::from_min_max(
+                        let t = self.tr();
+                        let is_en = self.lang() == ResolvedLang::EnUs;
+                        let chevron_w = 32.0;
+
+                        // Left primary button: Settings icon + "设置" / "Settings" -> opens Settings directly
+                        let set_btn_r = Rect::from_min_max(
                             row_rect.min,
                             Pos2::new(
-                                (row_rect.right() - right_controls_w - 4.0)
+                                (row_rect.right() - chevron_w - 4.0)
                                     .max(row_rect.left() + 40.0),
                                 row_rect.bottom(),
                             ),
                         );
-                        let mresp = ui
-                            .interact(menu_btn_r, Id::new("sb_footer_menu_btn"), Sense::click())
+                        let sresp = ui
+                            .interact(set_btn_r, Id::new("sb_footer_settings_btn"), Sense::click())
                             .on_hover_cursor(CursorIcon::PointingHand);
+                        let shov = ui.ctx().animate_bool_with_time(
+                            Id::new("sb_footer_settings_hov"),
+                            sresp.hovered(),
+                            0.10,
+                        );
+                        if self.settings_open || sresp.is_pointer_button_down_on() {
+                            ui.painter().rect_filled(
+                                set_btn_r,
+                                CONTROL_RADIUS,
+                                pal.active_gray,
+                            );
+                        } else if shov > 0.01 {
+                            ui.painter().rect_filled(
+                                set_btn_r,
+                                CONTROL_RADIUS,
+                                with_alpha_factor(pal.hover_gray, shov),
+                            );
+                        }
+                        paint_icon_animated(
+                            ui.painter(),
+                            Rect::from_center_size(
+                                Pos2::new(set_btn_r.left() + 18.0, set_btn_r.center().y),
+                                Vec2::splat(16.0),
+                            ),
+                            Id::new("sb_footer_settings_ico"),
+                            Icon::Settings,
+                            IconVisualState {
+                                active: self.settings_open,
+                                hovered: sresp.hovered(),
+                                down: sresp.is_pointer_button_down_on(),
+                                value: None,
+                            },
+                            lerp_color(pal.ink_secondary, pal.ink_primary, shov),
+                        );
+                        ui.painter().text(
+                            Pos2::new(set_btn_r.left() + 36.0, set_btn_r.center().y),
+                            Align2::LEFT_CENTER,
+                            t.settings,
+                            body(),
+                            pal.ink_primary,
+                        );
+                        if sresp.clicked() {
+                            self.settings_open = true;
+                            self.footer_menu_open = false;
+                            self.toolbar_dropdown = None;
+                            self.library_menu = None;
+                        }
+
+                        // Right independent expand chevron: opens footer menu (Theme / Update / Help & Feedback / Shortcuts)
+                        let chev_r = Rect::from_center_size(
+                            Pos2::new(row_rect.right() - chevron_w * 0.5, row_rect.center().y),
+                            Vec2::splat(30.0),
+                        );
+                        let mresp = ui
+                            .interact(chev_r, Id::new("sb_footer_menu_btn"), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(if is_en { "More options" } else { "更多选项" });
                         let mhov = ui.ctx().animate_bool_with_time(
                             Id::new("sb_footer_menu_hov"),
                             mresp.hovered() && !self.footer_menu_open,
                             0.10,
                         );
                         if self.footer_menu_open || mresp.is_pointer_button_down_on() {
-                            ui.painter().rect_filled(
-                                menu_btn_r,
-                                CONTROL_RADIUS,
-                                pal.active_gray,
-                            );
+                            ui.painter()
+                                .rect_filled(chev_r, CONTROL_RADIUS, pal.active_gray);
                         } else if mhov > 0.01 {
                             ui.painter().rect_filled(
-                                menu_btn_r,
+                                chev_r,
                                 CONTROL_RADIUS,
                                 with_alpha_factor(pal.hover_gray, mhov),
                             );
                         }
-                        let badge_c = Pos2::new(menu_btn_r.left() + 18.0, menu_btn_r.center().y);
-                        ui.painter().circle_filled(badge_c, 12.0, pal.bg_input);
                         paint_icon(
                             ui.painter(),
-                            Rect::from_center_size(badge_c, Vec2::splat(13.5)),
-                            Icon::BrandMark,
-                            if pal.dark {
-                                Color32::WHITE
+                            Rect::from_center_size(chev_r.center(), Vec2::splat(14.0)),
+                            if self.footer_menu_open {
+                                Icon::ChevronDown
                             } else {
-                                Color32::from_gray(20)
+                                Icon::ChevronUp
                             },
-                        );
-                        ui.painter().text(
-                            Pos2::new(menu_btn_r.left() + 38.0, menu_btn_r.center().y),
-                            Align2::LEFT_CENTER,
-                            "TocoReader",
-                            body(),
-                            pal.ink_primary,
+                            lerp_color(pal.ink_secondary, pal.ink_primary, mhov),
                         );
                         if mresp.clicked() {
                             self.footer_menu_open = !self.footer_menu_open;
-                            self.footer_menu_trigger = menu_btn_r;
+                            self.footer_menu_trigger = chev_r;
                             self.toolbar_dropdown = None;
                             self.library_menu = None;
-                        }
-
-                        // Quiet update button right beside the theme toggle when a new release is available
-                        if show_update_btn {
-                            let is_en = self.lang() == ResolvedLang::EnUs;
-                            let upd_r = Rect::from_center_size(
-                                Pos2::new(
-                                    row_rect.right() - theme_w * 1.5 - 4.0,
-                                    row_rect.center().y,
-                                ),
-                                Vec2::splat(30.0),
-                            );
-                            let upd_tip = match &self.updater.status {
-                                crate::updater::UpdateStatus::Available(r) => {
-                                    if is_en {
-                                        format!("Update available: v{}", r.version)
-                                    } else {
-                                        format!("发现新版本 v{}", r.version)
-                                    }
-                                }
-                                crate::updater::UpdateStatus::Downloading {
-                                    downloaded,
-                                    total,
-                                    ..
-                                } => {
-                                    let pct = if *total > 0 {
-                                        ((*downloaded as f32 / *total as f32) * 100.0).round() as u32
-                                    } else {
-                                        0
-                                    };
-                                    if is_en {
-                                        format!("Downloading update ({pct}%)")
-                                    } else {
-                                        format!("正在下载更新 ({pct}%)")
-                                    }
-                                }
-                                crate::updater::UpdateStatus::ReadyToInstall { release, .. } => {
-                                    if is_en {
-                                        format!("Ready to install v{}", release.version)
-                                    } else {
-                                        format!("v{} 已就绪，点击安装", release.version)
-                                    }
-                                }
-                                _ => {
-                                    if is_en {
-                                        "Software Update".into()
-                                    } else {
-                                        "软件更新".into()
-                                    }
-                                }
-                            };
-                            let uresp = ui
-                                .interact(upd_r, Id::new("sb_footer_update_btn"), Sense::click())
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(upd_tip);
-                            let uhov = ui.ctx().animate_bool_with_time(
-                                Id::new("sb_footer_update_hov"),
-                                uresp.hovered(),
-                                0.10,
-                            );
-                            if uresp.is_pointer_button_down_on() || self.updater.modal_open {
-                                ui.painter()
-                                    .rect_filled(upd_r, CONTROL_RADIUS, pal.active_gray);
-                            } else if uhov > 0.01 {
-                                ui.painter().rect_filled(
-                                    upd_r,
-                                    CONTROL_RADIUS,
-                                    with_alpha_factor(pal.hover_gray, uhov),
-                                );
-                            }
-                            paint_icon(
-                                ui.painter(),
-                                Rect::from_center_size(upd_r.center(), Vec2::splat(16.0)),
-                                Icon::Update,
-                                lerp_color(pal.ink_secondary, pal.ink_primary, uhov),
-                            );
-                            // Restrained brand-accent notification dot on top-right corner of the icon
-                            let dot_c = Pos2::new(upd_r.right() - 6.5, upd_r.top() + 6.5);
-                            let dot_col = match self.updater.status {
-                                crate::updater::UpdateStatus::ReadyToInstall { .. } => {
-                                    if pal.dark {
-                                        Color32::from_rgb(88, 202, 138)
-                                    } else {
-                                        Color32::from_rgb(38, 166, 91)
-                                    }
-                                }
-                                _ => pal.brand_accent,
-                            };
-                            ui.painter().circle_filled(dot_c, 3.0, dot_col);
-                            if uresp.clicked() {
-                                self.updater.modal_open = true;
-                                self.footer_menu_open = false;
-                                self.toolbar_dropdown = None;
-                                self.library_menu = None;
-                            }
-                        }
-
-                        // Quiet 1-click theme button at bottom-right of sidebar footer
-                        let theme_r = Rect::from_center_size(
-                            Pos2::new(row_rect.right() - theme_w * 0.5, row_rect.center().y),
-                            Vec2::splat(30.0),
-                        );
-                        let theme_icon = if pal.dark { Icon::Sun } else { Icon::Moon };
-                        let theme_tip = if pal.dark {
-                            self.tr().switch_to_light
-                        } else {
-                            self.tr().switch_to_dark
-                        };
-                        let tresp = ui
-                            .interact(theme_r, Id::new("sb_footer_theme_btn"), Sense::click())
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(theme_tip);
-                        let thov = ui.ctx().animate_bool_with_time(
-                            Id::new("sb_footer_theme_hov"),
-                            tresp.hovered(),
-                            0.10,
-                        );
-                        if tresp.is_pointer_button_down_on() {
-                            ui.painter()
-                                .rect_filled(theme_r, CONTROL_RADIUS, pal.active_gray);
-                        } else if thov > 0.01 {
-                            ui.painter().rect_filled(
-                                theme_r,
-                                CONTROL_RADIUS,
-                                with_alpha_factor(pal.hover_gray, thov),
-                            );
-                        }
-                        paint_icon(
-                            ui.painter(),
-                            Rect::from_center_size(theme_r.center(), Vec2::splat(16.5)),
-                            theme_icon,
-                            lerp_color(pal.ink_secondary, pal.ink_primary, thov),
-                        );
-                        if tresp.clicked() {
-                            let ctx = ui.ctx().clone();
-                            self.toggle_theme_action(&ctx);
                         }
                     },
                 );
@@ -1991,6 +1862,7 @@ impl TocoReaderApp {
     }
 
     /// Clean macro Recent Files list inside the left workspace sidebar.
+    #[allow(dead_code)]
     pub(super) fn show_recent_sidebar_panel(&mut self, ui: &mut Ui, pal: &ThemePalette) {
         let mut files = self.settings.recent_files.clone();
         if self.recent_sort_by_name {
@@ -2153,17 +2025,18 @@ impl TocoReaderApp {
         }
     }
 
-    /// Clean upward popover anchored above the bottom-left sidebar footer pill (zero repeated text, exact concentric radii).
+    /// Clean upward popover anchored above the bottom-left sidebar footer chevron:
+    /// Theme toggle, Check for Updates, Help & Feedback, and Keyboard Shortcuts (no Open File / Reopen Tab).
     pub(super) fn show_sidebar_footer_menu(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         if !self.footer_menu_open || !self.sidebar_open {
             self.footer_menu_open = false;
             return;
         }
         let t = self.tr();
+        let is_en = self.lang() == ResolvedLang::EnUs;
         let screen = ctx.content_rect();
-        let menu_w = if self.lang() == ResolvedLang::EnUs { 256.0 } else { 228.0 };
-        let has_reopen = !self.closed_tabs_history.is_empty();
-        let approx_h = if has_reopen { 156.0 } else { 124.0 };
+        let menu_w = if is_en { 244.0 } else { 216.0 };
+        let approx_h = 156.0;
         let anchor_top = (self.footer_menu_trigger.top() - 8.0 - approx_h).max(12.0);
         let pos = Pos2::new(
             10.0f32.clamp(8.0, (screen.right() - menu_w - 8.0).max(8.0)),
@@ -2171,6 +2044,8 @@ impl TocoReaderApp {
         );
 
         let mut close_menu = false;
+        let mut do_toggle_theme = false;
+        let mut do_check_updates = false;
         let resp = egui::Area::new(Id::new("tocoreader_sb_footer_popover"))
             .order(Order::Foreground)
             .fixed_pos(pos)
@@ -2185,14 +2060,34 @@ impl TocoReaderApp {
                         ui.set_width(menu_w - 16.0);
                         ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
 
-                        if menu_row(ui, pal, Icon::Open, t.open_file, "Ctrl+O") {
-                            self.open_files_dialog();
+                        let theme_icon = if pal.dark { Icon::Sun } else { Icon::Moon };
+                        let theme_lbl = if pal.dark {
+                            t.switch_to_light
+                        } else {
+                            t.switch_to_dark
+                        };
+                        if menu_row(ui, pal, theme_icon, theme_lbl, "") {
+                            do_toggle_theme = true;
                             close_menu = true;
                         }
-                        if has_reopen
-                            && menu_row(ui, pal, Icon::ReopenTab, t.reopen_closed_tab, "Ctrl+Shift+T")
-                        {
-                            self.reopen_closed_tab(ctx);
+                        if menu_row(
+                            ui,
+                            pal,
+                            Icon::Update,
+                            if is_en { "Check for Updates" } else { "检查更新" },
+                            "",
+                        ) {
+                            do_check_updates = true;
+                            close_menu = true;
+                        }
+                        if menu_row(
+                            ui,
+                            pal,
+                            Icon::Info,
+                            if is_en { "Help & Feedback" } else { "帮助与反馈" },
+                            "",
+                        ) {
+                            self.help_open = true;
                             close_menu = true;
                         }
 
@@ -2203,13 +2098,18 @@ impl TocoReaderApp {
                             self.settings_open = true;
                             close_menu = true;
                         }
-                        if menu_row(ui, pal, Icon::Settings, t.settings, "Ctrl+,") {
-                            self.settings_open = true;
-                            close_menu = true;
-                        }
                     });
             });
 
+        if do_toggle_theme {
+            self.toggle_theme_action(ctx);
+        }
+        if do_check_updates {
+            self.updater.modal_open = true;
+            if self.updater.status.release().is_none() {
+                self.updater.start_check(ctx, true);
+            }
+        }
         if close_menu {
             self.footer_menu_open = false;
         } else if ctx.input(|i| i.pointer.any_pressed()) {

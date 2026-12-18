@@ -546,6 +546,8 @@ pub struct AppSettings {
     pub open_sidebar_by_default: bool,
     pub recent_files: Vec<PathBuf>,
     pub last_pages: HashMap<String, usize>,
+    /// LRU recency order for `last_pages` (oldest first) so cap eviction never wipes all history.
+    pub last_pages_order: Vec<String>,
     pub last_session: Option<SavedSession>,
     pub collections: Vec<PdfCollection>,
     pub pinned_files: Vec<PathBuf>,
@@ -588,6 +590,7 @@ impl Default for AppSettings {
             open_sidebar_by_default: false,
             recent_files: Vec::new(),
             last_pages: HashMap::new(),
+            last_pages_order: Vec::new(),
             last_session: None,
             collections: Vec::new(),
             pinned_files: Vec::new(),
@@ -613,14 +616,9 @@ impl AppSettings {
         if let Ok(text) = std::fs::read_to_string(&path)
             && let Ok(mut parsed) = serde_json::from_str::<Self>(text.trim_start_matches('\u{feff}'))
         {
-            parsed.recent_files.retain(|p| p.exists());
-            parsed.pinned_files.retain(|p| p.exists());
-            parsed.library_default_files.retain(|p| p.exists());
-            for col in &mut parsed.collections {
-                col.files.retain(|p| p.exists());
-            }
+            // Keep paths in library/collections/recent/session intact even if an external drive or
+            // cloud folder is temporarily offline; UI marks missing files softly instead of erasing them.
             if let Some(sess) = &mut parsed.last_session {
-                sess.tabs.retain(|t| t.path.exists());
                 if sess.tabs.is_empty() {
                     parsed.last_session = None;
                 } else {
@@ -631,6 +629,9 @@ impl AppSettings {
                         sess.split_tab = None;
                     }
                 }
+            }
+            if parsed.last_pages_order.is_empty() && !parsed.last_pages.is_empty() {
+                parsed.last_pages_order = parsed.last_pages.keys().cloned().collect();
             }
             parsed.wheel_zoom_speed = parsed.wheel_zoom_speed.clamp(0.5, 2.0);
             parsed.default_stroke_width = parsed.default_stroke_width.clamp(1.0, 4.0);
@@ -684,11 +685,15 @@ impl AppSettings {
         if !self.remember_last_page {
             return;
         }
+        const MAX_REMEMBERED_PAGES: usize = 200;
         let key = path.to_string_lossy().to_string();
-        if self.last_pages.len() > 120 && !self.last_pages.contains_key(&key) {
-            self.last_pages.clear();
-        }
+        self.last_pages_order.retain(|k| k != &key);
+        self.last_pages_order.push(key.clone());
         self.last_pages.insert(key, page);
+        while self.last_pages_order.len() > MAX_REMEMBERED_PAGES {
+            let oldest = self.last_pages_order.remove(0);
+            self.last_pages.remove(&oldest);
+        }
     }
 
     pub fn get_remembered_page(&self, path: &Path) -> Option<usize> {

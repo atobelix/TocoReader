@@ -3462,6 +3462,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "image",
+ "memmap2",
  "png",
  "serde",
  "serde_json",

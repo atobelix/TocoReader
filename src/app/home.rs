@@ -71,7 +71,17 @@ fn open_button(ui: &mut Ui, pal: &ThemePalette, rect: Rect, label: &str, tip: &s
 impl TocoReaderApp {
     pub(super) fn show_welcome_state(&mut self, ui: &mut Ui, pal: &ThemePalette) {
         let t = self.tr();
-        let recents = self.settings.recent_files.clone();
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let dedicated = self.on_recent_tab();
+        let mut recents = self.settings.recent_files.clone();
+        if self.recent_sort_by_name {
+            recents.sort_by(|a, b| {
+                self.settings
+                    .display_label_for_path(a)
+                    .to_lowercase()
+                    .cmp(&self.settings.display_label_for_path(b).to_lowercase())
+            });
+        }
         for path in &recents {
             if !self.recent_covers.contains_key(path)
                 && self.requested_recent_covers.insert(path.clone())
@@ -81,7 +91,36 @@ impl TocoReaderApp {
             }
         }
         let viewport = ui.max_rect();
-        if recents.is_empty() {
+        if dedicated && recents.is_empty() {
+            let p = ui.painter();
+            let center = viewport.center() - Vec2::new(0.0, viewport.height().min(800.0) * 0.05);
+            paint_icon(
+                p,
+                Rect::from_center_size(center - Vec2::new(0.0, 48.0), Vec2::splat(28.0)),
+                Icon::Recent,
+                pal.ink_muted,
+            );
+            p.text(
+                center - Vec2::new(0.0, 8.0),
+                Align2::CENTER_CENTER,
+                t.no_recent_title,
+                heading(18.0),
+                pal.ink_primary,
+            );
+            p.text(
+                center + Vec2::new(0.0, 18.0),
+                Align2::CENTER_CENTER,
+                t.no_recent_hint,
+                body(),
+                pal.ink_muted,
+            );
+            let btn_w = measure_open_button_width(ui, t.open_file, 140.0);
+            let button =
+                Rect::from_center_size(center + Vec2::new(0.0, 62.0), Vec2::new(btn_w, 38.0));
+            if open_button(ui, pal, button, t.open_file, &strip_shortcut_when_no_alt(ui.ctx(), t.open_file_tip)) {
+                self.open_files_dialog();
+            }
+        } else if recents.is_empty() {
             // A single action and wordmark form one centered group, even with the library open.
             let p = ui.painter();
             let center = viewport.center() - Vec2::new(0.0, viewport.height().min(800.0) * 0.055);
@@ -113,12 +152,14 @@ impl TocoReaderApp {
             let btn_w = measure_open_button_width(ui, t.open_file, 140.0);
             let button =
                 Rect::from_center_size(center + Vec2::new(0.0, 12.0), Vec2::new(btn_w, 40.0));
-            if open_button(ui, pal, button, t.open_file, t.open_file_tip) {
+            if open_button(ui, pal, button, t.open_file, &strip_shortcut_when_no_alt(ui.ctx(), t.open_file_tip)) {
                 self.open_files_dialog();
             }
         } else {
             let mut open_path = None;
             let mut browse = false;
+            let mut toggle_sort = false;
+            let mut clear_recent = false;
             ScrollArea::vertical()
                 .id_salt("recent_shelf")
                 .animated(false)
@@ -143,7 +184,63 @@ impl TocoReaderApp {
                         Pos2::new(header.right() - btn_w - 8.0, header.center().y - 18.0),
                         Vec2::new(btn_w, 36.0),
                     );
-                    browse = open_button(ui, pal, button, t.open_file, t.open_file_tip);
+                    browse = open_button(ui, pal, button, t.open_file, &strip_shortcut_when_no_alt(ui.ctx(), t.open_file_tip));
+                    if dedicated {
+                        let clear_r = Rect::from_center_size(
+                            Pos2::new(button.left() - 22.0, header.center().y),
+                            Vec2::splat(30.0),
+                        );
+                        let cresp = ui
+                            .interact(clear_r, Id::new("recent_tab_clear"), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(t.clear_recent_history);
+                        if cresp.hovered() {
+                            ui.painter().rect_filled(clear_r, CONTROL_RADIUS, pal.hover_gray);
+                        }
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(clear_r.center(), Vec2::splat(15.0)),
+                            Icon::Trash,
+                            if cresp.hovered() { pal.ink_primary } else { pal.ink_secondary },
+                        );
+                        if cresp.clicked() {
+                            clear_recent = true;
+                        }
+
+                        let sort_r = Rect::from_center_size(
+                            Pos2::new(clear_r.left() - 20.0, header.center().y),
+                            Vec2::splat(30.0),
+                        );
+                        let sort_tip = if self.recent_sort_by_name {
+                            if is_en { "Sort: Name (click for Recent)" } else { "当前按名称排序（点击按最近排序）" }
+                        } else if is_en {
+                            "Sort: Recent (click for Name)"
+                        } else {
+                            "当前按最近排序（点击按名称排序）"
+                        };
+                        let sresp = ui
+                            .interact(sort_r, Id::new("recent_tab_sort"), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(sort_tip);
+                        if self.recent_sort_by_name {
+                            ui.painter().rect_filled(sort_r, CONTROL_RADIUS, pal.active_gray);
+                        } else if sresp.hovered() {
+                            ui.painter().rect_filled(sort_r, CONTROL_RADIUS, pal.hover_gray);
+                        }
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(sort_r.center(), Vec2::splat(15.5)),
+                            Icon::Sort,
+                            if self.recent_sort_by_name || sresp.hovered() {
+                                pal.ink_primary
+                            } else {
+                                pal.ink_secondary
+                            },
+                        );
+                        if sresp.clicked() {
+                            toggle_sort = true;
+                        }
+                    }
                     ui.add_space(24.0);
                     for paths in recents.chunks(shelf.cols) {
                         let (row, _) = ui.allocate_exact_size(
@@ -165,6 +262,13 @@ impl TocoReaderApp {
                     }
                     ui.add_space(24.0);
                 });
+            if toggle_sort {
+                self.recent_sort_by_name = !self.recent_sort_by_name;
+            }
+            if clear_recent {
+                self.settings.recent_files.clear();
+                self.settings.save();
+            }
             if browse {
                 self.open_files_dialog();
             }
