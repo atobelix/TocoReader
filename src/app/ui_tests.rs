@@ -1584,7 +1584,10 @@ fn engineering_audit_regressions_all_fixed() {
         );
     } else {
         assert!(
-            label(&pw_out, "未检测到系统密钥环").is_some(),
+            pw_out.shapes.iter().any(|s| matches!(
+                &s.shape,
+                egui::Shape::Text(t) if t.galley.text().contains("未检测到系统密钥环")
+            )),
             "password modal must explain when OS keyring is unavailable"
         );
     }
