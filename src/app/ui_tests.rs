@@ -1577,10 +1577,17 @@ fn engineering_audit_regressions_all_fixed() {
         needs_focus: false,
     });
     let pw_out = settle(&ctx, &mut app, size);
-    assert!(
-        label(&pw_out, "记住此文档密码").is_some(),
-        "password modal must render the remember-password checkbox"
-    );
+    if crate::sys_integration::supports_secure_password_storage() {
+        assert!(
+            label(&pw_out, "记住此文档密码").is_some(),
+            "password modal must render the remember-password checkbox"
+        );
+    } else {
+        assert!(
+            label(&pw_out, "未检测到系统密钥环").is_some(),
+            "password modal must explain when OS keyring is unavailable"
+        );
+    }
     let _ = frame(
         &ctx,
         &mut app,

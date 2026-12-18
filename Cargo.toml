@@ -6,7 +6,6 @@ authors = ["atolix <101154387+atobelix@users.noreply.github.com>"]
 description = "TocoReader — Offline desktop PDF reader with a native Rust vector engine and excerpt cards."
 license-file = "LICENSE"
 repository = "https://github.com/atobelix/TocoReader"
-homepage = "https://github.com/atobelix/TocoReader"
 readme = "README.md"
 keywords = ["pdf", "reader", "annotator", "egui", "desktop"]
 categories = ["gui", "multimedia"]

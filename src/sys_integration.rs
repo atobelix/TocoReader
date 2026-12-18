@@ -616,6 +616,7 @@ pub fn print_pdf_file(path: &Path) -> Result<(), String> {
 
 /// Register TocoReader as a per-user Windows `.pdf` handler directly via native Win32 Registry API
 /// (`RegCreateKeyExW` + `RegSetValueExW`, zero external `reg.exe` subprocesses, no UAC prompt needed).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn register_pdf_association() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -752,6 +753,7 @@ fn win32_reg_set_hkcu_sz(subkey: &str, value_name: Option<&str>, data: &str) -> 
 }
 
 /// Open Windows 11/10 Default Apps settings page directly via native `ShellExecuteW`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn open_windows_default_apps() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -944,6 +946,7 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return None;
@@ -1050,7 +1053,10 @@ pub fn protect_secret(plaintext: &str) -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
+        // Store UTF-8 bytes as pure ASCII hex so `security find-generic-password -w` never
+        // switches between raw text (ASCII) and hex output (non-ASCII UTF-8) across macOS versions.
         let acct = encode_hex(&crate::pdf_crypto::random_bytes_16());
+        let encoded_pw = encode_hex(plaintext.as_bytes());
         let ok = Command::new("security")
             .args([
                 "add-generic-password",
@@ -1060,7 +1066,7 @@ pub fn protect_secret(plaintext: &str) -> Option<String> {
                 "-a",
                 &acct,
                 "-w",
-                plaintext,
+                &encoded_pw,
             ])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1172,8 +1178,10 @@ pub fn unprotect_secret(encoded: &str) -> Option<String> {
         if !out.status.success() {
             return None;
         }
-        let s = String::from_utf8(out.stdout).ok()?;
-        Some(s.trim_end_matches(['\r', '\n']).to_owned())
+        let raw = String::from_utf8(out.stdout).ok()?;
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        let bytes = decode_hex(trimmed)?;
+        String::from_utf8(bytes).ok()
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
@@ -1225,10 +1233,16 @@ mod tests {
     #[test]
     fn dpapi_secret_protection_roundtrips_and_rejects_corrupt_blobs() {
         let secret = "Toco#2026!密码";
-        let blob = protect_secret(secret).expect("protect_secret must succeed");
-        assert!(!blob.contains(secret), "protected blob must not contain plaintext");
-        assert_eq!(unprotect_secret(&blob).as_deref(), Some(secret));
+        if supports_secure_password_storage() {
+            let blob = protect_secret(secret).expect("protect_secret must succeed when OS keyring is available");
+            assert!(!blob.contains(secret), "protected blob must not contain plaintext");
+            assert_eq!(unprotect_secret(&blob).as_deref(), Some(secret));
+        } else {
+            // Headless Linux without `secret-tool` must fail closed instead of storing plaintext hex
+            assert!(protect_secret(secret).is_none());
+        }
         assert!(unprotect_secret("dpapi:deadbeef").is_none());
+        assert!(unprotect_secret("hex:546f636f").is_none());
         assert!(unprotect_secret("invalid").is_none());
     }
 }
