@@ -65,6 +65,52 @@ fn row(ui: &mut Ui, p: &ThemePalette, label: &str, value: &str) -> bool {
     );
     a.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
+fn row_popover(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    label: &str,
+    value: &str,
+    open: bool,
+) -> (Rect, bool) {
+    let (r, a) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.), Sense::click());
+    let hov = ui.ctx().animate_bool_with_time(
+        a.id.with("row_hov"),
+        a.hovered() && !open,
+        motion_duration(ui.ctx(), 0.10),
+    );
+    if open {
+        ui.painter().rect_filled(r, CONTROL_RADIUS, p.active_gray);
+    } else if hov > 0.01 {
+        ui.painter()
+            .rect_filled(r, CONTROL_RADIUS, with_alpha_factor(p.hover_gray, hov));
+    }
+    let y = r.center().y;
+    ui.painter().text(
+        Pos2::new(r.left() + 6., y),
+        Align2::LEFT_CENTER,
+        label,
+        body(),
+        p.ink_primary,
+    );
+    ui.painter().text(
+        Pos2::new(r.right() - 26., y),
+        Align2::RIGHT_CENTER,
+        value,
+        caption(),
+        if open { p.ink_primary } else { p.ink_muted },
+    );
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(Pos2::new(r.right() - 11., y), Vec2::splat(12.)),
+        if open {
+            Icon::ChevronUp
+        } else {
+            Icon::ChevronDown
+        },
+        if open { p.ink_primary } else { p.ink_muted },
+    );
+    (r, a.on_hover_cursor(CursorIcon::PointingHand).clicked())
+}
 fn image(ui: &Ui, tex: &TextureHandle, rect: Rect, rounded: bool) {
     let t = tex.size_vec2();
     let size = t * (rect.width() / t.x).min(rect.height() / t.y);
@@ -159,10 +205,23 @@ fn slider(ui: &mut Ui, p: &ThemePalette, name: &str, v: &mut u16, min: u16, max:
 impl Editor {
     pub(super) fn ui(&mut self, ctx: &egui::Context, p: &ThemePalette, shelf: &mut Shelf) {
         let screen = ctx.content_rect().size();
-        let outer = if self.expanded {
+        let target_outer = if self.expanded {
             screen - Vec2::splat(18.)
         } else {
             (screen - Vec2::splat(32.)).min(Vec2::new(1056., 686.))
+        };
+        let expand_t = ctx.animate_bool_with_time(
+            Id::new("paper_studio_expand_t"),
+            self.expanded,
+            motion_duration(ctx, 0.15),
+        );
+        let compact_outer = (screen - Vec2::splat(32.)).min(Vec2::new(1056., 686.));
+        let full_outer = screen - Vec2::splat(18.);
+        let outer = if (expand_t - if self.expanded { 1.0 } else { 0.0 }).abs() < 0.002 {
+            target_outer
+        } else {
+            let e = ease_out_cubic(expand_t);
+            compact_outer + (full_outer - compact_outer) * e
         };
         let pad = if outer.x < 850. { 14. } else { 21. };
         let dim = outer - Vec2::splat(pad * 2.);
@@ -261,6 +320,13 @@ impl Editor {
             });
         if self.save_menu_open {
             self.show_save_popover(ctx, p, shelf);
+        } else {
+            reset_entrance(ctx, Id::new("paper_save_pop_enter"));
+        }
+        if self.font_menu_open {
+            self.show_font_popover(ctx, p);
+        } else {
+            reset_entrance(ctx, Id::new("paper_font_pop_enter"));
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.back();
@@ -393,12 +459,17 @@ impl Editor {
             stage.min + Vec2::new(23., 47.),
             stage.max - Vec2::new(23., if warning { 54. } else { 33. }),
         );
+        let zoom_dur = motion_duration(ui.ctx(), 0.13);
+        let disp_zoom = ui
+            .ctx()
+            .animate_value_with_time(Id::new("paper_preview_zoom"), self.zoom, zoom_dur);
+        self.display_zoom = disp_zoom;
         if let Some((tex, _)) = &self.preview {
             let t = tex.size_vec2();
             let fit = (space.width() / t.x).min(space.height() / t.y);
-            let size = t * fit * self.zoom;
+            let size = t * fit * disp_zoom;
             let mut view = child(ui, space);
-            if self.zoom <= 1. {
+            if disp_zoom <= 1.001 && self.zoom <= 1. {
                 let r = Rect::from_center_size(space.center(), size);
                 let shadow = egui::epaint::Shadow {
                     offset: [0, 5],
@@ -504,28 +575,37 @@ impl Editor {
                 .galley(r.center() - gal.size() * 0.5, gal, p.bg_popover);
         }
     }
-    fn inspector(&mut self, ui: &mut Ui, p: &ThemePalette, shelf: &mut Shelf) {
+    fn inspector(&mut self, ui: &mut Ui, p: &ThemePalette, _shelf: &mut Shelf) {
         let is_en = self.is_en();
         let all = ui.available_rect_before_wrap();
         let tab_width = (all.width() - 12.) * 0.25;
         ui.spacing_mut().item_spacing = Vec2::new(4., 6.);
-        // Clean hairline underline navigation (no box fill or stroke on active tab; longer crisp blue indicator)
+        // Clean hairline underline navigation with a smoothly gliding blue indicator bar
+        let mut active_center_x = all.left() + tab_width * 0.5;
+        let mut active_bar_w = 38.0f32;
+        let mut active_bottom = all.top() + 32.0;
         let nav_bar = ui.horizontal(|ui| {
-            for (tab, zh, en) in [
+            for (idx, (tab, zh, en)) in [
                 (Tab::Styles, "样式", "Style"),
                 (Tab::Layout, "版式", "Layout"),
                 (Tab::Art, "装饰", "Art"),
                 (Tab::Content, "内容", "Content"),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let label = if is_en { en } else { zh };
                 let (r, a) = ui.allocate_exact_size(Vec2::new(tab_width, 32.), Sense::click());
                 let active = self.tab == tab;
+                let ink_t = ui.ctx().animate_bool_with_time(
+                    Id::new(("paper_nav_ink", idx)),
+                    active || a.hovered(),
+                    motion_duration(ui.ctx(), 0.11),
+                );
                 let text_col = if active {
-                    p.ink_primary
-                } else if a.hovered() {
-                    lerp_color(p.ink_secondary, p.ink_primary, 0.7)
+                    lerp_color(p.ink_secondary, p.ink_primary, ink_t.max(0.85))
                 } else {
-                    p.ink_secondary
+                    lerp_color(p.ink_secondary, p.ink_primary, ink_t * 0.65)
                 };
                 let galley = ui
                     .painter()
@@ -537,16 +617,15 @@ impl Editor {
                     text_col,
                 );
                 if active {
-                    let bar_w = (text_w + 14.0).clamp(32.0, r.width() - 8.0);
-                    let bar = Rect::from_center_size(
-                        Pos2::new(r.center().x, r.bottom() - 1.5),
-                        Vec2::new(bar_w, 2.4),
-                    );
-                    ui.painter().rect_filled(bar, 1.2, p.brand_accent);
+                    active_center_x = r.center().x;
+                    active_bar_w = (text_w + 14.0).clamp(32.0, r.width() - 8.0);
+                    active_bottom = r.bottom();
                 }
                 if a.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     self.tab = tab;
                     self.list = List::Home;
+                    self.font_menu_open = false;
+                    self.save_menu_open = false;
                     self.filter.clear();
                 }
             }
@@ -556,6 +635,22 @@ impl Editor {
             [Pos2::new(all.left(), nav_y), Pos2::new(all.right(), nav_y)],
             Stroke::new(crate::theme::HAIRLINE_WIDTH, p.line_hair),
         );
+        let nav_dur = motion_duration(ui.ctx(), 0.15);
+        let rel_cx = ui.ctx().animate_value_with_time(
+            Id::new("paper_nav_bar_cx"),
+            active_center_x - all.left(),
+            nav_dur,
+        );
+        let anim_bar_w = ui.ctx().animate_value_with_time(
+            Id::new("paper_nav_bar_w"),
+            active_bar_w,
+            nav_dur,
+        );
+        let bar = Rect::from_center_size(
+            Pos2::new(all.left() + rel_cx, active_bottom - 1.5),
+            Vec2::new(anim_bar_w, 2.4),
+        );
+        ui.painter().rect_filled(bar, 1.2, p.brand_accent);
         if self.list != List::Home {
             let show_alt = ui.ctx().input(|i| i.modifiers.alt);
             let sub_title = match self.list {
@@ -564,7 +659,6 @@ impl Editor {
                 List::Paper => if is_en { "Paper" } else { "纸张" },
                 List::Favorite => if is_en { "Saved Styles" } else { "收藏样式" },
                 List::Settings => if is_en { "Paper & Ink" } else { "纸墨微调" },
-                List::Fonts => if is_en { "Font" } else { "字体" },
                 List::Edges => if is_en { "Binding" } else { "装订" },
                 _ => "",
             };
@@ -725,43 +819,12 @@ impl Editor {
                                 p,
                                 edge(k),
                                 if self.d.look.edge == k {
-                                    "使用中"
+                                    if is_en { "Active" } else { "使用中" }
                                 } else {
                                     ""
                                 },
                             ) {
                                 self.d.look.edge = k.into();
-                            }
-                        }
-                    }
-                    List::Fonts => {
-                        for f in &pack().fonts {
-                            let id = f.web_family.as_ref().unwrap_or(&f.id);
-                            if row(
-                                ui,
-                                p,
-                                &f.name,
-                                if id == &self.d.look.face {
-                                    "使用中"
-                                } else {
-                                    ""
-                                },
-                            ) {
-                                self.d.look.face = id.clone();
-                            }
-                        }
-                        for (k, t) in [("serif", "系统宋体"), ("sans", "黑体")] {
-                            if row(
-                                ui,
-                                p,
-                                t,
-                                if k == self.d.look.face {
-                                    "使用中"
-                                } else {
-                                    ""
-                                },
-                            ) {
-                                self.d.look.face = k.into();
                             }
                         }
                     }
@@ -806,6 +869,9 @@ impl Editor {
                 .clicked()
             {
                 self.save_menu_open = !self.save_menu_open;
+                if self.save_menu_open {
+                    self.font_menu_open = false;
+                }
             }
 
             let w = (r.width() - 36. - 12.) * 0.5;
@@ -840,11 +906,14 @@ impl Editor {
         let anchor_bottom = (self.save_menu_trigger.top() - 8.0).max(160.0);
         let mut close_pop = false;
 
+        let enter = entrance_progress(ctx, Id::new("paper_save_pop_enter"), 0.11);
+        let y_shift = (1.0 - enter) * 5.0;
         let resp = egui::Area::new(Id::new("paper_save_popover"))
-            .order(Order::Foreground)
+            .order(Order::Tooltip)
             .pivot(Align2::LEFT_BOTTOM)
-            .fixed_pos(Pos2::new(anchor_left, anchor_bottom))
+            .fixed_pos(Pos2::new(anchor_left, anchor_bottom + y_shift))
             .show(ctx, |ui| {
+                ui.multiply_opacity(enter);
                 Frame::NONE
                     .fill(p.bg_dropdown)
                     .corner_radius(POPOVER_RADIUS)
@@ -920,9 +989,85 @@ impl Editor {
             }
         }
     }
+    fn show_font_popover(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        let is_en = self.is_en();
+        let screen = ctx.content_rect();
+        let menu_w = (self.font_menu_trigger.width().clamp(184.0, 240.0))
+            .min((screen.width() - 16.0).max(160.0));
+        let anchor_right = self
+            .font_menu_trigger
+            .right()
+            .clamp(menu_w + 8.0, (screen.right() - 8.0).max(menu_w + 8.0));
+        // Open upwards cleanly if close to the bottom of the modal, otherwise drop down cleanly
+        let open_up = self.font_menu_trigger.bottom() + 150.0 > screen.bottom();
+        let enter = entrance_progress(ctx, Id::new("paper_font_pop_enter"), 0.11);
+        let (pivot, anchor_pos) = if open_up {
+            let y = (self.font_menu_trigger.top() - 6.0).max(160.0) + (1.0 - enter) * 5.0;
+            (Align2::RIGHT_BOTTOM, Pos2::new(anchor_right, y))
+        } else {
+            let y = self.font_menu_trigger.bottom() + 6.0 - (1.0 - enter) * 5.0;
+            (Align2::RIGHT_TOP, Pos2::new(anchor_right, y))
+        };
+        let mut close_pop = false;
+
+        let resp = egui::Area::new(Id::new("paper_font_popover"))
+            .order(Order::Tooltip)
+            .pivot(pivot)
+            .fixed_pos(anchor_pos)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(enter);
+                Frame::NONE
+                    .fill(p.bg_dropdown)
+                    .corner_radius(POPOVER_RADIUS)
+                    .stroke(Stroke::new(1.0, p.dropdown_border))
+                    .shadow(p.popover_shadow)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(menu_w - 16.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                        for f in &pack().fonts {
+                            let id = f.web_family.as_ref().unwrap_or(&f.id);
+                            if menu_row_option(ui, p, None, &f.name, id == &self.d.look.face) {
+                                self.d.look.face = id.clone();
+                                close_pop = true;
+                            }
+                        }
+                        for (k, zh, en) in [
+                            ("serif", "系统宋体", "System Serif"),
+                            ("sans", "黑体", "Sans-serif"),
+                        ] {
+                            let lbl = if is_en { en } else { zh };
+                            if menu_row_option(ui, p, None, lbl, k == self.d.look.face) {
+                                self.d.look.face = k.into();
+                                close_pop = true;
+                            }
+                        }
+                    });
+            });
+
+        if close_pop {
+            self.font_menu_open = false;
+        } else if ctx.input(|i| i.pointer.any_pressed()) {
+            let ptr = ctx.input(|i| i.pointer.interact_pos()).unwrap_or(Pos2::ZERO);
+            if !resp.response.rect.contains(ptr) && !self.font_menu_trigger.contains(ptr) {
+                self.font_menu_open = false;
+            }
+        }
+    }
     fn styles(&mut self, ui: &mut Ui, p: &ThemePalette) {
+        let is_en = self.is_en();
         let data = pack();
-        if row(ui, p, "精选样式", &format!("全部 {}", data.styles.len())) {
+        let all_styles_lbl = if is_en {
+            format!("All {}", data.styles.len())
+        } else {
+            format!("全部 {}", data.styles.len())
+        };
+        if row(
+            ui,
+            p,
+            if is_en { "Featured" } else { "精选样式" },
+            &all_styles_lbl,
+        ) {
             self.list = List::Styles;
         }
         self.grid(ui, p, "featured");
@@ -930,8 +1075,8 @@ impl Editor {
             .palettes
             .iter()
             .find(|v| Some(&v.id) == self.d.look.palette.as_ref())
-            .map_or("自定义", |v| v.name.as_str());
-        if row(ui, p, "配色", title) {
+            .map_or(if is_en { "Custom" } else { "自定义" }, |v| v.name.as_str());
+        if row(ui, p, if is_en { "Palette" } else { "配色" }, title) {
             self.list = List::Palette;
         }
         ui.horizontal(|ui| {
@@ -952,20 +1097,31 @@ impl Editor {
             .iter()
             .find(|t| t.id == self.d.look.paper)
             .map_or("", |t| t.name.as_str());
-        if row(ui, p, "纸张", paper) {
+        if row(ui, p, if is_en { "Paper" } else { "纸张" }, paper) {
             self.list = List::Paper;
         }
         let font = match self.d.look.face.as_str() {
-            "serif" => "系统宋体",
-            "sans" => "黑体",
+            "serif" => if is_en { "System Serif" } else { "系统宋体" },
+            "sans" => if is_en { "Sans-serif" } else { "黑体" },
             k => data
                 .fonts
                 .iter()
                 .find(|f| f.web_family.as_deref() == Some(k))
-                .map_or("宋体", |f| f.name.as_str()),
+                .map_or(if is_en { "Serif" } else { "宋体" }, |f| f.name.as_str()),
         };
-        if row(ui, p, "字体", font) {
-            self.list = List::Fonts;
+        let (font_r, font_clicked) = row_popover(
+            ui,
+            p,
+            if is_en { "Font" } else { "字体" },
+            font,
+            self.font_menu_open,
+        );
+        self.font_menu_trigger = font_r;
+        if font_clicked {
+            self.font_menu_open = !self.font_menu_open;
+            if self.font_menu_open {
+                self.save_menu_open = false;
+            }
         }
         if row(
             ui,

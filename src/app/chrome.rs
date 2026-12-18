@@ -43,17 +43,95 @@ impl TocoReaderApp {
                     max_tabs_area_w, self.tabs.len(), self.active_tab, &mut self.first_visible_tab,
                 );
                 let first = self.first_visible_tab;
+                let tab_dur = motion_duration(ui.ctx(), 0.14);
                 let mut tab_rects = Vec::with_capacity(visible);
-                for _ in 0..visible {
-                    tab_rects.push(Rect::from_min_max(
+                let mut anim_rects = Vec::with_capacity(visible);
+                for slot in 0..visible {
+                    let idx = first + slot;
+                    let doc_id = self.tabs[idx].doc_id;
+                    let target_rel_x = cursor_x - tabs_left;
+                    let target_r = Rect::from_min_max(
                         Pos2::new(cursor_x, full_rect.top() + 5.0),
                         Pos2::new(cursor_x + tab_w, full_rect.bottom()),
+                    );
+                    let anim_rel_x = ui.ctx().animate_value_with_time(
+                        Id::new(("tab_rel_x", doc_id)),
+                        target_rel_x,
+                        tab_dur,
+                    );
+                    let anim_w = ui.ctx().animate_value_with_time(
+                        Id::new(("tab_w_anim", doc_id)),
+                        tab_w,
+                        tab_dur,
+                    );
+                    self.last_tab_rel_rects.insert(doc_id, (anim_rel_x, anim_w));
+                    tab_rects.push(target_r);
+                    anim_rects.push(Rect::from_min_max(
+                        Pos2::new(tabs_left + anim_rel_x, full_rect.top() + 5.0),
+                        Pos2::new(tabs_left + anim_rel_x + anim_w, full_rect.bottom()),
                     ));
                     cursor_x += tab_w + reader::TAB_GAP;
                 }
 
+                // Visual-only closing-tab ghost fold-out (silky 110ms shrink & fade behind active tab)
+                if let Some((g_rel_x, g_w, ref g_title, ref mut started_at)) = self.closing_tab_ghost
+                {
+                    let now = ui.ctx().input(|i| i.time);
+                    if crate::icon_anim::is_reduced_motion(ui.ctx()) || now <= 0.0 {
+                        self.closing_tab_ghost = None;
+                    } else {
+                        if *started_at < 0.0 {
+                            *started_at = now;
+                        }
+                        let t = ((now - *started_at).max(0.0) as f32 / 0.11).clamp(0.0, 1.0);
+                        if t >= 1.0 {
+                            self.closing_tab_ghost = None;
+                        } else {
+                            let ease = 1.0 - ease_out_cubic(t);
+                            let gw = (g_w * (0.35 + 0.65 * ease)).max(16.0);
+                            let gr = Rect::from_min_max(
+                                Pos2::new(tabs_left + g_rel_x, full_rect.top() + 6.0),
+                                Pos2::new(tabs_left + g_rel_x + gw, full_rect.bottom() - 4.0),
+                            );
+                            ui.painter().rect_filled(
+                                gr,
+                                CONTROL_RADIUS,
+                                with_alpha_factor(pal.hover_gray, ease * 0.7),
+                            );
+                            let disp = truncate_to_width(
+                                ui.painter(),
+                                g_title,
+                                &body(),
+                                (gw - 20.0).max(8.0),
+                            );
+                            ui.painter().text(
+                                Pos2::new(gr.left() + 12.0, gr.center().y),
+                                Align2::LEFT_CENTER,
+                                disp,
+                                body(),
+                                with_alpha_factor(pal.ink_secondary, ease * 0.75),
+                            );
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
+
                 if let Some(&active_rect) = tab_rects.get(self.active_tab.saturating_sub(first)) {
-                    paint_active_tab(ui.painter(), full_rect, active_rect, pal);
+                    let anim_rel_x = ui.ctx().animate_value_with_time(
+                        Id::new("active_tab_rel_x"),
+                        active_rect.left() - tabs_left,
+                        tab_dur,
+                    );
+                    let anim_w = ui.ctx().animate_value_with_time(
+                        Id::new("active_tab_w"),
+                        active_rect.width(),
+                        tab_dur,
+                    );
+                    let drawn_active = Rect::from_min_max(
+                        Pos2::new(tabs_left + anim_rel_x, active_rect.top()),
+                        Pos2::new(tabs_left + anim_rel_x + anim_w, active_rect.bottom()),
+                    );
+                    paint_active_tab(ui.painter(), full_rect, drawn_active, pal);
                 } else {
                     let by = full_rect.bottom().round() - 0.5;
                     ui.painter().line_segment(
@@ -66,14 +144,22 @@ impl TocoReaderApp {
                 }
 
                 if !tab_rects.is_empty() {
-                    for (slot, &tab_rect) in tab_rects.iter().enumerate() {
+                    for (slot, (&tab_rect, &draw_rect)) in
+                        tab_rects.iter().zip(anim_rects.iter()).enumerate()
+                    {
                         let idx = first + slot;
                         let title_font = body();
                         let tab = &self.tabs[idx];
                         let is_active = idx == self.active_tab;
+                        let enter = entrance_progress(
+                            ui.ctx(),
+                            Id::new(("tab_enter", tab.doc_id)),
+                            0.13,
+                        );
+                        let y_off = (1.0 - enter) * 2.5;
 
                         let close_rect = Rect::from_center_size(
-                            Pos2::new(tab_rect.right() - 16.0, tab_rect.center().y),
+                            Pos2::new(draw_rect.right() - 16.0, draw_rect.center().y + y_off),
                             Vec2::splat(22.0),
                         );
 
@@ -103,15 +189,15 @@ impl TocoReaderApp {
                         let hov_t = ui.ctx().animate_bool_with_time(
                             Id::new(("tab_hov_anim", tab.doc_id)),
                             hovered && !is_active,
-                            0.12,
+                            motion_duration(ui.ctx(), 0.12),
                         );
                         let p = ui.painter();
 
                         if !is_active {
                             if hov_t > 0.01 {
                                 let hover_rect = Rect::from_min_max(
-                                    Pos2::new(tab_rect.left(), tab_rect.top() + 1.0),
-                                    Pos2::new(tab_rect.right(), tab_rect.bottom() - 4.0),
+                                    Pos2::new(draw_rect.left(), draw_rect.top() + 1.0),
+                                    Pos2::new(draw_rect.right(), draw_rect.bottom() - 4.0),
                                 );
                                 p.rect_filled(
                                     hover_rect,
@@ -121,52 +207,70 @@ impl TocoReaderApp {
                             }
                             // Subtle vertical separator between two adjacent inactive tabs
                             if slot + 1 < tab_rects.len() && idx + 1 != self.active_tab {
-                                let sx = (tab_rect.right() + reader::TAB_GAP * 0.5).round() + 0.5;
+                                let sx = (draw_rect.right() + reader::TAB_GAP * 0.5).round() + 0.5;
                                 p.line_segment(
                                     [
-                                        Pos2::new(sx, tab_rect.top() + 9.0),
-                                        Pos2::new(sx, tab_rect.bottom() - 9.0),
+                                        Pos2::new(sx, draw_rect.top() + 9.0),
+                                        Pos2::new(sx, draw_rect.bottom() - 9.0),
                                     ],
                                     Stroke::new(1.0, pal.line_hair),
                                 );
                             }
                         }
 
+                        let cy = draw_rect.center().y + y_off;
                         let text_left = if tab.is_note_wall {
-                            paint_icon(p, Rect::from_center_size(
-                                Pos2::new(tab_rect.left() + 17.0, tab_rect.center().y), Vec2::splat(15.0)),
-                                Icon::NoteWall, pal.ink_secondary);
-                            tab_rect.left() + 29.0
+                            paint_icon(
+                                p,
+                                Rect::from_center_size(
+                                    Pos2::new(draw_rect.left() + 17.0, cy),
+                                    Vec2::splat(15.0),
+                                ),
+                                Icon::NoteWall,
+                                with_alpha_factor(pal.ink_secondary, enter),
+                            );
+                            draw_rect.left() + 29.0
                         } else if tab.is_recent {
-                            paint_icon(p, Rect::from_center_size(
-                                Pos2::new(tab_rect.left() + 17.0, tab_rect.center().y), Vec2::splat(15.0)),
-                                Icon::Recent, pal.ink_secondary);
-                            tab_rect.left() + 29.0
+                            paint_icon(
+                                p,
+                                Rect::from_center_size(
+                                    Pos2::new(draw_rect.left() + 17.0, cy),
+                                    Vec2::splat(15.0),
+                                ),
+                                Icon::Recent,
+                                with_alpha_factor(pal.ink_secondary, enter),
+                            );
+                            draw_rect.left() + 29.0
                         } else if tab.has_session_edits() {
                             p.circle_filled(
-                                Pos2::new(tab_rect.left() + 13.0, tab_rect.center().y),
+                                Pos2::new(draw_rect.left() + 13.0, cy),
                                 2.8,
-                                pal.accent_ink,
+                                with_alpha_factor(pal.accent_ink, enter),
                             );
-                            tab_rect.left() + 21.0
+                            draw_rect.left() + 21.0
                         } else {
-                            tab_rect.left() + 13.0
+                            draw_rect.left() + 13.0
                         };
 
                         let text_max_w = (close_rect.left() - text_left - 4.0).max(20.0);
                         let label =
                             truncate_to_width(p, tab.display_name(), &title_font, text_max_w);
-                        let ink = if is_active {
-                            pal.ink_primary
-                        } else {
-                            lerp_color(pal.ink_secondary, pal.ink_primary, hov_t * 0.75)
-                        };
+                        let active_t = ui.ctx().animate_bool_with_time(
+                            Id::new(("tab_act_ink", tab.doc_id)),
+                            is_active,
+                            motion_duration(ui.ctx(), 0.12),
+                        );
+                        let base_ink = lerp_color(
+                            lerp_color(pal.ink_secondary, pal.ink_primary, hov_t * 0.75),
+                            pal.ink_primary,
+                            active_t,
+                        );
                         p.text(
-                            Pos2::new(text_left, tab_rect.center().y),
+                            Pos2::new(text_left, cy),
                             Align2::LEFT_CENTER,
                             &label,
                             title_font.clone(),
-                            ink,
+                            with_alpha_factor(base_ink, enter),
                         );
 
                         if label != tab.display_name() {
@@ -242,8 +346,13 @@ impl TocoReaderApp {
                     self.toolbar_dropdown = None;
                 }
 
+                let anim_cursor_rel = ui.ctx().animate_value_with_time(
+                    Id::new("titlebar_plus_rel_x"),
+                    cursor_x - tabs_left,
+                    tab_dur,
+                );
                 let plus_rect = Rect::from_center_size(
-                    Pos2::new(cursor_x + 17.0, full_rect.center().y + 1.0),
+                    Pos2::new(tabs_left + anim_cursor_rel + 17.0, full_rect.center().y + 1.0),
                     Vec2::splat(28.0),
                 );
                 let plus_resp = ui
@@ -2030,6 +2139,7 @@ impl TocoReaderApp {
     pub(super) fn show_sidebar_footer_menu(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         if !self.footer_menu_open || !self.sidebar_open {
             self.footer_menu_open = false;
+            reset_entrance(ctx, Id::new("sb_footer_pop_enter"));
             return;
         }
         let t = self.tr();
@@ -2045,6 +2155,8 @@ impl TocoReaderApp {
             .clamp(menu_w + 8.0, (screen.right() - 8.0).max(menu_w + 8.0));
         // `footer_menu_trigger` sits 8px below the footer divider line -> `- 16.0` gives a clean 8px gap above it.
         let anchor_bottom = (self.footer_menu_trigger.top() - 16.0).max(180.0);
+        let enter = entrance_progress(ctx, Id::new("sb_footer_pop_enter"), 0.11);
+        let y_shift = (1.0 - enter) * 5.0;
 
         let mut close_menu = false;
         let mut do_toggle_theme = false;
@@ -2052,8 +2164,9 @@ impl TocoReaderApp {
         let resp = egui::Area::new(Id::new("tocoreader_sb_footer_popover"))
             .order(Order::Foreground)
             .pivot(Align2::RIGHT_BOTTOM)
-            .fixed_pos(Pos2::new(anchor_right, anchor_bottom))
+            .fixed_pos(Pos2::new(anchor_right, anchor_bottom + y_shift))
             .show(ctx, |ui| {
+                ui.multiply_opacity(enter);
                 Frame::NONE
                     .fill(pal.bg_dropdown)
                     .corner_radius(POPOVER_RADIUS)
@@ -2239,30 +2352,27 @@ impl TocoReaderApp {
                             (DocNavPanel::Annotations, Icon::Annotations, t.annotations),
                         ];
                         let font = body();
-                        let widths: Vec<f32> = tabs
-                            .iter()
-                            .map(|&(kind, _, label)| {
-                                if panel_kind == kind {
-                                    let tw = ui
-                                        .painter()
-                                        .layout_no_wrap(
-                                            label.to_owned(),
-                                            font.clone(),
-                                            pal.ink_primary,
-                                        )
-                                        .size()
-                                        .x;
-                                    (tw + 36.0).ceil()
-                                } else {
-                                    30.0
-                                }
-                            })
-                            .collect();
+                        let nav_dur = motion_duration(ui.ctx(), 0.14);
+                        let mut widths: Vec<(f32, f32)> = Vec::with_capacity(tabs.len());
+                        for (idx, &(kind, _, label)) in tabs.iter().enumerate() {
+                            let tw = ui
+                                .painter()
+                                .layout_no_wrap(label.to_owned(), font.clone(), pal.ink_primary)
+                                .size()
+                                .x;
+                            let exp_t = ui.ctx().animate_bool_with_time(
+                                Id::new(("doc_nav_tab_exp", idx)),
+                                panel_kind == kind,
+                                nav_dur,
+                            );
+                            let target_w = 30.0 + ((tw + 36.0).ceil() - 30.0) * ease_out_cubic(exp_t);
+                            widths.push((target_w, exp_t));
+                        }
                         let gap = 5.0;
                         let total_tabs_w: f32 =
-                            widths.iter().sum::<f32>() + gap * (tabs.len() as f32 - 1.0);
+                            widths.iter().map(|(w, _)| *w).sum::<f32>() + gap * (tabs.len() as f32 - 1.0);
                         let mut cx = (hr.center().x - total_tabs_w * 0.5).round();
-                        for (idx, ((kind, icon, label), w)) in
+                        for (idx, ((kind, icon, label), (w, exp_t))) in
                             tabs.into_iter().zip(widths.into_iter()).enumerate()
                         {
                             let active = panel_kind == kind;
@@ -2278,28 +2388,31 @@ impl TocoReaderApp {
                             let hov = ui.ctx().animate_bool_with_time(
                                 Id::new(("doc_nav_tab_hov", idx)),
                                 resp.hovered() && !active,
-                                0.10,
+                                motion_duration(ui.ctx(), 0.10),
                             );
-                            if active {
-                                ui.painter()
-                                    .rect_filled(br, CONTROL_RADIUS, pal.active_gray);
-                            } else if hov > 0.01 {
+                            if exp_t > 0.01 {
+                                ui.painter().rect_filled(
+                                    br,
+                                    CONTROL_RADIUS,
+                                    with_alpha_factor(pal.active_gray, exp_t),
+                                );
+                            }
+                            if !active && hov > 0.01 {
                                 ui.painter().rect_filled(
                                     br,
                                     CONTROL_RADIUS,
                                     with_alpha_factor(pal.hover_gray, hov),
                                 );
                             }
-                            let ink = if active {
-                                pal.ink_primary
-                            } else {
-                                lerp_color(pal.ink_secondary, pal.ink_primary, hov)
-                            };
-                            let ic = if active {
-                                Pos2::new(br.left() + 15.0, br.center().y)
-                            } else {
-                                br.center()
-                            };
+                            let ink = lerp_color(
+                                lerp_color(pal.ink_secondary, pal.ink_primary, hov),
+                                pal.ink_primary,
+                                exp_t,
+                            );
+                            let ic = Pos2::new(
+                                br.center().x + (br.left() + 15.0 - br.center().x) * ease_out_cubic(exp_t),
+                                br.center().y,
+                            );
                             paint_icon_animated(
                                 ui.painter(),
                                 Rect::from_center_size(ic, Vec2::splat(15.5)),
@@ -2313,13 +2426,14 @@ impl TocoReaderApp {
                                 },
                                 ink,
                             );
-                            if active {
+                            if exp_t > 0.15 {
+                                let text_alpha = ((exp_t - 0.15) / 0.85).clamp(0.0, 1.0);
                                 ui.painter().text(
                                     Pos2::new(br.left() + 29.0, br.center().y),
                                     Align2::LEFT_CENTER,
                                     label,
                                     font.clone(),
-                                    ink,
+                                    with_alpha_factor(ink, text_alpha),
                                 );
                             }
                             if resp.clicked() {

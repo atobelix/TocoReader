@@ -363,7 +363,6 @@ impl TocoReaderApp {
         let context = ui.ctx().clone();
         let ctx = &context;
         let lang = self.lang();
-        let t = strings(lang);
         let is_en = lang == ResolvedLang::EnUs;
         let now = ctx.input(|i| i.time);
         let all_entries = self.collect_cross_doc_notes(now);
@@ -547,16 +546,18 @@ impl TocoReaderApp {
                         }
 
                         if self.note_wall_filter_open {
+                            let enter = entrance_progress(ctx, Id::new("nw_filter_pop_enter"), 0.11);
                             let pop_w = 276.0f32.min((ctx.content_rect().width() - 24.0).max(200.0));
                             let pop_pos = Pos2::new(
                                 (filter_btn_rect.right() - pop_w)
                                     .clamp(10.0, (ctx.content_rect().right() - pop_w - 10.0).max(10.0)),
-                                filter_btn_rect.bottom() + 6.0,
+                                filter_btn_rect.bottom() + 6.0 - (1.0 - enter) * 4.0,
                             );
                             let pop_resp = egui::Area::new(Id::new("note_wall_filter_popover"))
                                 .order(Order::Foreground)
                                 .fixed_pos(pop_pos)
                                 .show(ctx, |ui| {
+                                    ui.multiply_opacity(enter);
                                     Frame::NONE
                                         .fill(pal.bg_dropdown)
                                         .corner_radius(POPOVER_RADIUS)
@@ -691,6 +692,8 @@ impl TocoReaderApp {
                                     self.note_wall_filter_open = false;
                                 }
                             }
+                        } else {
+                            reset_entrance(ctx, Id::new("nw_filter_pop_enter"));
                         }
 
                         // 3) Pure neutral grayscale wall stage following the app theme (zero warm/yellow cast)

@@ -696,6 +696,8 @@ struct DocTab {
     fit_mode: FitMode,
     fit_viewport: Vec2,
     zoom: f32,
+    smooth_zoom_target: Option<f32>,
+    smooth_zoom_cursor: Option<Pos2>,
     layout_mode: PageLayoutMode,
     crop_margins: bool,
     rotation_quarters: u8,
@@ -798,6 +800,8 @@ impl DocTab {
             fit_mode,
             fit_viewport: Vec2::ZERO,
             zoom,
+            smooth_zoom_target: None,
+            smooth_zoom_cursor: None,
             layout_mode: settings.default_layout,
             crop_margins: false,
             rotation_quarters: 0,
@@ -1063,6 +1067,44 @@ impl DocTab {
             FitMode::Custom => self.zoom,
         };
         self.zoom = next.clamp(MIN_ZOOM, MAX_ZOOM);
+        self.smooth_zoom_target = None;
+        self.smooth_zoom_cursor = None;
+    }
+
+    /// Initiate a restrained, silky zoom glide toward `target_zoom` (snaps instantly when Reduce Motion is on).
+    fn zoom_smooth_to(&mut self, target_zoom: f32, cursor_screen_pos: Option<Pos2>, reduced_motion: bool) {
+        let clamped = target_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        if reduced_motion {
+            self.smooth_zoom_target = None;
+            self.smooth_zoom_cursor = None;
+            self.zoom_around_point(clamped, cursor_screen_pos);
+        } else {
+            self.fit_mode = FitMode::Custom;
+            self.smooth_zoom_target = Some(clamped);
+            self.smooth_zoom_cursor = cursor_screen_pos;
+        }
+    }
+
+    /// Advance smooth zoom interpolation by one frame; returns true while animating.
+    fn tick_smooth_zoom(&mut self, dt: f32, now_time: f64, reduced_motion: bool) -> bool {
+        let Some(target) = self.smooth_zoom_target else {
+            return false;
+        };
+        let cursor = self.smooth_zoom_cursor;
+        let diff = target - self.zoom;
+        if reduced_motion || diff.abs() < 0.002 || dt <= 0.0 {
+            self.smooth_zoom_target = None;
+            self.smooth_zoom_cursor = None;
+            self.zoom_around_point(target, cursor);
+            self.last_zoom_activity_time = now_time;
+            return false;
+        }
+        // Restrained critically-damped exponential glide (~135ms settling)
+        let alpha = 1.0 - (-dt.min(0.05) * 20.0).exp();
+        let next = self.zoom + diff * alpha.clamp(0.12, 0.85);
+        self.zoom_around_point(next, cursor);
+        self.last_zoom_activity_time = now_time;
+        true
     }
 
     /// True sub-pixel cursor-anchored zoom (15% .. 2000%).
@@ -1412,6 +1454,10 @@ pub struct TocoReaderApp {
     ipc_rx: Option<Receiver<Vec<PathBuf>>>,
     /// Recently closed file paths for `Ctrl+Shift+T` restore.
     closed_tabs_history: Vec<PathBuf>,
+    /// Visual-only ghost for the most recently closed tab `(rel_x, width, title, started_at)` for a silky 110ms fold-out.
+    closing_tab_ghost: Option<(f32, f32, String, f64)>,
+    /// Last rendered `(rel_x, width)` per `doc_id` inside the top tab strip.
+    last_tab_rel_rects: HashMap<u64, (f32, f32)>,
     /// Optional same-window right split comparison pane.
     split_pane: Option<SplitPaneState>,
     /// Encrypted PDF password unlock dialog (for opening or merging encrypted PDFs).
@@ -1605,6 +1651,8 @@ impl TocoReaderApp {
             requested_recent_covers: HashSet::new(),
             ipc_rx,
             closed_tabs_history: Vec::new(),
+            closing_tab_ghost: None,
+            last_tab_rel_rects: HashMap::new(),
             split_pane: None,
             password_prompt: None,
             pending_delete_pages: None,
@@ -3134,6 +3182,11 @@ impl TocoReaderApp {
             self.tabs[index].discard_session_edits();
         }
         let doc_id = self.tabs[index].doc_id;
+        if let Some(&(rx, rw)) = self.last_tab_rel_rects.get(&doc_id) {
+            let ghost_title = self.tabs[index].display_name().to_owned();
+            self.closing_tab_ghost = Some((rx, rw, ghost_title, -1.0));
+        }
+        self.last_tab_rel_rects.remove(&doc_id);
         self.engine.send(EngineCommand::CloseDoc { doc_id });
         self.tabs.remove(index);
         if let Some(sp) = &mut self.split_pane {
@@ -4049,6 +4102,7 @@ impl TocoReaderApp {
             let msg = self.tr().toast_copied;
             self.show_toast(ctx, msg);
         }
+        let reduced_motion = self.settings.reduce_motion;
         if let Some(tab) = self.current_tab_mut() {
             if do_copy && !copy_from_split && let Some(sel) = &tab.selection {
                 let raw_text = sel.full_text();
@@ -4082,17 +4136,17 @@ impl TocoReaderApp {
                 saved_toast = true;
             }
             if zoom_in {
-                let target = tab.zoom * 1.25;
-                tab.zoom_around_point(target, None);
+                let base = tab.smooth_zoom_target.unwrap_or(tab.zoom);
+                tab.zoom_smooth_to(base * 1.25, None, reduced_motion);
                 tab.last_zoom_activity_time = now_time;
             }
             if zoom_out {
-                let target = tab.zoom / 1.25;
-                tab.zoom_around_point(target, None);
+                let base = tab.smooth_zoom_target.unwrap_or(tab.zoom);
+                tab.zoom_smooth_to(base / 1.25, None, reduced_motion);
                 tab.last_zoom_activity_time = now_time;
             }
             if fit_100 {
-                tab.zoom_around_point(1.0, None);
+                tab.zoom_smooth_to(1.0, None, reduced_motion);
                 tab.last_zoom_activity_time = now_time;
             }
             if del_anno {
@@ -4156,14 +4210,15 @@ impl TocoReaderApp {
                 let accel = 1.0 + self.wheel_zoom_streak * 0.48;
                 let step_exp = raw_ctrl_wheel * 0.22 * accel;
                 let factor = step_exp.exp().clamp(0.45, 2.4);
+                let reduced_motion = self.settings.reduce_motion;
                 if over_split && let Some(sp) = self.split_pane.as_mut() {
                     let new_zoom = sp.zoom * factor;
                     sp.zoom_around_point(new_zoom, pointer_pos, now_time);
                 } else if let Some(tab) = self.current_tab_mut()
                     && tab.meta.is_some()
                 {
-                    let new_zoom = tab.zoom * factor;
-                    tab.zoom_around_point(new_zoom, pointer_pos);
+                    let base = tab.smooth_zoom_target.unwrap_or(tab.zoom);
+                    tab.zoom_smooth_to(base * factor, pointer_pos, reduced_motion);
                     tab.last_zoom_activity_time = now_time;
                 }
             } else if (pinch_zoom - 1.0).abs() > 0.001 {

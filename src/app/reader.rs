@@ -952,6 +952,7 @@ impl TocoReaderApp {
 
         // 2) Page navigation (< 1 / 11 >) with dedicated tabular-numeral font for zero jitter
         {
+            let reduced_motion = self.settings.reduce_motion;
             let Some(tab) = self.current_tab_mut() else {
                 return;
             };
@@ -997,11 +998,12 @@ impl TocoReaderApp {
             }
             subtle_v_sep(ui, pal);
 
-            // 3) Zoom (- 180% +) with tabular-numeral font
+            // 3) Zoom (- 180% +) with tabular-numeral font & smooth glide
             if m.button(ui, pal, Icon::ZoomOut, false, tab.zoom > MIN_ZOOM, t.zoom_out)
                 .clicked()
             {
-                tab.zoom_around_point(tab.zoom / 1.25, None);
+                let base = tab.smooth_zoom_target.unwrap_or(tab.zoom);
+                tab.zoom_smooth_to(base / 1.25, None, reduced_motion);
             }
             let zoom = control(
                 ui,
@@ -1018,12 +1020,13 @@ impl TocoReaderApp {
                 pal.ink_primary,
             );
             if zoom.clicked() {
-                tab.zoom_around_point(1.0, None);
+                tab.zoom_smooth_to(1.0, None, reduced_motion);
             }
             if m.button(ui, pal, Icon::ZoomIn, false, tab.zoom < MAX_ZOOM, t.zoom_in)
                 .clicked()
             {
-                tab.zoom_around_point(tab.zoom * 1.25, None);
+                let base = tab.smooth_zoom_target.unwrap_or(tab.zoom);
+                tab.zoom_smooth_to(base * 1.25, None, reduced_motion);
             }
         }
         subtle_v_sep(ui, pal);

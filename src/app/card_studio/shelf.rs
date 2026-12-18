@@ -226,12 +226,74 @@ impl TocoReaderApp {
         let en = self.lang() == ResolvedLang::EnUs;
         let shelf = &mut self.studio.shelf;
         ui.spacing_mut().item_spacing.x = 3.;
-        for (section, label) in [
+        let items = [
             (Section::Notes, if en { "Notes" } else { "全部便签" }),
             (Section::Cards, if en { "Cards" } else { "收藏卡片" }),
             (Section::Styles, if en { "Styles" } else { "收藏样式" }),
-        ] {
-            if tab_button(ui, pal, label, section == shelf.section).clicked() {
+        ];
+        // Pre-measure section rects so a single restrained sliding pill glides smoothly between tabs
+        let row_origin = ui.cursor().min;
+        let mut rects = [Rect::NOTHING; 3];
+        let mut resps = Vec::with_capacity(3);
+        let mut active_idx = 0usize;
+        for (i, &(section, label)) in items.iter().enumerate() {
+            let tw = ui
+                .painter()
+                .layout_no_wrap(label.into(), caption(), pal.ink_primary)
+                .size()
+                .x;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw + 20., 28.), Sense::click());
+            rects[i] = rect;
+            if section == shelf.section {
+                active_idx = i;
+            }
+            resps.push(resp);
+        }
+        let dur = motion_duration(ui.ctx(), 0.14);
+        let target_r = rects[active_idx];
+        let anim_x = ui.ctx().animate_value_with_time(
+            Id::new("shelf_tab_pill_x"),
+            target_r.left() - row_origin.x,
+            dur,
+        );
+        let anim_w = ui.ctx().animate_value_with_time(
+            Id::new("shelf_tab_pill_w"),
+            target_r.width(),
+            dur,
+        );
+        let pill_r = Rect::from_min_size(
+            Pos2::new(row_origin.x + anim_x, target_r.top()),
+            Vec2::new(anim_w, target_r.height()),
+        );
+        ui.painter().rect_filled(pill_r, CONTROL_RADIUS, pal.active_gray);
+        for (i, ((section, label), resp)) in items.into_iter().zip(resps.into_iter()).enumerate() {
+            let rect = rects[i];
+            let selected = section == shelf.section;
+            let hov = ui.ctx().animate_bool_with_time(
+                Id::new(("shelf_tab_hov", i)),
+                resp.hovered() && !selected,
+                motion_duration(ui.ctx(), 0.10),
+            );
+            if !selected && hov > 0.01 {
+                ui.painter().rect_filled(
+                    rect,
+                    CONTROL_RADIUS,
+                    with_alpha_factor(pal.hover_gray, hov),
+                );
+            }
+            let ink = if selected {
+                pal.ink_primary
+            } else {
+                lerp_color(pal.ink_secondary, pal.ink_primary, hov * 0.7)
+            };
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                caption(),
+                ink,
+            );
+            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 shelf.section = section;
                 shelf.invalidate();
             }

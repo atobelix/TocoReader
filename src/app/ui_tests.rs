@@ -1986,6 +1986,22 @@ fn native_paper_studio_navigation_and_controls() {
     assert!(label(&styles_out, "经典导出").is_none());
     click_text("精选样式", &mut app);
     click_text("返回", &mut app);
+    // Test Font popover and bottom-left Collections popover at standard desktop size (so Font row isn't scrolled below fold)
+    let desktop = Vec2::new(1120., 760.);
+    let out_d = settle(&ctx, &mut app, desktop);
+    let font_lbl = label(&out_d, "字体").expect("Font row visible");
+    click(&ctx, &mut app, desktop, font_lbl.center().x, font_lbl.center().y);
+    let font_pop = settle(&ctx, &mut app, desktop);
+    assert!(label(&font_pop, "系统宋体").is_some());
+    assert!(label(&font_pop, "黑体").is_some());
+    assert!(
+        label(&font_pop, "精选样式").is_some(),
+        "styles list stays visible behind font popover"
+    );
+    let sans_lbl = label(&font_pop, "黑体").expect("Sans option");
+    click(&ctx, &mut app, desktop, sans_lbl.center().x, sans_lbl.center().y);
+    let after_font = settle(&ctx, &mut app, desktop);
+    assert!(label(&after_font, "系统宋体").is_none(), "font popover closes after selecting");
     click_text("内容", &mut app);
     let out = settle(&ctx, &mut app, size);
     assert!(label(&out, "保存 PNG").is_some());

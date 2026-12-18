@@ -35,6 +35,14 @@ impl TocoReaderApp {
                 }
             }
 
+            let (dt, now_time) = ui.ctx().input(|i| (i.stable_dt, i.time));
+            let reduced_motion = self.settings.reduce_motion;
+            if let Some(tab) = self.current_tab_mut()
+                && tab.tick_smooth_zoom(dt, now_time, reduced_motion)
+            {
+                ui.ctx().request_repaint();
+            }
+
             if is_new_tab {
                 self.show_welcome_state(ui, pal);
                 return;

@@ -193,7 +193,6 @@ enum List {
     Paper,
     Favorite,
     Settings,
-    Fonts,
     Edges,
 }
 
@@ -340,6 +339,7 @@ struct Editor {
     list: List,
     filter: String,
     zoom: f32,
+    display_zoom: f32,
     expanded: bool,
     preview: Option<(TextureHandle, Bitmap)>,
     id: u64,
@@ -356,6 +356,8 @@ struct Editor {
     favorites: Vec<(String, Look)>,
     save_menu_open: bool,
     save_menu_trigger: Rect,
+    font_menu_open: bool,
+    font_menu_trigger: Rect,
     wall: bool,
     close: bool,
     wrong: bool,
@@ -373,6 +375,7 @@ impl Editor {
             list: List::Home,
             filter: String::new(),
             zoom: 1.,
+            display_zoom: 1.,
             expanded: false,
             undo: Vec::new(),
             preview: None,
@@ -391,6 +394,8 @@ impl Editor {
             favorites: Vec::new(),
             save_menu_open: false,
             save_menu_trigger: Rect::NOTHING,
+            font_menu_open: false,
+            font_menu_trigger: Rect::NOTHING,
             wall: false,
             close: false,
             wrong: false,
@@ -481,7 +486,9 @@ impl Editor {
     }
 
     fn back(&mut self) {
-        if self.save_menu_open {
+        if self.font_menu_open {
+            self.font_menu_open = false;
+        } else if self.save_menu_open {
             self.save_menu_open = false;
         } else if self.expanded {
             self.expanded = false

@@ -474,6 +474,37 @@ pub(super) fn paint_tapered_divider(
     painter.add(egui::Shape::mesh(mesh));
 }
 
+pub(super) fn motion_duration(ctx: &egui::Context, secs: f32) -> f32 {
+    if crate::icon_anim::is_reduced_motion(ctx) {
+        0.0
+    } else {
+        secs
+    }
+}
+
+/// Restrained one-shot entrance progress `[0.0 ..= 1.0]` for popovers and newly opened items.
+/// Returns `1.0` immediately when `reduce_motion` is enabled or in static single-frame tests.
+pub(super) fn entrance_progress(ctx: &egui::Context, id: Id, duration_secs: f32) -> f32 {
+    if crate::icon_anim::is_reduced_motion(ctx) || duration_secs <= 0.0 {
+        return 1.0;
+    }
+    let now = ctx.input(|i| i.time);
+    if now <= 0.0 {
+        return 1.0;
+    }
+    let start: f64 = ctx.data_mut(|d| *d.get_temp_mut_or(id, now));
+    let elapsed = (now - start).max(0.0) as f32;
+    let t = (elapsed / duration_secs).clamp(0.0, 1.0);
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    ease_out_cubic(t)
+}
+
+pub(super) fn reset_entrance(ctx: &egui::Context, id: Id) {
+    ctx.data_mut(|d| d.remove::<f64>(id));
+}
+
 pub(super) fn strip_shortcut_when_no_alt(ctx: &egui::Context, tip: &str) -> String {
     crate::icons::strip_shortcut_when_no_alt(ctx, tip)
 }
