@@ -2056,4 +2056,12 @@ fn help_modal_footer_menu_and_alt_shortcut_hiding() {
         crate::icons::strip_shortcut_when_no_alt(&ctx, "返回上一级 · Esc"),
         "返回上一级"
     );
+
+    // 4) In-app updater strips web-only download table and keeps actual changelog notes
+    let raw_body = "### 更新内容\n- **纸墨摘录卡片**：支持 `pack.bin` 按需加载\n\n<!-- DOWNLOAD_GUIDE -->\n### 📥 我该下载哪个文件？\n| a | b |\n| :--- | :--- |\n| Win | setup.exe |\n<!-- END_DOWNLOAD_GUIDE -->\n**Full Changelog**: https://example.com";
+    let filtered = update_ui::extract_in_app_release_notes(raw_body);
+    assert!(filtered.contains("更新内容"));
+    assert!(filtered.contains("纸墨摘录卡片"));
+    assert!(!filtered.contains("我该下载哪个文件"));
+    assert!(!filtered.contains("Full Changelog"));
 }

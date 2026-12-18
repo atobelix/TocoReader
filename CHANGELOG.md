@@ -4,10 +4,11 @@ All notable changes to **TocoReader** are documented in this file.
 
 ## [0.1.1] - 2026-12-18
 
-### Highlights
-- **Native Rust Excerpt Card Studio (External Lazy `pack.bin`)**: Full paper & ink card studio with monochrome TocoReader mark styles (Icon + Text / Icon Only / Text Only), stroked top navigation bar, concentric capsule export buttons, cross-platform serif font probing, and full EN/ZH UI — now loaded lazily from external `assets/card-studio/pack.bin` via OS mmap so `TocoReader.exe` stays ~15 MB.
-- **Streamlined Sidebar, Note Wall & Help Modal**: Clean vertical primary sidebar navigation (Open File / Recent tab / Note Wall tab), 3-action library toolbar, direct Settings footer + expandable popover (Theme / Check Updates / Help & Feedback / Shortcuts), top-bar update badge left of Pin, cleaner Note Wall with collapsible Filter popover, and Alt-only keyboard shortcut hints.
-- **Security & Data Integrity Hardening**: Fail-closed SHA-256 verification and GitHub HTTPS host allowlist for auto-updates; authenticated per-user single-instance IPC (random token / 0600 Unix socket, UNC rejection); OS keyring-backed password storage on macOS/Linux (never plaintext hex); OS CSPRNG IVs in `pdf_crypto`; atomic sidecar saves; LRU reading history (200 docs); offline/unmounted library paths preserved safely.
+### 更新内容 / What's New
+- **全新原生纸墨摘录卡片工作室**：支持质感纸纹、横/竖排混排与多页长卡导出；新增单色 TocoReader 标记（图文 / 仅图标 / 仅文字）、同心胶囊操作按钮与中英双语界面；素材包外置按需映射加载，主程序体积减半。
+- **更清爽的侧边栏与便签墙**：纵向主导航（打开文件 / 最近打开独立标签页 / 便签墙标签页）、精简三键快捷栏、底部直达「设置」+ 右对齐展开菜单（主题切换 / 检查更新 / 帮助与反馈），新版本提示移至顶部置顶按钮左侧；便签墙筛选收进独立筛选弹窗；全软件快捷键改为按住 `Alt` 时显示。
+- **更新弹窗与单实例体验优化**：支持轻量 Markdown 更新日志排版（粗体、斜体、行内代码、引用、表格）并自动隐藏网页下载表；重复点击快捷方式直接唤起已有窗口；精简就绪提示去除冗余校验措辞。
+- **安全性与数据稳定性加固**：自动更新强制校验官方来源与完整性；批注采用原子写入防止断电损坏；离线/未挂载的资料库文件不再被静默移除；修复跨平台密钥环存储与密码学随机 IV。
 
 ## [0.1.0] - 2026-12-17
 

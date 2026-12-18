@@ -2943,19 +2943,23 @@ impl TocoReaderApp {
     }
 
     fn poll_ipc_and_hot_reload(&mut self, ctx: &egui::Context) {
-        // 1) Single-instance IPC: open files forwarded by another double-click in Explorer
+        // 1) Single-instance IPC: open files forwarded by another double-click in Explorer,
+        //    or simply bring the existing window to front when user re-clicks the app shortcut!
         let mut incoming: Vec<PathBuf> = Vec::new();
+        let mut received_ipc = false;
         if let Some(rx) = &self.ipc_rx {
             while let Ok(paths) = rx.try_recv() {
+                received_ipc = true;
                 incoming.extend(paths);
             }
         }
-        if !incoming.is_empty() {
+        if received_ipc {
             for p in incoming {
                 if p.exists() {
                     self.open_file_path(p);
                 }
             }
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
         }

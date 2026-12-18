@@ -227,34 +227,48 @@ jobs:
     needs: [build-windows, build-macos, build-linux]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS
+      - name: Generate SHA256SUMS and Release Notes
         run: |
           cd release-assets
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          cd ..
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          python3 - "$VER" <<'PY' > release-notes.md
+          import pathlib, re, sys
+          ver = sys.argv[1]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.S | re.M)
+          notes = m.group(1).strip() if m else "Bug fixes and performance improvements."
+          print(notes)
+          print()
+          print("<!-- DOWNLOAD_GUIDE -->")
+          print("### 📥 我该下载哪个文件？ / Which file should I download?")
+          print()
+          print("| 你的设备 / Your Device | 推荐下载 / Recommended Download | 说明 / Notes |")
+          print("| :--- | :--- | :--- |")
+          print("| **Windows 电脑（推荐）** | `...-windows-x64-setup.exe` | 标准安装向导，支持双击自动关联 `.pdf` 与软件内自动更新 |")
+          print("| **Windows 免安装便携版** | `...-windows-x64-portable.zip` | 解压即用（保留目录内 `assets` 文件夹即可） |")
+          print("| **Mac（M1 / M2 / M3 / M4 芯片）** | `...-macos-arm64.dmg` | 2020 年底及之后的绝大多数 Mac（Apple Silicon） |")
+          print("| **Mac（Intel 芯片）** | `...-macos-x64.dmg` | 较早期 Intel 处理器 Mac |")
+          print("| **Linux（Ubuntu / Debian / Mint）** | `...-linux-x64.deb` | 双击或 `sudo apt install ./TocoReader-*.deb` 安装 |")
+          print("| **Linux 通用压缩包** | `...-linux-x64.tar.gz` | 适用于 Arch / Fedora 等其他发行版 |")
+          print()
+          print("> 校验文件：`SHA256SUMS.txt` 用于自动更新与手动核验安装包完整性。")
+          print("<!-- END_DOWNLOAD_GUIDE -->")
+          PY
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           name: TocoReader ${{ github.event.inputs.tag || github.ref_name }}
-          generate_release_notes: true
-          body: |
-            ### 📥 我该下载哪个文件？ / Which file should I download?
-
-            | 你的设备 / Your Device | 推荐下载 / Recommended Download | 说明 / Notes |
-            | :--- | :--- | :--- |
-            | **Windows 电脑（推荐）** | `...-windows-x64-setup.exe` | 标准安装向导，支持双击自动关联 `.pdf` 与软件内自动更新 / Standard installer |
-            | **Windows 免安装便携版** | `...-windows-x64-portable.zip` | 解压即用（保留目录内 `assets` 文件夹即可） / Unzip and run |
-            | **Mac（M1 / M2 / M3 / M4 芯片）** | `...-macos-arm64.dmg` | 2020 年底及之后的绝大多数 Mac（Apple Silicon） |
-            | **Mac（Intel 芯片）** | `...-macos-x64.dmg` | 较早期 Intel 处理器 Mac |
-            | **Linux（Ubuntu / Debian / Mint）** | `...-linux-x64.deb` | 双击或 `sudo apt install ./TocoReader-*.deb` 安装 |
-            | **Linux 通用压缩包** | `...-linux-x64.tar.gz` | 适用于 Arch / Fedora 等其他发行版 |
-
-            > 校验文件：`SHA256SUMS.txt` 用于自动更新与手动核验安装包完整性。
+          body_path: release-notes.md
           files: release-assets/*

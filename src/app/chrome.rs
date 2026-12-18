@@ -2025,8 +2025,8 @@ impl TocoReaderApp {
         }
     }
 
-    /// Clean upward popover anchored above the bottom-left sidebar footer chevron:
-    /// Theme toggle, Check for Updates, Help & Feedback, and Keyboard Shortcuts (no Open File / Reopen Tab).
+    /// Clean upward popover anchored right-aligned directly above the bottom-left footer chevron
+    /// with a crisp 8px gap above the footer divider line (never touching or overhanging).
     pub(super) fn show_sidebar_footer_menu(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         if !self.footer_menu_open || !self.sidebar_open {
             self.footer_menu_open = false;
@@ -2035,20 +2035,24 @@ impl TocoReaderApp {
         let t = self.tr();
         let is_en = self.lang() == ResolvedLang::EnUs;
         let screen = ctx.content_rect();
-        let menu_w = if is_en { 244.0 } else { 216.0 };
-        let approx_h = 156.0;
-        let anchor_top = (self.footer_menu_trigger.top() - 8.0 - approx_h).max(12.0);
-        let pos = Pos2::new(
-            10.0f32.clamp(8.0, (screen.right() - menu_w - 8.0).max(8.0)),
-            anchor_top,
-        );
+        let min_w = if is_en { 216.0 } else { 188.0 };
+        let max_w = if is_en { 244.0 } else { 228.0 };
+        let avail_sb_w = self.footer_menu_trigger.right() - 8.0;
+        let menu_w = avail_sb_w.clamp(min_w, max_w).min((screen.width() - 16.0).max(160.0));
+        let anchor_right = self
+            .footer_menu_trigger
+            .right()
+            .clamp(menu_w + 8.0, (screen.right() - 8.0).max(menu_w + 8.0));
+        // `footer_menu_trigger` sits 8px below the footer divider line -> `- 16.0` gives a clean 8px gap above it.
+        let anchor_bottom = (self.footer_menu_trigger.top() - 16.0).max(180.0);
 
         let mut close_menu = false;
         let mut do_toggle_theme = false;
         let mut do_check_updates = false;
         let resp = egui::Area::new(Id::new("tocoreader_sb_footer_popover"))
             .order(Order::Foreground)
-            .fixed_pos(pos)
+            .pivot(Align2::RIGHT_BOTTOM)
+            .fixed_pos(Pos2::new(anchor_right, anchor_bottom))
             .show(ctx, |ui| {
                 Frame::NONE
                     .fill(pal.bg_dropdown)

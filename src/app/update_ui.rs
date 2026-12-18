@@ -184,7 +184,7 @@ impl TocoReaderApp {
                                         .auto_shrink([false, true])
                                         .show(ui, |ui| {
                                             ui.spacing_mut().item_spacing.y = 5.0;
-                                            let body_txt = release.body.trim();
+                                            let body_txt = extract_in_app_release_notes(&release.body);
                                             if body_txt.is_empty() {
                                                 ui.label(
                                                     RichText::new(if is_en {
@@ -196,7 +196,7 @@ impl TocoReaderApp {
                                                     .color(pal.ink_secondary),
                                                 );
                                             } else {
-                                                render_release_notes_markdown(ui, pal, body_txt);
+                                                render_release_notes_markdown(ui, pal, &body_txt);
                                             }
                                         });
                                 });
@@ -256,27 +256,22 @@ impl TocoReaderApp {
                                     p.rect_filled(fill_r, PILL_RADIUS, pal.brand_accent);
                                     ctx.request_repaint();
                                 }
-                                UpdateStatus::ReadyToInstall {
-                                    sha256_verified, ..
-                                } => {
-                                    let ready_msg = if *sha256_verified {
+                                UpdateStatus::ReadyToInstall { .. } => {
+                                    let ready_msg = if cfg!(target_os = "windows") {
                                         if is_en {
-                                            "Package downloaded and SHA-256 verified. Ready to install."
+                                            "Click Install & Restart to update."
                                         } else {
-                                            "安装包已下载并通过 SHA-256 完整性校验，可立即安装。"
+                                            "点击下方「安装并重启」即可完成更新。"
                                         }
                                     } else if is_en {
-                                        "Package downloaded and ready to install."
+                                        "Click Open Installer to update."
                                     } else {
-                                        "安装包已下载完成，可立即安装。"
-                                    };
-                                    let ok_col = if pal.dark {
-                                        Color32::from_rgb(88, 202, 138)
-                                    } else {
-                                        Color32::from_rgb(34, 148, 86)
+                                        "点击下方「打开安装包」即可完成更新。"
                                     };
                                     ui.label(
-                                        RichText::new(ready_msg).font(caption()).color(ok_col),
+                                        RichText::new(ready_msg)
+                                            .font(caption())
+                                            .color(pal.ink_secondary),
                                     );
                                 }
                                 _ => {}
@@ -554,11 +549,97 @@ fn paint_modal_pill_btn(
     }
 }
 
+/// Extract only the human-readable release notes for the in-app updater, stripping GitHub web-only
+/// download guides (`<!-- DOWNLOAD_GUIDE -->` / `### 📥 ...`) and auto-generated commit/compare tails.
+pub(super) fn extract_in_app_release_notes(raw: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut skipping_download_section = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("<!-- DOWNLOAD_GUIDE -->") {
+            skipping_download_section = true;
+            continue;
+        }
+        if trimmed.contains("<!-- END_DOWNLOAD_GUIDE -->") {
+            skipping_download_section = false;
+            continue;
+        }
+        if trimmed.starts_with('#')
+            && (trimmed.contains("我该下载哪个文件")
+                || trimmed.contains("Which file should I download")
+                || trimmed.contains("下载指南"))
+        {
+            skipping_download_section = true;
+            continue;
+        }
+        if skipping_download_section {
+            if trimmed.starts_with('#')
+                && !trimmed.contains("下载")
+                && !trimmed.contains("Download")
+            {
+                skipping_download_section = false;
+            } else {
+                continue;
+            }
+        }
+        if trimmed.starts_with("**Full Changelog**:") || trimmed.starts_with("Full Changelog:") {
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n").trim().to_owned()
+}
+
+/// Render lightweight Markdown (`#` headings, `-`/`*`/`1.` lists, `> ` quotes, `---` dividers,
+/// inline `**bold**`, `*italic*`, `` `code` ``, `[text](url)`, and simple tables) cleanly in egui.
 fn render_release_notes_markdown(ui: &mut Ui, pal: &ThemePalette, body_txt: &str) {
-    for raw in body_txt.lines() {
+    let lines: Vec<&str> = body_txt.lines().collect();
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let raw = lines[idx];
         let line = raw.trim();
         if line.is_empty() {
             ui.add_space(4.0);
+            idx += 1;
+            continue;
+        }
+        if line == "---" || line == "***" || line == "___" {
+            hairline_h(ui, pal);
+            idx += 1;
+            continue;
+        }
+        // Simple Markdown table support (renders rows cleanly instead of raw pipe symbols)
+        if line.starts_with('|') && line.ends_with('|') {
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            while idx < lines.len() {
+                let tl = lines[idx].trim();
+                if !(tl.starts_with('|') && tl.ends_with('|')) {
+                    break;
+                }
+                let cells: Vec<String> = tl
+                    .trim_matches('|')
+                    .split('|')
+                    .map(|c| c.trim().to_owned())
+                    .collect();
+                let is_sep = !cells.is_empty()
+                    && cells
+                        .iter()
+                        .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')));
+                if !is_sep {
+                    rows.push(cells);
+                }
+                idx += 1;
+            }
+            for (ri, cells) in rows.iter().enumerate() {
+                if ri == 0 && rows.len() > 1 {
+                    let hdr = cells.join("  ·  ");
+                    ui.label(inline_markdown_job(&hdr, pal, caption(), pal.ink_primary));
+                    hairline_h(ui, pal);
+                } else {
+                    let row_txt = cells.join("  —  ");
+                    ui.label(inline_markdown_job(&row_txt, pal, caption(), pal.ink_secondary));
+                }
+            }
             continue;
         }
         if let Some(h) = line
@@ -568,24 +649,204 @@ fn render_release_notes_markdown(ui: &mut Ui, pal: &ThemePalette, body_txt: &str
         {
             ui.add_space(2.0);
             ui.label(
-                RichText::new(h.trim())
+                RichText::new(strip_markdown_links(h.trim()))
                     .font(heading(13.5))
                     .color(pal.ink_primary),
             );
-        } else if let Some(item) = line
+            idx += 1;
+            continue;
+        }
+        if let Some(quote) = line.strip_prefix("> ") {
+            let mut job = egui::text::LayoutJob::default();
+            append_inline_markdown(&mut job, quote.trim(), pal, caption(), pal.ink_muted);
+            Frame::NONE
+                .inner_margin(Margin {
+                    left: 8,
+                    right: 2,
+                    top: 2,
+                    bottom: 2,
+                })
+                .show(ui, |ui| {
+                    let r = ui.label(job).rect;
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(r.left() - 6.0, r.top() + 2.0),
+                            Pos2::new(r.left() - 6.0, r.bottom() - 2.0),
+                        ],
+                        Stroke::new(2.0, pal.line_strong),
+                    );
+                });
+            idx += 1;
+            continue;
+        }
+        if let Some(item) = line
             .strip_prefix("- ")
             .or_else(|| line.strip_prefix("* "))
             .or_else(|| line.strip_prefix("• "))
         {
-            let clean = item.replace("**", "");
-            ui.label(
-                RichText::new(format!("•  {clean}"))
-                    .font(caption())
-                    .color(pal.ink_secondary),
+            let indent = raw.len().saturating_sub(raw.trim_start().len());
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                if indent >= 2 { "    ◦  " } else { "•  " },
+                0.0,
+                egui::TextFormat {
+                    font_id: caption(),
+                    color: pal.ink_muted,
+                    ..Default::default()
+                },
             );
-        } else {
-            let clean = line.replace("**", "");
-            ui.label(RichText::new(clean).font(caption()).color(pal.ink_secondary));
+            append_inline_markdown(&mut job, item.trim(), pal, caption(), pal.ink_secondary);
+            ui.label(job);
+            idx += 1;
+            continue;
         }
+        ui.label(inline_markdown_job(line, pal, caption(), pal.ink_secondary));
+        idx += 1;
+    }
+}
+
+fn strip_markdown_links(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open_b) = rest.find('[') {
+        out.push_str(&rest[..open_b]);
+        let after_b = &rest[open_b + 1..];
+        if let Some(close_b) = after_b.find("](") {
+            let label = &after_b[..close_b];
+            let after_p = &after_b[close_b + 2..];
+            if let Some(close_p) = after_p.find(')') {
+                out.push_str(label);
+                rest = &after_p[close_p + 1..];
+                continue;
+            }
+        }
+        out.push('[');
+        rest = after_b;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn inline_markdown_job(
+    text: &str,
+    pal: &ThemePalette,
+    base_font: FontId,
+    base_color: Color32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    append_inline_markdown(&mut job, text, pal, base_font, base_color);
+    job
+}
+
+fn append_inline_markdown(
+    job: &mut egui::text::LayoutJob,
+    raw: &str,
+    pal: &ThemePalette,
+    base_font: FontId,
+    base_color: Color32,
+) {
+    let text = strip_markdown_links(raw);
+    let mut rest = text.as_str();
+    let code_bg = if pal.dark {
+        Color32::from_gray(48)
+    } else {
+        pal.bg_subtle
+    };
+    while !rest.is_empty() {
+        let next_bold = rest.find("**");
+        let next_code = rest.find('`');
+        let next_em = rest.find('*').filter(|&i| next_bold != Some(i));
+
+        let next_pos = [next_bold, next_code, next_em]
+            .into_iter()
+            .flatten()
+            .min();
+        let Some(pos) = next_pos else {
+            job.append(
+                rest,
+                0.0,
+                egui::TextFormat {
+                    font_id: base_font.clone(),
+                    color: base_color,
+                    ..Default::default()
+                },
+            );
+            break;
+        };
+        if pos > 0 {
+            job.append(
+                &rest[..pos],
+                0.0,
+                egui::TextFormat {
+                    font_id: base_font.clone(),
+                    color: base_color,
+                    ..Default::default()
+                },
+            );
+            rest = &rest[pos..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("**")
+            && let Some(end) = after.find("**")
+            && end > 0
+        {
+            job.append(
+                &after[..end],
+                0.0,
+                egui::TextFormat {
+                    font_id: heading(base_font.size),
+                    color: pal.ink_primary,
+                    ..Default::default()
+                },
+            );
+            rest = &after[end + 2..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('`')
+            && let Some(end) = after.find('`')
+            && end > 0
+        {
+            job.append(
+                &format!(" {} ", &after[..end]),
+                0.0,
+                egui::TextFormat {
+                    font_id: shortcut_font(),
+                    color: pal.ink_primary,
+                    background: code_bg,
+                    ..Default::default()
+                },
+            );
+            rest = &after[end + 1..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('*')
+            && let Some(end) = after.find('*')
+            && end > 0
+        {
+            job.append(
+                &after[..end],
+                0.0,
+                egui::TextFormat {
+                    font_id: base_font.clone(),
+                    color: base_color,
+                    italics: true,
+                    ..Default::default()
+                },
+            );
+            rest = &after[end + 1..];
+            continue;
+        }
+        // Unmatched delimiter: emit one char safely
+        let ch_len = rest.chars().next().map_or(1, char::len_utf8);
+        job.append(
+            &rest[..ch_len],
+            0.0,
+            egui::TextFormat {
+                font_id: base_font.clone(),
+                color: base_color,
+                ..Default::default()
+            },
+        );
+        rest = &rest[ch_len..];
     }
 }

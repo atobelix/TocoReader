@@ -97,7 +97,6 @@ pub enum UpdateStatus {
     ReadyToInstall {
         release: UpdateRelease,
         installer_path: PathBuf,
-        sha256_verified: bool,
     },
     Error(String),
 }
@@ -128,7 +127,7 @@ enum WorkerEvent {
         downloaded: u64,
         total: u64,
     },
-    DownloadDone(Result<(PathBuf, bool), String>),
+    DownloadDone(Result<PathBuf, String>),
 }
 
 /// Non-blocking update controller polled from the UI frame loop.
@@ -265,12 +264,11 @@ impl UpdateController {
                         }
                     }
                 }
-                WorkerEvent::DownloadDone(Ok((path, verified))) => {
+                WorkerEvent::DownloadDone(Ok(path)) => {
                     if let Some(release) = self.status.release().cloned() {
                         self.status = UpdateStatus::ReadyToInstall {
                             release,
                             installer_path: path,
-                            sha256_verified: verified,
                         };
                     }
                     self.cancel_flag = None;
@@ -573,7 +571,7 @@ fn download_asset_with_progress(
     tx: &mpsc::Sender<WorkerEvent>,
     repaint: &egui::Context,
     cancel: &AtomicBool,
-) -> Result<(PathBuf, bool), String> {
+) -> Result<PathBuf, String> {
     if !is_allowed_download_url(&asset.download_url) {
         return Err("Refusing update download from untrusted host".into());
     }
@@ -662,12 +660,11 @@ fn download_asset_with_progress(
         let _ = std::fs::remove_file(&part_path);
         return Err("Downloaded file failed SHA-256 integrity verification".into());
     }
-    let verified = true;
 
     let _ = std::fs::remove_file(&final_path);
     std::fs::rename(&part_path, &final_path)
         .map_err(|e| format!("Failed to finalize downloaded installer: {e}"))?;
-    Ok((final_path, verified))
+    Ok(final_path)
 }
 
 /// Launch the downloaded installer for the current platform.
