@@ -2626,9 +2626,9 @@ fn show_about_section(
         "about_check_updates",
         if is_en { "Software Update" } else { "检查软件更新" },
         &if is_en {
-            format!("Check GitHub Releases for versions newer than v{version}")
+            format!("Current version v{version}")
         } else {
-            format!("检查 GitHub Releases 是否有高于 v{version} 的新版本")
+            format!("当前版本 v{version}")
         },
         if is_en { "Check Now" } else { "立即检查" },
     ) {
@@ -2645,9 +2645,9 @@ fn show_about_section(
             "启动时自动检查更新"
         },
         if is_en {
-            "Show a quiet update indicator beside the Pin button in the top bar when a new release arrives"
+            "Notify in the top bar when a new version is available"
         } else {
-            "有新版本时在顶部栏置顶按钮左侧显示更新提示"
+            "有新版本时在顶部栏提示"
         },
         &mut settings.auto_check_updates,
     ) {

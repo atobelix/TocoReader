@@ -157,16 +157,7 @@ fn slider(ui: &mut Ui, p: &ThemePalette, name: &str, v: &mut u16, min: u16, max:
     });
 }
 impl Editor {
-    pub(super) fn ui(&mut self, ctx: &egui::Context, theme: &ThemePalette, shelf: &mut Shelf) {
-        let theme = match self.dark {
-            Some(dark) => ThemePalette::for_theme(if dark {
-                AppTheme::Dark
-            } else {
-                AppTheme::Light
-            }),
-            None => *theme,
-        };
-        let p = &theme;
+    pub(super) fn ui(&mut self, ctx: &egui::Context, p: &ThemePalette, shelf: &mut Shelf) {
         let screen = ctx.content_rect().size();
         let outer = if self.expanded {
             screen - Vec2::splat(18.)
@@ -176,7 +167,6 @@ impl Editor {
         let pad = if outer.x < 850. { 14. } else { 21. };
         let dim = outer - Vec2::splat(pad * 2.);
         let mut undo = false;
-        let oldpage = self.page;
         let response = egui::Modal::new(Id::new("paper-studio"))
             .backdrop_color(p.modal_backdrop)
             .frame(
@@ -228,14 +218,6 @@ impl Editor {
                             } else if !self.saving {
                                 self.close = true
                             }
-                        }
-                        if icon(
-                            ui,
-                            p,
-                            if p.dark { Icon::Sun } else { Icon::Moon },
-                            if is_en { "Toggle editor theme" } else { "切换编辑器明暗" },
-                        ) {
-                            self.dark = Some(!p.dark)
                         }
                         if !self.expanded {
                             if icon(
@@ -295,7 +277,7 @@ impl Editor {
             self.expanded = false;
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S)) {
-            self.save(false)
+            self.save()
         }
         if !ctx.egui_wants_keyboard_input()
             && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Z))
@@ -321,27 +303,84 @@ impl Editor {
                 self.undo.push(before);
             }
             self.last_edit = now;
-            self.page = 0;
             self.changed(ctx);
-        } else if oldpage != self.page {
-            self.changed(ctx)
         }
     }
     fn preview_panel(&mut self, ui: &mut Ui, p: &ThemePalette) {
+        let is_en = self.is_en();
         let rect = ui.available_rect_before_wrap();
-        let stage = Rect::from_min_max(rect.min, rect.max - Vec2::new(0., 36.));
+        let stage = Rect::from_min_max(rect.min, rect.max - Vec2::new(0., 44.));
         ui.painter().rect_filled(stage, 15., p.bg_canvas);
         let top = Rect::from_min_size(
             stage.min + Vec2::splat(10.),
             Vec2::new(stage.width() - 20., 30.),
         );
         child(ui, top).horizontal(|ui| {
-            for (v, s) in [(false, "横版"), (true, "竖版")] {
-                if tab_button(ui, p, s, self.d.look.vertical == v).clicked() {
-                    self.d.look.vertical = v;
-                    self.zoom = 1.;
-                }
+            // Smooth sliding segmented pill for Horizontal / Vertical orientation
+            let seg_w = if is_en { 148.0 } else { 112.0 };
+            let (track_r, _) = ui.allocate_exact_size(Vec2::new(seg_w, 28.0), Sense::hover());
+            let half_w = (track_r.width() - 4.0) * 0.5;
+            let left_r = Rect::from_min_size(
+                track_r.min + Vec2::new(2.0, 2.0),
+                Vec2::new(half_w, track_r.height() - 4.0),
+            );
+            let right_r = Rect::from_min_size(
+                Pos2::new(left_r.right(), left_r.top()),
+                Vec2::new(half_w, left_r.height()),
+            );
+            let l_resp = ui
+                .interact(left_r, Id::new("paper_orient_h"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let r_resp = ui
+                .interact(right_r, Id::new("paper_orient_v"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if l_resp.clicked() && self.d.look.vertical {
+                self.d.look.vertical = false;
+                self.zoom = 1.;
             }
+            if r_resp.clicked() && !self.d.look.vertical {
+                self.d.look.vertical = true;
+                self.zoom = 1.;
+            }
+            let slide_t = ui.ctx().animate_bool_with_time(
+                Id::new("paper_orient_slide"),
+                self.d.look.vertical,
+                0.14,
+            );
+            let thumb_x = left_r.left() + (right_r.left() - left_r.left()) * slide_t;
+            let thumb_r = Rect::from_min_size(Pos2::new(thumb_x, left_r.top()), left_r.size());
+            let pr = ui.painter();
+            pr.rect_filled(track_r, 14.0, p.bg_input);
+            pr.rect_filled(thumb_r, 12.0, p.bg_popover);
+            pr.rect_stroke(
+                thumb_r,
+                12.0,
+                Stroke::new(crate::theme::HAIRLINE_WIDTH, p.line_hair),
+                StrokeKind::Inside,
+            );
+            pr.text(
+                left_r.center(),
+                Align2::CENTER_CENTER,
+                if is_en { "Wide" } else { "横版" },
+                caption(),
+                if !self.d.look.vertical {
+                    p.ink_primary
+                } else {
+                    p.ink_secondary
+                },
+            );
+            pr.text(
+                right_r.center(),
+                Align2::CENTER_CENTER,
+                if is_en { "Tall" } else { "竖版" },
+                caption(),
+                if self.d.look.vertical {
+                    p.ink_primary
+                } else {
+                    p.ink_secondary
+                },
+            );
+
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon(
                     ui,
@@ -351,7 +390,7 @@ impl Editor {
                     } else {
                         Icon::Fullscreen
                     },
-                    "放大查看",
+                    if is_en { "Toggle full preview" } else { "放大查看" },
                 ) {
                     self.expanded = !self.expanded;
                 }
@@ -426,36 +465,38 @@ impl Editor {
                 });
             });
         }
+        // Bottom bar aligned identically with the right column's 36px action buttons (exact vertical center!)
         let bottom = Rect::from_min_size(
-            rect.left_bottom() - Vec2::new(0., 30.),
-            Vec2::new(rect.width(), 30.),
+            rect.left_bottom() - Vec2::new(0., 36.),
+            Vec2::new(rect.width(), 36.),
         );
-        child(ui, bottom).horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.;
-            if let Some((_, b)) = &self.preview {
-                small(ui, p, &format!("{} × {} px", b.width, b.height));
-            }
-            if self.pages > 1 {
-                if icon(ui, p, Icon::Prev, "上一页") {
-                    self.page = self.page.saturating_sub(1);
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(bottom)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 4.;
+                if let Some((_, b)) = &self.preview {
+                    ui.label(
+                        RichText::new(format!("{} × {} px", b.width, b.height))
+                            .font(tabular_caption())
+                            .color(p.ink_muted),
+                    );
                 }
-                small(ui, p, &format!("{}/{}", self.page + 1, self.pages));
-                if icon(ui, p, Icon::Next, "下一页") {
-                    self.page = (self.page + 1).min(self.pages - 1);
-                }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon(ui, p, Icon::ZoomIn, "放大") {
-                    self.zoom = (self.zoom + 0.25).min(4.);
-                }
-                if tab_button(ui, p, &format!("{:.0}%", self.zoom * 100.), false).clicked() {
-                    self.zoom = 1.;
-                }
-                if icon(ui, p, Icon::ZoomOut, "缩小") {
-                    self.zoom = (self.zoom - 0.25).max(0.5);
-                }
-            });
-        });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.;
+                    if icon(ui, p, Icon::ZoomIn, if is_en { "Zoom in" } else { "放大" }) {
+                        self.zoom = (self.zoom + 0.25).min(4.);
+                    }
+                    if tab_button(ui, p, &format!("{:.0}%", self.zoom * 100.), false).clicked() {
+                        self.zoom = 1.;
+                    }
+                    if icon(ui, p, Icon::ZoomOut, if is_en { "Zoom out" } else { "缩小" }) {
+                        self.zoom = (self.zoom - 0.25).max(0.5);
+                    }
+                });
+            },
+        );
         if let Some((s, until)) = &self.notice
             && *until > Instant::now()
         {
@@ -477,7 +518,7 @@ impl Editor {
         let all = ui.available_rect_before_wrap();
         let tab_width = (all.width() - 12.) * 0.25;
         ui.spacing_mut().item_spacing = Vec2::new(4., 6.);
-        // Stroked top navigation tabs with crisp bottom accent bar under active tab label
+        // Clean hairline underline navigation (no box fill or stroke on active tab; longer crisp blue indicator)
         let nav_bar = ui.horizontal(|ui| {
             for (tab, zh, en) in [
                 (Tab::Styles, "样式", "Style"),
@@ -488,33 +529,30 @@ impl Editor {
                 let label = if is_en { en } else { zh };
                 let (r, a) = ui.allocate_exact_size(Vec2::new(tab_width, 32.), Sense::click());
                 let active = self.tab == tab;
-                if active {
-                    ui.painter().rect_filled(r, CONTROL_RADIUS, p.active_gray);
-                    ui.painter().rect_stroke(
-                        r,
-                        CONTROL_RADIUS,
-                        Stroke::new(crate::theme::HAIRLINE_WIDTH, p.line_strong),
-                        StrokeKind::Inside,
-                    );
-                    let bar = Rect::from_center_size(
-                        Pos2::new(r.center().x, r.bottom() - 2.5),
-                        Vec2::new(18., 2.2),
-                    );
-                    ui.painter().rect_filled(bar, 1.1, p.brand_accent);
+                let text_col = if active {
+                    p.ink_primary
                 } else if a.hovered() {
-                    ui.painter().rect_filled(r, CONTROL_RADIUS, p.hover_gray);
-                }
-                ui.painter().text(
-                    r.center() - Vec2::new(0., if active { 1.0 } else { 0.0 }),
-                    Align2::CENTER_CENTER,
-                    label,
-                    body(),
-                    if active {
-                        p.ink_primary
-                    } else {
-                        p.ink_secondary
-                    },
+                    lerp_color(p.ink_secondary, p.ink_primary, 0.7)
+                } else {
+                    p.ink_secondary
+                };
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap(label.to_owned(), body(), text_col);
+                let text_w = galley.size().x;
+                ui.painter().galley(
+                    r.center() - galley.size() * 0.5 - Vec2::new(0., 1.0),
+                    galley,
+                    text_col,
                 );
+                if active {
+                    let bar_w = (text_w + 14.0).clamp(32.0, r.width() - 8.0);
+                    let bar = Rect::from_center_size(
+                        Pos2::new(r.center().x, r.bottom() - 1.5),
+                        Vec2::new(bar_w, 2.4),
+                    );
+                    ui.painter().rect_filled(bar, 1.2, p.brand_accent);
+                }
                 if a.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     self.tab = tab;
                     self.list = List::Home;
@@ -522,86 +560,73 @@ impl Editor {
                 }
             }
         });
-        let nav_y = nav_bar.response.rect.bottom() + 2.5;
+        let nav_y = nav_bar.response.rect.bottom();
         ui.painter().line_segment(
             [Pos2::new(all.left(), nav_y), Pos2::new(all.right(), nav_y)],
             Stroke::new(crate::theme::HAIRLINE_WIDTH, p.line_hair),
         );
         if self.list != List::Home {
             let show_alt = ui.ctx().input(|i| i.modifiers.alt);
+            let sub_title = match self.list {
+                List::Styles => if is_en { "All Styles" } else { "所有样式" },
+                List::Palette => if is_en { "Palette" } else { "配色" },
+                List::Paper => if is_en { "Paper" } else { "纸张" },
+                List::Favorite => if is_en { "Saved Styles" } else { "收藏样式" },
+                List::Save => if is_en { "Collections" } else { "我的收藏" },
+                List::Settings => if is_en { "Paper & Ink" } else { "纸墨微调" },
+                List::Fonts => if is_en { "Font" } else { "字体" },
+                List::Edges => if is_en { "Binding" } else { "装订" },
+                _ => "",
+            };
             ui.horizontal(|ui| {
+                // Single unified blue `← 返回` control (icon + label tightly bound)
+                let back_txt = if is_en { "Back" } else { "返回" };
+                let g = ui
+                    .painter()
+                    .layout_no_wrap(back_txt.to_owned(), body(), p.accent_ink);
+                let btn_w = 14.0 + 4.0 + g.size().x + 14.0;
+                let (br, bresp) = ui.allocate_exact_size(Vec2::new(btn_w, 28.0), Sense::click());
                 let back_tip = if show_alt {
                     if is_en { "Back · Esc" } else { "返回上一级 · Esc" }
-                } else if is_en {
-                    "Back"
                 } else {
-                    "返回上一级"
+                    ""
                 };
-                if icon(ui, p, Icon::Back, back_tip)
-                    || tab_button(ui, p, if is_en { "Back" } else { "返回" }, false).clicked()
-                {
+                if bresp.hovered() {
+                    ui.painter()
+                        .rect_filled(br, CONTROL_RADIUS, p.brand_accent_soft);
+                }
+                paint_icon(
+                    ui.painter(),
+                    Rect::from_center_size(
+                        Pos2::new(br.left() + 13.0, br.center().y),
+                        Vec2::splat(14.0),
+                    ),
+                    Icon::Back,
+                    p.accent_ink,
+                );
+                ui.painter().galley(
+                    Pos2::new(br.left() + 24.0, br.center().y - g.size().y * 0.5),
+                    g,
+                    p.accent_ink,
+                );
+                let mut bresp = bresp.on_hover_cursor(CursorIcon::PointingHand);
+                if !back_tip.is_empty() {
+                    bresp = bresp.on_hover_text(back_tip);
+                }
+                if bresp.clicked() {
                     self.back();
                 }
-                small(
-                    ui,
-                    p,
-                    match self.list {
-                        List::Styles => if is_en { "All Styles" } else { "所有样式" },
-                        List::Palette => if is_en { "Palette" } else { "配色" },
-                        List::Paper => if is_en { "Paper" } else { "纸张" },
-                        List::Favorite => if is_en { "Saved Styles" } else { "收藏样式" },
-                        List::Save => if is_en { "Collections" } else { "我的收藏" },
-                        List::Settings => if is_en { "Paper & Ink" } else { "纸墨微调" },
-                        List::Fonts => if is_en { "Font" } else { "字体" },
-                        List::Edges => if is_en { "Binding" } else { "装订" },
-                        _ => "",
-                    },
+
+                ui.add_space(4.0);
+                ui.label(RichText::new("·").font(caption()).color(p.ink_muted));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(sub_title)
+                        .font(body())
+                        .color(p.ink_primary),
                 );
             });
         } else if self.tab == Tab::Art || self.tab == Tab::Layout {
-            if self.tab == Tab::Art {
-                ui.horizontal(|ui| {
-                    if tab_button(
-                        ui,
-                        p,
-                        if self.d.look.pin_art {
-                            if is_en { "Pinned · Unlock" } else { "已锁定 · 解除" }
-                        } else if is_en {
-                            "Follow Layout"
-                        } else {
-                            "跟随版式"
-                        },
-                        self.d.look.pin_art,
-                    )
-                    .on_hover_text(if is_en {
-                        "Choosing art locks it; unlock to follow the layout default"
-                    } else {
-                        "选择装饰会锁定，解除后跟随当前版式"
-                    })
-                    .clicked()
-                    {
-                        let l = &mut self.d.look;
-                        l.pin_art = !l.pin_art;
-                        if !l.pin_art
-                            && let Some(lay) = pack().layouts.iter().find(|x| x.id == l.frame)
-                        {
-                            l.art = lay.default_ornament.clone();
-                        }
-                    }
-                    if tab_button(
-                        ui,
-                        p,
-                        if is_en { "None" } else { "无装饰" },
-                        self.d.look.art == "none",
-                    )
-                    .clicked()
-                    {
-                        self.d.look.pin_art = true;
-                        self.d.look.art = "none".into();
-                        self.d.look.style = None;
-                    }
-                });
-            }
             let all_label = if is_en { "All" } else { "全部" };
             let mut groups = vec!["全部"];
             if self.tab == Tab::Art {
@@ -654,59 +679,83 @@ impl Editor {
                     List::Palette => self.palette_panel(ui, p),
                     List::Paper => self.grid(ui, p, "paper"),
                     List::Save => {
-                        for (name, style) in [("收藏当前卡片", false), ("只收藏样式", true)]
-                        {
-                            if row(
-                                ui,
-                                p,
-                                name,
-                                if style {
-                                    "保留纸墨与版式"
-                                } else {
-                                    "含文字与图片"
-                                },
-                            ) && !self.saving
-                            {
+                        for (zh, en, style) in [
+                            ("收藏当前卡片", "Save Card", false),
+                            ("只收藏样式", "Save Style", true),
+                        ] {
+                            if row(ui, p, if is_en { en } else { zh }, "") && !self.saving {
                                 self.saving = self
                                     .tx
                                     .send(Work::Collect(Box::new(self.d.clone()), style))
                                     .is_ok();
                             }
                         }
-                        if row(ui, p, "应用收藏样式", "保留当前文字") {
+                        if row(
+                            ui,
+                            p,
+                            if is_en { "Saved Styles" } else { "应用收藏样式" },
+                            "",
+                        ) {
                             self.favorites = shelf.styles();
                             self.list = List::Favorite;
                         }
-                        if row(ui, p, "前往便签墙", "") && !self.saving {
+                        if row(
+                            ui,
+                            p,
+                            if is_en { "Open Notes" } else { "前往便签墙" },
+                            "",
+                        ) && !self.saving
+                        {
                             self.wall = true;
                         }
                     }
                     List::Favorite => {
                         if self.favorites.is_empty() {
-                            small(ui, p, "还没有收藏样式");
+                            small(
+                                ui,
+                                p,
+                                if is_en { "No saved styles" } else { "还没有收藏样式" },
+                            );
                         }
                         for (name, look) in &self.favorites {
-                            if row(ui, p, name, if look.vertical { "竖版" } else { "横版" }) {
+                            let dir = if look.vertical {
+                                if is_en { "Tall" } else { "竖版" }
+                            } else if is_en {
+                                "Wide"
+                            } else {
+                                "横版"
+                            };
+                            if row(ui, p, name, dir) {
                                 self.d.look = look.clone();
                             }
                         }
                     }
                     List::Settings => {
                         let l = &mut self.d.look;
-                        for (name, v, min, max) in [
-                            ("字号", &mut l.size, 65, 135),
-                            ("装饰", &mut l.ornament, 50, 110),
-                            ("纹理", &mut l.grain, 0, 155),
-                            ("纤维", &mut l.fibers, 0, 180),
-                            ("磨损", &mut l.wear, 0, 190),
+                        for (zh, en, v, min, max) in [
+                            ("字号", "Size", &mut l.size, 65, 135),
+                            ("装饰", "Art", &mut l.ornament, 50, 110),
+                            ("纹理", "Grain", &mut l.grain, 0, 155),
+                            ("纤维", "Fibers", &mut l.fibers, 0, 180),
+                            ("磨损", "Wear", &mut l.wear, 0, 190),
                         ] {
-                            slider(ui, p, name, v, min, max);
+                            slider(ui, p, if is_en { en } else { zh }, v, min, max);
                         }
-                        toggle(ui, p, "双色印刷", &mut l.spot);
-                        if row(ui, p, "更换纸纹位置", "换一张") {
+                        toggle(
+                            ui,
+                            p,
+                            if is_en { "Two-tone ink" } else { "双色印刷" },
+                            &mut l.spot,
+                        );
+                        if row(
+                            ui,
+                            p,
+                            if is_en { "Shuffle paper grain" } else { "更换纸纹位置" },
+                            "",
+                        ) {
                             l.seed = l.seed.wrapping_mul(1664525).wrapping_add(1013904223);
                         }
-                        if row(ui, p, "装订", edge(&l.edge)) {
+                        if row(ui, p, if is_en { "Binding" } else { "装订" }, edge(&l.edge)) {
                             self.list = List::Edges;
                         }
                     }
@@ -765,8 +814,7 @@ impl Editor {
         );
         child(ui, r).horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.;
-            let multi = self.pages > 1;
-            let w = (r.width() - if multi { 48. } else { 6. }) * 0.5;
+            let w = (r.width() - 6.) * 0.5;
             if button(ui, p, if is_en { "Copy Image" } else { "复制图片" }, w, false) {
                 self.copy();
             }
@@ -775,8 +823,6 @@ impl Editor {
                 p,
                 if self.saving {
                     if is_en { "Saving…" } else { "处理中…" }
-                } else if multi {
-                    if is_en { "Save Page" } else { "保存本页" }
                 } else if is_en {
                     "Save PNG"
                 } else {
@@ -785,17 +831,7 @@ impl Editor {
                 w,
                 true,
             ) {
-                self.save(false);
-            }
-            if multi
-                && icon(
-                    ui,
-                    p,
-                    Icon::Export,
-                    if is_en { "Save all pages as ZIP" } else { "保存全部页为 ZIP" },
-                )
-            {
-                self.save(true);
+                self.save();
             }
         });
     }
@@ -846,11 +882,13 @@ impl Editor {
         if row(ui, p, "字体", font) {
             self.list = List::Fonts;
         }
-        if row(ui, p, "纸墨微调", "纹理 · 装订") {
+        if row(
+            ui,
+            p,
+            if self.is_en() { "Paper & Ink" } else { "纸墨微调" },
+            "",
+        ) {
             self.list = List::Settings;
-        }
-        if row(ui, p, "经典导出", "原有四款主题") {
-            self.classic = true;
         }
     }
     fn palette_panel(&mut self, ui: &mut Ui, p: &ThemePalette) {
@@ -1056,7 +1094,12 @@ impl Editor {
                         let l = &mut self.d.look;
                         match kind {
                             "art" => {
-                                l.art = id.into();
+                                // Click an already-selected ornament again to toggle it off cleanly!
+                                if l.art == id {
+                                    l.art = "none".into();
+                                } else {
+                                    l.art = id.into();
+                                }
                                 l.pin_art = true;
                                 l.style = None;
                             }
@@ -1117,8 +1160,8 @@ impl Editor {
             ("摘录", "Quote", &mut d.show_quote),
             ("笔记", "Note", &mut d.show_note),
             ("出处", "Source", &mut d.show_source),
-            ("标签 · 随出处显示", "Tags (with source)", &mut d.show_tags),
-            ("个人署名", "Signature", &mut d.show_identity),
+            ("标签", "Tags", &mut d.show_tags),
+            ("署名", "Signature", &mut d.show_identity),
             ("TocoReader 标记", "TocoReader mark", &mut d.show_brand),
         ] {
             toggle(ui, p, if is_en { en } else { zh }, flag);
@@ -1139,12 +1182,6 @@ impl Editor {
                 }
             });
         }
-        toggle(
-            ui,
-            p,
-            if is_en { "Fixed height, paginate long text" } else { "固定画幅，超长分页" },
-            &mut d.look.fixed,
-        );
         if error {
             let msg = self
                 .tr(
@@ -1157,12 +1194,7 @@ impl Editor {
         if row(ui, p, if is_en { "Import Preset" } else { "导入参数" }, "JSON") {
             self.parameters(true);
         }
-        if row(
-            ui,
-            p,
-            if is_en { "Save Preset" } else { "保存参数" },
-            if is_en { "Includes hidden fields" } else { "包含已隐藏的内容" },
-        ) {
+        if row(ui, p, if is_en { "Save Preset" } else { "保存参数" }, "JSON") {
             self.parameters(false);
         }
     }

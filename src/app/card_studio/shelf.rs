@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Section {
+pub(in crate::app) enum Section {
     #[default]
     Notes,
     Cards,
@@ -55,7 +55,6 @@ impl Item {
                             | "fibers"
                             | "vertical"
                             | "face"
-                            | "fixed"
                     )
                 });
                 Ok(Section::Styles)
@@ -130,7 +129,7 @@ fn persist(dir: &Path, item: &mut Item) -> Result<Section, &'static str> {
 }
 
 #[derive(Default)]
-pub(super) struct Shelf {
+pub(in crate::app) struct Shelf {
     pub section: Section,
     loaded: Option<Section>,
     files: Vec<PathBuf>,
@@ -217,37 +216,44 @@ fn thumb(ctx: &egui::Context, path: &Path) -> Option<(String, TextureHandle)> {
 }
 
 impl TocoReaderApp {
-    pub(in crate::app) fn show_card_shelf(&mut self, ui: &mut Ui, pal: &ThemePalette) -> bool {
+    /// Renders the left-aligned section tabs (`全部便签` / `收藏卡片` / `收藏样式` + `＋ 制作卡片`).
+    /// Caller may place search/filter controls on the exact same horizontal row!
+    pub(in crate::app) fn show_card_shelf_tabs(
+        &mut self,
+        ui: &mut Ui,
+        pal: &ThemePalette,
+    ) -> bool {
         let en = self.lang() == ResolvedLang::EnUs;
-        let mut create = false;
-        let show_create = !(self.sidebar_open && self.sidebar_tab == SidebarTab::NoteWall);
         let shelf = &mut self.studio.shelf;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.;
-            for (section, label) in [
-                (Section::Notes, if en { "Notes" } else { "全部便签" }),
-                (Section::Cards, if en { "Cards" } else { "收藏卡片" }),
-                (Section::Styles, if en { "Styles" } else { "收藏样式" }),
-            ] {
-                if tab_button(ui, pal, label, section == shelf.section).clicked() {
-                    shelf.section = section;
-                    shelf.invalidate();
-                }
+        ui.spacing_mut().item_spacing.x = 3.;
+        for (section, label) in [
+            (Section::Notes, if en { "Notes" } else { "全部便签" }),
+            (Section::Cards, if en { "Cards" } else { "收藏卡片" }),
+            (Section::Styles, if en { "Styles" } else { "收藏样式" }),
+        ] {
+            if tab_button(ui, pal, label, section == shelf.section).clicked() {
+                shelf.section = section;
+                shelf.invalidate();
             }
-            ui.add_space(8.);
-            create = show_create
-                && tab_button(
-                    ui,
-                    pal,
-                    if en { "+ New card" } else { "＋ 制作卡片" },
-                    false,
-                )
-                .clicked();
-        });
-        if create {
+        }
+        ui.add_space(6.);
+        if tab_button(
+            ui,
+            pal,
+            if en { "+ New card" } else { "＋ 制作卡片" },
+            false,
+        )
+        .clicked()
+        {
             self.new_paper_card();
             return true;
         }
+        false
+    }
+
+    pub(in crate::app) fn show_card_shelf_body(&mut self, ui: &mut Ui, pal: &ThemePalette) -> bool {
+        let en = self.lang() == ResolvedLang::EnUs;
+        let shelf = &mut self.studio.shelf;
         let section = shelf.section;
         if section == Section::Notes {
             return false;
@@ -258,7 +264,7 @@ impl TocoReaderApp {
         }
         let styles = section == Section::Styles;
         if shelf.files.is_empty() {
-            ui.add_space((ui.available_height() * 0.3).max(12.));
+            ui.add_space((ui.available_height() * 0.32).max(12.));
             ui.vertical_centered(|ui| {
                 ui.label(
                     RichText::new(match (styles, en) {
@@ -267,16 +273,7 @@ impl TocoReaderApp {
                         (true, true) => "No saved styles",
                         _ => "No saved cards",
                     })
-                    .font(heading(16.))
-                    .color(pal.ink_primary),
-                );
-                ui.label(
-                    RichText::new(if en {
-                        "Save one from the card editor."
-                    } else {
-                        "在卡片编辑器中点击收藏按钮，即可在这里找到。"
-                    })
-                    .font(caption())
+                    .font(body())
                     .color(pal.ink_muted),
                 );
             });
@@ -418,24 +415,24 @@ impl TocoReaderApp {
                 return true;
             }
             self.new_paper_card();
-            if let Some(state) = &mut self.card_export_modal {
+            if let Some(draft) = &mut self.card_export_modal {
                 let mut data = item.data;
                 if styles {
                     data["author"] = json!("王维");
                     data["by"] = json!("");
                 } else {
                     let text = |key: &str| data[key].as_str().unwrap_or("").to_owned();
-                    state.spec.quote = text("body");
-                    state.spec.note = text("note");
-                    state.spec.tags = text("tags").split_whitespace().map(String::from).collect();
-                    state.spec.doc_title = text("book");
-                    state.spec.show_brand = data["showBrand"].as_bool().unwrap_or(true);
-                    state.spec.show_source = data["showSource"].as_bool().unwrap_or(true);
-                    state.spec.show_tags = data["showTags"].as_bool().unwrap_or(true);
-                    state.spec.show_note = data["showNote"].as_bool().unwrap_or(true);
-                    state.spec.show_quote = data["showQuote"].as_bool().unwrap_or(true);
+                    draft.quote = text("body");
+                    draft.note = text("note");
+                    draft.tags = text("tags").split_whitespace().map(String::from).collect();
+                    draft.doc_title = text("book");
+                    draft.show_brand = data["showBrand"].as_bool().unwrap_or(true);
+                    draft.show_source = data["showSource"].as_bool().unwrap_or(true);
+                    draft.show_tags = data["showTags"].as_bool().unwrap_or(true);
+                    draft.show_note = data["showNote"].as_bool().unwrap_or(true);
+                    draft.show_quote = data["showQuote"].as_bool().unwrap_or(true);
                 }
-                state.saved = Some(data);
+                draft.saved = Some(data);
             }
         }
         true

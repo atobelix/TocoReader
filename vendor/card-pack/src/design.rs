@@ -26,7 +26,6 @@ pub struct Look {
     pub spot: bool,
     pub vertical: bool,
     pub pin_art: bool,
-    pub fixed: bool,
     pub face: String,
 }
 impl Default for Look {
@@ -48,7 +47,6 @@ impl Default for Look {
             spot: true,
             vertical: false,
             pin_art: false,
-            fixed: false,
             face: "Huiwen".into(),
         }
     }

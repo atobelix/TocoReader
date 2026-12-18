@@ -161,6 +161,10 @@ pub fn updates_dir() -> PathBuf {
     cache_dir().join("updates")
 }
 
+pub fn feedback_dir() -> PathBuf {
+    data_dir().join("feedback")
+}
+
 pub fn sidecar_for(pdf_path: &Path) -> PathBuf {
     let mut os = pdf_path.as_os_str().to_os_string();
     os.push(SIDECAR_EXT);

@@ -1345,32 +1345,7 @@ fn phase2_markdown_checkbox_image_assets_and_selection_lookup() {
 
 #[test]
 fn phase3_note_wall_and_hd_journal_excerpt_card_export() {
-    use crate::card_export::{render_excerpt_card_rgba, ExcerptCardSpec};
-    use crate::settings::MarginNotePreset;
-
-    // 1) HD 2x Editorial Excerpt Card rasterizer renders crisp RGBA across all 4 themes
-    for theme in crate::card_export::CardTheme::ALL {
-        let mut spec = ExcerptCardSpec::with_defaults(
-            "Elevation data are fundamental to many applications, especially in geosciences.".into(),
-            "**核心结论**\n- [x] 验证 30m 精度对比\n- [ ] 补画误差分布图".into(),
-            vec!["论文".into(), "地形".into()],
-            "FC_Hawker2022_ERL_FABDEM.pdf".into(),
-            2,
-            AnnoColor::Amber,
-            MarginNotePreset::WashiGrid.style(),
-            theme == crate::card_export::CardTheme::ObsidianNight,
-            ResolvedLang::ZhCn,
-        );
-        spec.theme = theme;
-        let (w, h, rgba) = render_excerpt_card_rgba(&spec).expect("render excerpt card");
-        assert_eq!(w, 920);
-        assert!(h >= 300);
-        assert_eq!(rgba.len(), w * h * 4);
-        let non_zero = rgba.chunks_exact(4).filter(|p| p[3] == 255).count();
-        assert!(non_zero > w * h / 2, "card framebuffer must be fully painted");
-    }
-
-    // 2) Cross-doc Note Wall sidebar tab & full-canvas masonry modal render notes cleanly
+    // Cross-doc Note Wall tab single-row tabs + search + filter popover
     let ctx = egui::Context::default();
     let mut app = fixture(&ctx);
     let size = Vec2::new(1320.0, 860.0);
@@ -1398,9 +1373,12 @@ fn phase3_note_wall_and_hd_journal_excerpt_card_export() {
     assert!(app.on_note_wall());
     assert_eq!(app.tabs.len(), n + 1);
     let out_wall = settle(&ctx, &mut app, size);
+    let r_notes = label(&out_wall, "全部便签").expect("notes tab");
+    let r_filter = label(&out_wall, "筛选").expect("filter btn");
+    // Tabs and Filter must live on the exact same single top row!
+    assert!((r_notes.center().y - r_filter.center().y).abs() < 6.0);
     assert!(label(&out_wall, "便签墙汇总验证").is_some());
     assert!(label(&out_wall, "#灵感").is_some());
-    assert!(label(&out_wall, "筛选").is_some());
     // Color & tag filter lives inside the Filter popover
     app.note_wall_filter_open = true;
     let out_filter = settle(&ctx, &mut app, size);
@@ -1789,24 +1767,20 @@ fn engineering_audit_regressions_all_fixed() {
     app.switch_to_tab(doc);
     assert!(!app.on_note_wall());
 
-    let card_spec = crate::card_export::ExcerptCardSpec::with_defaults(
+    let draft = card_studio::CardDraft::new(
         "Sample editorial quote".into(),
         "Sharp insight".into(),
         vec!["design".into()],
         "Paper.pdf".into(),
         0,
-        AnnoColor::Sky,
-        app.settings.margin_note_style,
-        false,
         ResolvedLang::EnUs,
     );
-    app.open_card_export_modal(card_spec);
+    app.open_card_studio(draft);
     assert!(app.has_blocking_overlay());
-    app.card_export_modal.as_mut().unwrap().classic = true;
     let ce_out = settle(&ctx, &mut app, size);
     assert!(label(&ce_out, "Export Excerpt Card").is_some());
-    assert!(label(&ce_out, "Pure White").is_some());
-    assert!(label(&ce_out, "Warm Ivory").is_some());
+    assert!(label(&ce_out, "Save PNG").is_some());
+    app.studio.reset();
     app.card_export_modal = None;
 
     // 12) Interactive citation mini-PDF viewer: hover-bridge keeps card alive when moving pointer onto card,
@@ -1984,30 +1958,37 @@ fn wall_tab_navigation_shelf_and_small_window() {
 fn native_paper_studio_navigation_and_controls() {
     let ctx = egui::Context::default();
     let mut app = fixture(&ctx);
-    let size = Vec2::new(760.,500.);
+    let size = Vec2::new(760., 500.);
     app.new_paper_card();
-    let click_text = |name:&str,app:&mut TocoReaderApp|{
-        let out=settle(&ctx,app,size);
-        let target=label(&out,name).unwrap_or_else(||panic!("missing {name}"));
-        assert!(target.right()<=size.x&&target.bottom()<=size.y,"{name}: {target:?}");
-        click(&ctx,app,size,target.center().x,target.center().y);
+    let click_text = |name: &str, app: &mut TocoReaderApp| {
+        let out = settle(&ctx, app, size);
+        let target = label(&out, name).unwrap_or_else(|| panic!("missing {name}"));
+        assert!(
+            target.right() <= size.x && target.bottom() <= size.y,
+            "{name}: {target:?}"
+        );
+        click(&ctx, app, size, target.center().x, target.center().y);
     };
-    click_text("竖版",&mut app);
-    click_text("版式",&mut app);
-    click_text("简约",&mut app);
-    click_text("起笔",&mut app);
-    click_text("星标",&mut app);
-    click_text("装饰",&mut app);
-    click_text("无装饰",&mut app);
-    click_text("已锁定 · 解除",&mut app);
-    click_text("样式",&mut app);
-    click_text("精选样式",&mut app);
-    click_text("返回",&mut app);
-    click_text("内容",&mut app);
+    click_text("竖版", &mut app);
+    click_text("版式", &mut app);
+    click_text("简约", &mut app);
+    click_text("起笔", &mut app);
+    click_text("星标", &mut app);
+    click_text("装饰", &mut app);
+    let art_out = settle(&ctx, &mut app, size);
+    assert!(label(&art_out, "无装饰").is_none());
+    assert!(label(&art_out, "已锁定 · 解除").is_none());
+    click_text("样式", &mut app);
+    let styles_out = settle(&ctx, &mut app, size);
+    assert!(label(&styles_out, "经典导出").is_none());
+    click_text("精选样式", &mut app);
+    click_text("返回", &mut app);
+    click_text("内容", &mut app);
     let out = settle(&ctx, &mut app, size);
     assert!(label(&out, "保存 PNG").is_some());
     assert!(label(&out, "复制图片").is_some());
     assert!(label(&out, "作者").is_some());
+    assert!(label(&out, "固定画幅，超长分页").is_none());
     assert!(label(&out, "品牌角标 · 留空使用 TocoReader").is_none());
     assert!(label(&out, "装饰随版式更新").is_none());
     assert!(app.card_export_modal.is_some());
@@ -2026,26 +2007,29 @@ fn help_modal_footer_menu_and_alt_shortcut_hiding() {
     let size = Vec2::new(1280., 800.);
     app.sidebar_open = true;
 
-    // 1) Footer expand menu shows Theme / Check Updates / Help & Feedback (no Open File / Reopen Tab)
+    // 1) Footer expand menu shows Theme / Check Updates / Feedback (no Open File / Reopen Tab)
     app.footer_menu_open = true;
     app.footer_menu_trigger = Rect::from_min_size(Pos2::new(180., 760.), Vec2::splat(30.));
     let out = settle(&ctx, &mut app, size);
     assert!(label(&out, "检查更新").is_some());
-    assert!(label(&out, "帮助与反馈").is_some());
+    assert!(label(&out, "反馈").is_some());
+    assert!(label(&out, "帮助与反馈").is_none());
     assert!(label(&out, "恢复刚关闭的标签页").is_none());
     assert!(label(&out, "Ctrl+,").is_none(), "shortcuts stay hidden without Alt");
     app.footer_menu_open = false;
 
-    // 2) Help & Feedback modal renders cleanly in both languages
-    app.help_open = true;
+    // 2) Focused Feedback modal renders compose & history views cleanly in both languages
+    app.feedback.open_compose();
     let zh = settle(&ctx, &mut app, size);
-    assert!(label(&zh, "帮助与反馈").is_some());
-    assert!(label(&zh, "复制诊断与版本信息").is_some());
+    assert!(label(&zh, "反馈").is_some());
+    assert!(label(&zh, "附带诊断日志").is_some());
+    assert!(label(&zh, "提交反馈").is_some());
     app.settings.language = AppLanguage::EnUs;
     let en = settle(&ctx, &mut app, size);
-    assert!(label(&en, "Help & Feedback").is_some());
-    assert!(label(&en, "Copy Diagnostics Summary").is_some());
-    app.help_open = false;
+    assert!(label(&en, "Feedback").is_some());
+    assert!(label(&en, "Attach diagnostic log").is_some());
+    assert!(label(&en, "Submit Feedback").is_some());
+    app.feedback.open = false;
 
     // 3) Tooltip shortcut stripping works when Alt is not held
     assert_eq!(

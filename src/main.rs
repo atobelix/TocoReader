@@ -2,7 +2,6 @@
 
 mod annotations;
 mod app;
-mod card_export;
 mod category_catalog;
 mod cover_cache;
 mod i18n;

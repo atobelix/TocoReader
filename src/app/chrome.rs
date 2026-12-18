@@ -2088,10 +2088,10 @@ impl TocoReaderApp {
                             ui,
                             pal,
                             Icon::Info,
-                            if is_en { "Help & Feedback" } else { "帮助与反馈" },
+                            if is_en { "Feedback" } else { "反馈" },
                             "",
                         ) {
-                            self.help_open = true;
+                            self.feedback.open_compose();
                             close_menu = true;
                         }
 

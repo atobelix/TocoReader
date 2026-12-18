@@ -3,7 +3,6 @@
 use super::{design::*, *};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use std::collections::HashMap;
-use std::io::Write;
 
 pub struct Renderer {
     serif_loaded: bool,
@@ -480,14 +479,13 @@ struct Row {
     gap: f32,
     kind: u8,
 }
-fn paginate(d: &Design, w: f32, max_h: f32, foot: f32) -> Vec<Vec<Row>> {
-    let mut pages = vec![];
+fn layout_long_rows(d: &Design, w: f32, max_h: f32, foot: f32) -> Vec<Row> {
     let mut rows = vec![];
     let text = d.quote();
     let margin = if w < 300. { 21. } else { 30. };
     let mw = w - 2. * margin;
     let mut used = 0.;
-    let z = if w == 200. || d.look.fixed {
+    let z = if w == 200. {
         14.2
     } else if text.chars().count() > 95 {
         16.5
@@ -496,21 +494,20 @@ fn paginate(d: &Design, w: f32, max_h: f32, foot: f32) -> Vec<Vec<Row>> {
     } * d.look.size as f32
         / 100.;
     let source = d.source();
+    let max_body_h = (max_h - 66. - foot).max(160.);
     for (s, size, kind) in [
         (text, z, 0),
         (source.as_str(), 10.8, 1),
         (d.notes(), z.min(15.) * 0.94, 2),
     ] {
         for (i, line) in wrap(s, mw / size, false).into_iter().enumerate() {
-            let mut gap = if i == 0 && !rows.is_empty() {
+            let gap = if i == 0 && !rows.is_empty() {
                 if kind == 2 { 24. } else { 11. }
             } else {
                 0.
             };
-            if used + gap + size * 1.58 > max_h - 46. - foot && !rows.is_empty() {
-                pages.push(std::mem::take(&mut rows));
-                used = 0.;
-                gap = 0.;
+            if used + gap + size * 1.58 > max_body_h && !rows.is_empty() {
+                break;
             }
             used += gap + size * 1.58;
             rows.push(Row {
@@ -521,10 +518,7 @@ fn paginate(d: &Design, w: f32, max_h: f32, foot: f32) -> Vec<Vec<Row>> {
             });
         }
     }
-    if !rows.is_empty() || pages.is_empty() {
-        pages.push(rows);
-    }
-    pages
+    rows
 }
 
 impl Canvas<'_> {
@@ -876,37 +870,30 @@ impl Renderer {
             })
         }
     }
-    pub fn render(&mut self, p: &Pack, d: &Design, page: usize, scale: f32) -> io::Result<Page> {
+    pub fn render(&mut self, p: &Pack, d: &Design, _page: usize, scale: f32) -> io::Result<Page> {
         let l = &d.look;
         let s = scale.clamp(0.25, 3.);
         let long = d.long();
         let w = if !l.vertical {
             400.
-        } else if long && !l.fixed {
+        } else if long {
             280.
         } else {
             200.
         };
         let foot = Foot::new(d, w);
         let fh = foot.height();
-        let fixed_h = if l.vertical { 520. } else { 200. };
-        let max_h = if l.fixed {
-            fixed_h
-        } else if l.vertical {
-            680.
+        let min_h = if l.vertical { 520. } else { 200. };
+        // Generous single-card height ceiling so quotes & notes flow naturally without ugly page splits
+        let max_h = 3600.;
+        let rows = if long {
+            layout_long_rows(d, w, max_h, fh)
         } else {
-            380.
+            Vec::new()
         };
-        let pages = if long {
-            paginate(d, w, max_h, fh)
-        } else {
-            vec![vec![]]
-        };
-        let index = page.min(pages.len() - 1);
-        let rows = &pages[index];
         let total = rows.iter().map(|r| r.size * 1.58 + r.gap).sum::<f32>();
-        let h = if !long || l.fixed {
-            fixed_h
+        let h = if !long {
+            min_h
         } else {
             (total + fh + 66.)
                 .clamp(if l.vertical { 480. } else { 200. }, max_h)
@@ -1057,22 +1044,13 @@ impl Renderer {
                 );
                 top += row.size * 1.58;
             }
-            if pages.len() > 1 {
-                g.line(
-                    &format!("{:02} / {:02}", index + 1, pages.len()),
-                    left,
-                    11.,
-                    8.,
-                    colors[1],
-                );
-            }
         } else {
             g.short(d, w, main, layout, mark);
         }
         foot.draw(&mut g, d, w, h, self.logo.as_ref());
         Ok(Page {
             bitmap: g.b,
-            count: pages.len(),
+            count: 1,
         })
     }
 }
@@ -1112,60 +1090,6 @@ pub fn save_atomic(
         let _ = fs::remove_file(tmp);
     }
     result
-}
-impl Renderer {
-    pub fn zip(&mut self, p: &Pack, d: &Design, path: &Path) -> io::Result<()> {
-        use std::io::Seek;
-        save_atomic(path, |out| {
-            let mut central = Vec::new();
-            let mut i = 0u16;
-            let pos = |f: &mut fs::File| -> io::Result<u32> {
-                f.stream_position()?
-                    .try_into()
-                    .map_err(|_| invalid("ZIP 超过 4 GB"))
-            };
-            loop {
-                let offset = pos(out)?;
-                let page = self.render(p, d, i as usize, 3.)?;
-                let bytes = page.bitmap.png()?;
-                i += 1;
-                let name = format!("TocoReader-{i:03}.png");
-                let mut fields = Vec::new();
-                for v in [20u16, 0, 0, 0, 33] {
-                    fields.extend_from_slice(&v.to_le_bytes());
-                }
-                for v in [
-                    crc32fast::hash(&bytes),
-                    bytes.len() as u32,
-                    bytes.len() as u32,
-                ] {
-                    fields.extend_from_slice(&v.to_le_bytes());
-                }
-                fields.extend_from_slice(&(name.len() as u16).to_le_bytes());
-                fields.extend_from_slice(&[0; 2]);
-                out.write_all(b"PK\x03\x04")?;
-                out.write_all(&fields)?;
-                out.write_all(name.as_bytes())?;
-                out.write_all(&bytes)?;
-                central.extend_from_slice(b"PK\x01\x02\x14\0");
-                central.extend_from_slice(&fields);
-                central.extend_from_slice(&[0; 10]);
-                central.extend_from_slice(&offset.to_le_bytes());
-                central.extend_from_slice(name.as_bytes());
-                if i as usize >= page.count {
-                    break;
-                }
-            }
-            let offset = pos(out)?;
-            out.write_all(&central)?;
-            out.write_all(b"PK\x05\x06\0\0\0\0")?;
-            out.write_all(&i.to_le_bytes())?;
-            out.write_all(&i.to_le_bytes())?;
-            out.write_all(&(central.len() as u32).to_le_bytes())?;
-            out.write_all(&offset.to_le_bytes())?;
-            out.write_all(&[0, 0])
-        })
-    }
 }
 
 #[cfg(test)]
@@ -1244,13 +1168,10 @@ mod test_native {
         assert_eq!(r.render(&p, &d, 0, 1.).unwrap().bitmap.rgba, a.bitmap.rgba);
         d.look.fibers = 0;
         assert_ne!(r.render(&p, &d, 0, 1.).unwrap().bitmap.rgba, a.bitmap.rgba);
-        d.look.fixed = true;
-        d.note = "留白，读到这一页。Rust & TocoReader ".repeat(94);
+        d.note = "留白，读到这一页。Rust & TocoReader ".repeat(14);
         let b = r.render(&p, &d, 0, 1.).unwrap();
-        assert!(b.count > 4);
-        assert_eq!(b.bitmap.height, 520);
-        let last = r.render(&p, &d, b.count - 1, 1.).unwrap();
-        assert_ne!(last.bitmap.rgba, b.bitmap.rgba);
+        assert_eq!(b.count, 1, "long card should expand smoothly on a single page");
+        assert!(b.bitmap.height > 520, "expanded card height {} should grow past 520", b.bitmap.height);
         d.show_note = false;
         assert_eq!(r.render(&p, &d, 0, 1.).unwrap().count, 1);
     }

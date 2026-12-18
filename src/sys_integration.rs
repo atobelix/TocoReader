@@ -257,6 +257,27 @@ pub fn build_dib_24bpp(
     Ok(dib)
 }
 
+/// Convert premultiplied RGBA8 pixels into straight (unpremultiplied) RGBA8 for PNG output.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub fn unpremultiply_rgba(premul: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(premul.len());
+    for px in premul.chunks_exact(4) {
+        let a = px[3];
+        if a == 0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            out.extend_from_slice(px);
+        } else {
+            let af = a as f32 / 255.0;
+            out.push(((px[0] as f32 / af).min(255.0)).round() as u8);
+            out.push(((px[1] as f32 / af).min(255.0)).round() as u8);
+            out.push(((px[2] as f32 / af).min(255.0)).round() as u8);
+            out.push(a);
+        }
+    }
+    out
+}
+
 /// Copy an **unpremultiplied** (straight-alpha) RGBA8 bitmap to the OS clipboard cleanly,
 /// converting to premultiplied before Windows DIB compositing so translucent edges never halo.
 pub fn copy_rgba_unpremultiplied_to_clipboard(
@@ -299,7 +320,7 @@ pub fn copy_rgba_to_clipboard(width: usize, height: usize, rgba_premul: &[u8]) -
     }
     #[cfg(target_os = "macos")]
     {
-        let straight = crate::card_export::unpremultiply_rgba(rgba_premul);
+        let straight = unpremultiply_rgba(rgba_premul);
         let tmp = std::env::temp_dir().join(format!("tocoreader_clip_{}.png", std::process::id()));
         save_rgba_as_png(&tmp, width, height, &straight)?;
         let script = format!(
@@ -320,7 +341,7 @@ pub fn copy_rgba_to_clipboard(width: usize, height: usize, rgba_premul: &[u8]) -
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         use std::process::Stdio;
-        let straight = crate::card_export::unpremultiply_rgba(rgba_premul);
+        let straight = unpremultiply_rgba(rgba_premul);
         let mut png_bytes = Vec::new();
         {
             let mut enc = png::Encoder::new(&mut png_bytes, width as u32, height as u32);

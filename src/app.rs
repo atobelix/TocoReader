@@ -52,8 +52,8 @@ mod canvas_annotations;
 mod canvas_input;
 mod canvas_margin;
 mod canvas_popovers;
-mod card_export_ui;
 mod card_studio;
+mod feedback;
 mod chrome;
 mod doc_panels;
 mod home;
@@ -1384,7 +1384,7 @@ pub struct TocoReaderApp {
     pinned_section_collapsed: bool,
     collections_section_collapsed: bool,
     default_section_collapsed: bool,
-    help_open: bool,
+    feedback: feedback::FeedbackState,
     note_wall_filter_open: bool,
     default_section_expanded_full: bool,
     collapsed_collections: HashSet<String>,
@@ -1453,7 +1453,7 @@ pub struct TocoReaderApp {
     note_wall_tag: Option<String>,
     note_wall_cache: NoteWallCache,
     /// Interactive editorial Excerpt Card export designer modal.
-    card_export_modal: Option<card_export_ui::CardExportModalState>,
+    card_export_modal: Option<card_studio::CardDraft>,
     /// Electronic signature studio modal & drawing pad state.
     signature_modal_open: bool,
     sig_pad_strokes: Vec<Vec<[f32; 2]>>,
@@ -1578,7 +1578,7 @@ impl TocoReaderApp {
             pinned_section_collapsed: false,
             collections_section_collapsed: false,
             default_section_collapsed: false,
-            help_open: false,
+            feedback: feedback::FeedbackState::default(),
             note_wall_filter_open: false,
             default_section_expanded_full: false,
             collapsed_collections: HashSet::new(),
@@ -1722,7 +1722,7 @@ impl TocoReaderApp {
             || self.password_prompt.is_some()
             || self.page_thumb_menu.is_some()
             || self.updater.modal_open
-            || self.help_open
+            || self.feedback.open
     }
 
     fn lang(&self) -> ResolvedLang {
@@ -3953,8 +3953,8 @@ impl TocoReaderApp {
         if esc {
             if self.updater.modal_open {
                 self.updater.modal_open = false;
-            } else if self.help_open {
-                self.help_open = false;
+            } else if self.feedback.open {
+                self.feedback.open = false;
             } else if self.note_wall_filter_open {
                 self.note_wall_filter_open = false;
             } else if self.password_prompt.is_some() {
@@ -4356,10 +4356,10 @@ impl TocoReaderApp {
         self.show_password_modal(&ctx, &pal);
         self.show_link_hover_preview_card(&ctx, &pal);
         self.show_note_image_lightbox(&ctx, &pal);
-        self.show_card_export_modal(&ctx, &pal);
+        self.show_paper_studio(&ctx, &pal);
         self.show_signature_modal(&ctx, &pal);
         self.show_update_modal(&ctx, &pal);
-        self.show_help_feedback_modal(&ctx, &pal);
+        self.show_feedback_modal(&ctx, &pal);
         self.show_page_thumb_context_menu(&ctx, &pal);
         self.show_busy_op_pill(&ctx, &pal);
 

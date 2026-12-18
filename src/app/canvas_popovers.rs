@@ -1441,27 +1441,16 @@ impl TocoReaderApp {
                                         let doc_title = self.tabs[self.active_tab]
                                             .display_name()
                                             .to_owned();
-                                        let card_style = self.settings.margin_note_style;
-                                        let card_dark =
-                                            self.settings.paper_tone == PaperTone::NightInvert;
-                                        let make_spec = || crate::card_export::ExcerptCardSpec::with_defaults(
-                                            card_quote.clone(),
-                                            card_note.clone(),
-                                            anno_snap.tags.clone(),
-                                            doc_title.clone(),
-                                            anno_snap.page,
-                                            anno_snap.color,
-                                            card_style,
-                                            card_dark,
-                                            lang,
-                                        );
-                                        if menu_row(ui, pal, Icon::CopyCard, t.copy_excerpt_card, "")
-                                        {
-                                            self.copy_excerpt_card_to_clipboard(ctx, make_spec());
-                                            close_menu = true;
-                                        }
                                         if menu_row(ui, pal, Icon::SaveCard, t.save_excerpt_card, "") {
-                                            self.open_card_export_modal(make_spec());
+                                            let draft = card_studio::CardDraft::new(
+                                                card_quote,
+                                                card_note,
+                                                anno_snap.tags.clone(),
+                                                doc_title,
+                                                anno_snap.page,
+                                                lang,
+                                            );
+                                            self.open_card_studio(draft);
                                             close_menu = true;
                                         }
                                     }
@@ -1531,7 +1520,7 @@ impl TocoReaderApp {
                                             } else {
                                                 raw
                                             };
-                                            let spec = crate::card_export::ExcerptCardSpec::with_defaults(
+                                            let draft = card_studio::CardDraft::new(
                                                 quote,
                                                 String::new(),
                                                 Vec::new(),
@@ -1539,12 +1528,9 @@ impl TocoReaderApp {
                                                     .display_name()
                                                     .to_owned(),
                                                 sel.release_page,
-                                                self.anno_color,
-                                                self.settings.margin_note_style,
-                                                self.settings.paper_tone == PaperTone::NightInvert,
                                                 lang,
                                             );
-                                            self.open_card_export_modal(spec);
+                                            self.open_card_studio(draft);
                                         }
                                         close_menu = true;
                                     }

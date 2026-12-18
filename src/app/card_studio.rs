@@ -1,5 +1,4 @@
-//! Native, lazy card studio. All expensive raster work is isolated from the reader's UI thread.
-use super::card_export_ui::CardExportModalState;
+//! Native, lazy excerpt card studio. All expensive raster work runs off the UI thread.
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -16,7 +15,51 @@ use tocoreader_card_pack::{
 };
 mod panel;
 mod shelf;
-use shelf::{Section, Shelf, tab_button};
+pub(super) use shelf::Section;
+use shelf::{Shelf, tab_button};
+
+/// Lightweight draft passed into the paper studio when opening from a highlight, note, or shelf item.
+#[derive(Clone, Debug)]
+pub(super) struct CardDraft {
+    pub quote: String,
+    pub note: String,
+    pub tags: Vec<String>,
+    pub doc_title: String,
+    pub page_num: usize,
+    pub lang: ResolvedLang,
+    pub show_quote: bool,
+    pub show_note: bool,
+    pub show_tags: bool,
+    pub show_source: bool,
+    pub show_brand: bool,
+    pub saved: Option<Value>,
+}
+
+impl CardDraft {
+    pub(super) fn new(
+        quote: String,
+        note: String,
+        tags: Vec<String>,
+        doc_title: String,
+        page_num: usize,
+        lang: ResolvedLang,
+    ) -> Self {
+        Self {
+            quote,
+            note,
+            tags,
+            doc_title,
+            page_num,
+            lang,
+            show_quote: true,
+            show_note: true,
+            show_tags: true,
+            show_source: true,
+            show_brand: true,
+            saved: None,
+        }
+    }
+}
 
 fn resolve_pack_bundle_path() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -27,9 +70,7 @@ fn resolve_pack_bundle_path() -> Option<PathBuf> {
         candidates.push(dir.join("card-studio").join("pack.bin"));
         candidates.push(dir.join("pack.bin"));
         if let Some(parent) = dir.parent() {
-            // macOS TocoReader.app/Contents/MacOS/../Resources/card-studio/pack.bin
             candidates.push(parent.join("Resources").join("card-studio").join("pack.bin"));
-            // Linux /usr/bin/../share/tocoreader/card-studio/pack.bin
             candidates.push(
                 parent
                     .join("share")
@@ -72,6 +113,7 @@ fn try_pack() -> Option<&'static Pack> {
 fn pack() -> &'static Pack {
     try_pack().expect("TocoReader card studio pack.bin not found")
 }
+
 fn first_chars(s: &str, max_utf16: usize) -> &str {
     let mut n = 0;
     for (i, c) in s.char_indices() {
@@ -83,25 +125,32 @@ fn first_chars(s: &str, max_utf16: usize) -> &str {
     s
 }
 
-fn content(state: &CardExportModalState) -> Value {
-    let spec = &state.spec;
-    let title = spec.doc_title.trim();
+fn content(draft: &CardDraft) -> Value {
+    let title = draft.doc_title.trim();
     let title = title
         .get(title.len().saturating_sub(4)..)
         .filter(|ext| ext.eq_ignore_ascii_case(".pdf"))
         .map_or(title, |_| &title[..title.len() - 4]);
-    let page = spec.page_num.saturating_add(1);
+    let page = draft.page_num.saturating_add(1);
     let mut value = json!({
-        "body":spec.quote, "note":spec.note, "tags":first_chars(&spec.tags.join(" "), 100),
-        "book":first_chars(title,96), "author":"",
-        "by": if spec.lang == ResolvedLang::EnUs {format!("p. {page}")} else {format!("第 {page} 页")},
-        "showBrand":spec.show_brand, "showQuote":spec.show_quote, "showNote":spec.show_note,
-        "showSource":spec.show_source, "showTags":spec.show_tags
+        "body": draft.quote, "note": draft.note, "tags": first_chars(&draft.tags.join(" "), 100),
+        "book": first_chars(title, 96), "author": "",
+        "by": if draft.lang == ResolvedLang::EnUs { format!("p. {page}") } else { format!("第 {page} 页") },
+        "showBrand": draft.show_brand, "showQuote": draft.show_quote, "showNote": draft.show_note,
+        "showSource": draft.show_source, "showTags": draft.show_tags
     });
-    if let Some(Value::Object(params)) = &state.saved {
+    if let Some(Value::Object(params)) = &draft.saved {
         value.as_object_mut().unwrap().extend(params.clone());
     }
     value
+}
+
+fn build_design_from_draft(p: &Pack, draft: &CardDraft) -> Design {
+    let mut raw = json!(Design::sample(p));
+    raw.as_object_mut()
+        .unwrap()
+        .extend(content(draft).as_object().unwrap().clone());
+    serde_json::from_value(raw).unwrap_or_else(|_| Design::sample(p))
 }
 
 fn png(data: &str, area: usize) -> Result<(usize, usize, Vec<u8>), &'static str> {
@@ -120,13 +169,14 @@ fn png(data: &str, area: usize) -> Result<(usize, usize, Vec<u8>), &'static str>
 #[derive(Default)]
 pub(super) struct Studio {
     editor: Option<Box<Editor>>,
-    shelf: Shelf,
+    pub(super) shelf: Shelf,
 }
 impl Studio {
     pub(super) fn reset(&mut self) {
         self.editor = None;
     }
 }
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 enum Tab {
     Styles,
@@ -134,6 +184,7 @@ enum Tab {
     Art,
     Content,
 }
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 enum List {
     Home,
@@ -146,12 +197,14 @@ enum List {
     Fonts,
     Edges,
 }
+
 enum Work {
-    Preview(u64, Box<Design>, usize),
+    Preview(u64, Box<Design>),
     Thumb(String, Box<Look>),
-    Save(Box<Design>, usize, PathBuf, bool),
+    Save(Box<Design>, PathBuf),
     Collect(Box<Design>, bool),
 }
+
 enum Done {
     Preview(u64, Page),
     Thumb(String, Bitmap),
@@ -160,10 +213,11 @@ enum Done {
     PreviewError(String),
     ActionError(String),
 }
+
 fn execute(r: &mut Renderer, job: Work) -> std::io::Result<Done> {
     let p = pack();
     match job {
-        Work::Preview(id, d, page) => Ok(Done::Preview(id, r.render(p, &d, page, 3.)?)),
+        Work::Preview(id, d) => Ok(Done::Preview(id, r.render(p, &d, 0, 3.)?)),
         Work::Thumb(key, look) => {
             let mut d = Design::sample(p);
             d.look = *look;
@@ -176,13 +230,9 @@ fn execute(r: &mut Renderer, job: Work) -> std::io::Result<Done> {
             };
             Ok(Done::Thumb(key, b))
         }
-        Work::Save(d, page, path, zip) => {
-            if zip {
-                r.zip(p, &d, &path)?;
-            } else {
-                let data = r.render(p, &d, page, 3.)?.bitmap.png()?;
-                save_atomic(&path, |file| file.write_all(&data))?;
-            }
+        Work::Save(d, path) => {
+            let data = r.render(p, &d, 0, 3.)?.bitmap.png()?;
+            save_atomic(&path, |file| file.write_all(&data))?;
             Ok(Done::Saved)
         }
         Work::Collect(d, style) => {
@@ -223,12 +273,16 @@ fn execute(r: &mut Renderer, job: Work) -> std::io::Result<Done> {
                     if sample.look.vertical { 0.49 } else { 0.85 },
                 )?
                 .bitmap;
-            Ok(Done::Collected(
-                json!({"label":label,"data":data,"kind":if style{"style"}else{"card"},"thumbnail":STANDARD.encode(bitmap.png()?)}),
-            ))
+            Ok(Done::Collected(json!({
+                "label": label,
+                "data": data,
+                "kind": if style { "style" } else { "card" },
+                "thumbnail": STANDARD.encode(bitmap.png()?)
+            })))
         }
     }
 }
+
 fn worker(ctx: egui::Context) -> (mpsc::Sender<Work>, Receiver<Done>) {
     let (tx, tasks) = mpsc::channel();
     let (results, rx) = mpsc::channel();
@@ -268,6 +322,7 @@ fn worker(ctx: egui::Context) -> (mpsc::Sender<Work>, Receiver<Done>) {
     });
     (tx, rx)
 }
+
 fn texture(ctx: &egui::Context, b: &Bitmap) -> TextureHandle {
     ctx.load_texture(
         "paper-card",
@@ -275,9 +330,9 @@ fn texture(ctx: &egui::Context, b: &Bitmap) -> TextureHandle {
         TextureOptions::LINEAR,
     )
 }
+
 struct Editor {
     baseline: Design,
-    dark: Option<bool>,
     lang: ResolvedLang,
     d: Design,
     undo: Vec<Design>,
@@ -287,8 +342,6 @@ struct Editor {
     filter: String,
     zoom: f32,
     expanded: bool,
-    page: usize,
-    pages: usize,
     preview: Option<(TextureHandle, Bitmap)>,
     id: u64,
     drawn: u64,
@@ -304,20 +357,15 @@ struct Editor {
     favorites: Vec<(String, Look)>,
     wall: bool,
     close: bool,
-    classic: bool,
     wrong: bool,
 }
+
 impl Editor {
-    fn new(ctx: &egui::Context, state: &CardExportModalState, lang: ResolvedLang) -> Self {
-        let mut raw = json!(Design::sample(pack()));
-        raw.as_object_mut()
-            .unwrap()
-            .extend(content(state).as_object().unwrap().clone());
-        let d: Design = serde_json::from_value(raw).unwrap_or_else(|_| Design::sample(pack()));
+    fn new(ctx: &egui::Context, draft: &CardDraft, lang: ResolvedLang) -> Self {
+        let d = build_design_from_draft(pack(), draft);
         let (tx, rx) = worker(ctx.clone());
         Self {
             baseline: d.clone(),
-            dark: None,
             lang,
             d,
             tab: Tab::Styles,
@@ -325,8 +373,6 @@ impl Editor {
             filter: String::new(),
             zoom: 1.,
             expanded: false,
-            page: 0,
-            pages: 1,
             undo: Vec::new(),
             preview: None,
             id: 1,
@@ -344,19 +390,22 @@ impl Editor {
             favorites: Vec::new(),
             wall: false,
             close: false,
-            classic: false,
             wrong: false,
         }
     }
+
     fn is_en(&self) -> bool {
         self.lang == ResolvedLang::EnUs
     }
+
     fn tr<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
         if self.is_en() { en } else { zh }
     }
+
     fn say(&mut self, text: impl Into<String>) {
         self.notice = Some((text.into(), Instant::now() + Duration::from_secs(3)));
     }
+
     fn tick(&mut self, ctx: &egui::Context, shelf: &mut Shelf) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -367,7 +416,6 @@ impl Editor {
                     self.say(format!("{prefix}{e}"));
                 }
                 Done::ActionError(e) => {
-                    // Saving / collecting errors must NEVER stall future preview renders!
                     self.saving = false;
                     self.thumb_busy = false;
                     let prefix = self.tr("操作未完成 · ", "Action failed · ");
@@ -397,8 +445,6 @@ impl Editor {
                             );
                         }
                         self.drawn = id;
-                        self.pages = rendered.count;
-                        self.page = self.page.min(self.pages - 1);
                         self.preview = Some((texture(ctx, &rendered.bitmap), rendered.bitmap));
                     }
                 }
@@ -418,17 +464,19 @@ impl Editor {
             } else {
                 self.busy = self
                     .tx
-                    .send(Work::Preview(self.id, Box::new(self.d.clone()), self.page))
+                    .send(Work::Preview(self.id, Box::new(self.d.clone())))
                     .is_ok();
             }
         }
     }
+
     fn changed(&mut self, ctx: &egui::Context) {
         self.id += 1;
         self.wrong = false;
         self.next_render = Instant::now() + Duration::from_millis(64);
         ctx.request_repaint();
     }
+
     fn back(&mut self) {
         if self.expanded {
             self.expanded = false
@@ -442,37 +490,24 @@ impl Editor {
             self.close = true;
         }
     }
-    fn save(&mut self, zip: bool) {
+
+    fn save(&mut self) {
         if self.saving {
             return;
         }
-        let (ext, name) = if zip {
-            (
-                "zip",
-                self.tr("TocoReader-全部摘录.zip", "TocoReader-cards.zip")
-                    .to_owned(),
-            )
-        } else {
-            (
-                "png",
-                if self.is_en() {
-                    format!("TocoReader-card-{}.png", self.page + 1)
-                } else {
-                    format!("TocoReader-摘录-{}.png", self.page + 1)
-                },
-            )
-        };
+        let name = self.tr("TocoReader-摘录卡片.png", "TocoReader-card.png");
         if let Some(path) = rfd::FileDialog::new()
             .set_file_name(name)
-            .add_filter(ext.to_uppercase(), &[ext])
+            .add_filter("PNG", &["png"])
             .save_file()
         {
             self.saving = self
                 .tx
-                .send(Work::Save(Box::new(self.d.clone()), self.page, path, zip))
+                .send(Work::Save(Box::new(self.d.clone()), path))
                 .is_ok();
         }
     }
+
     fn copy(&mut self) {
         if self.drawn != self.id {
             let msg = self.tr("请等待预览更新", "Wait for preview to finish").to_owned();
@@ -498,6 +533,7 @@ impl Editor {
             self.say(msg);
         }
     }
+
     fn parameters(&mut self, import: bool) {
         let dialog = rfd::FileDialog::new().add_filter("JSON", &["json"]);
         if import {
@@ -543,38 +579,38 @@ impl Editor {
         }
     }
 }
+
 impl TocoReaderApp {
+    pub(super) fn open_card_studio(&mut self, draft: CardDraft) {
+        self.studio.reset();
+        self.card_export_modal = Some(draft);
+    }
+
     pub(super) fn show_paper_studio(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         let lang = self.lang();
-        let Some(state) = self.card_export_modal.as_mut() else {
+        let Some(draft) = self.card_export_modal.as_ref() else {
             return;
         };
         if try_pack().is_none() {
-            // Gracefully fall back to classic single-file exporter if external pack.bin is unavailable
-            state.classic = true;
+            self.card_export_modal = None;
+            self.show_toast(
+                ctx,
+                if lang == ResolvedLang::EnUs {
+                    "Card studio assets (pack.bin) not found"
+                } else {
+                    "未找到摘录卡片素材包 (pack.bin)"
+                },
+            );
             return;
         }
         let e = self
             .studio
             .editor
-            .get_or_insert_with(|| Box::new(Editor::new(ctx, state, lang)));
+            .get_or_insert_with(|| Box::new(Editor::new(ctx, draft, lang)));
         e.lang = lang;
         e.tick(ctx, &mut self.studio.shelf);
         e.ui(ctx, pal, &mut self.studio.shelf);
-        if e.classic {
-            state.classic = true;
-            let spec = &mut state.spec;
-            spec.quote = e.d.body.clone();
-            spec.note = e.d.note.clone();
-            spec.tags = e.d.tags.split_whitespace().map(String::from).collect();
-            spec.show_quote = e.d.show_quote;
-            spec.show_brand = e.d.show_brand;
-            spec.show_note = e.d.show_note;
-            spec.show_tags = e.d.show_tags;
-            spec.show_source = e.d.show_source;
-            spec.doc_title = e.d.book.clone();
-            self.studio.reset();
-        } else if e.close || e.wall {
+        if e.close || e.wall {
             let wall = e.wall;
             self.studio.reset();
             self.card_export_modal = None;
@@ -604,25 +640,22 @@ mod tests {
             &brand_png,
         )
         .unwrap();
-        let state = CardExportModalState::new(crate::card_export::ExcerptCardSpec::with_defaults(
+        let draft = CardDraft::new(
             "TocoReader 2026 年".into(),
             "".into(),
             vec!["灵感".into()],
             "文集.PDF".into(),
             2,
-            AnnoColor::Sky,
-            AppSettings::default().margin_note_style,
-            false,
             ResolvedLang::ZhCn,
-        ));
-        let d = Editor::new(&egui::Context::default(), &state, ResolvedLang::ZhCn).d;
+        );
+        let d = Editor::new(&egui::Context::default(), &draft, ResolvedLang::ZhCn).d;
         assert_eq!(
             (&*d.body, &*d.book, &*d.by, &*d.tags),
             ("TocoReader 2026 年", "文集", "第 3 页", "灵感")
         );
         assert_eq!(d.brand(), "TocoReader");
         let Done::Preview(_, page) =
-            execute(&mut renderer, Work::Preview(0, Box::new(d.clone()), 0)).unwrap()
+            execute(&mut renderer, Work::Preview(0, Box::new(d.clone()))).unwrap()
         else {
             panic!()
         };
@@ -631,11 +664,7 @@ mod tests {
             (1200, 600, 1)
         );
         let path = std::env::temp_dir().join(format!("toco-preview-{}.png", std::process::id()));
-        execute(
-            &mut renderer,
-            Work::Save(Box::new(d.clone()), 0, path.clone(), false),
-        )
-        .unwrap();
+        execute(&mut renderer, Work::Save(Box::new(d.clone()), path.clone())).unwrap();
         assert_eq!(
             crate::sys_integration::load_png_as_rgba(&path).unwrap().2,
             page.bitmap.rgba

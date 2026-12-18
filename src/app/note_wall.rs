@@ -5,8 +5,7 @@
 //! to `theme.rs` tokens (`MODAL_RADIUS`, `CONTROL_RADIUS`, `0.75px line_hair`).
 
 use super::*;
-use crate::card_export::{render_excerpt_card_rgba, unpremultiply_rgba, ExcerptCardSpec};
-use crate::sys_integration::save_rgba_as_png;
+use std::collections::HashSet;
 
 #[derive(Clone, Debug)]
 pub(super) struct CrossDocNoteEntry {
@@ -166,61 +165,6 @@ impl TocoReaderApp {
         }
 
         self.note_wall_cache.entries.clone()
-    }
-
-    pub(super) fn copy_excerpt_card_to_clipboard(
-        &mut self,
-        ctx: &egui::Context,
-        spec: ExcerptCardSpec,
-    ) {
-        let is_en = self.lang() == ResolvedLang::EnUs;
-        match render_excerpt_card_rgba(&spec) {
-            Ok((w, h, rgba)) => match copy_rgba_to_clipboard(w, h, &rgba) {
-                Ok(()) => {
-                    let msg = if is_en {
-                        "Copied excerpt card image to clipboard"
-                    } else {
-                        "已复制手帐摘录卡片图，可直接粘贴分享"
-                    };
-                    self.show_toast(ctx, msg);
-                }
-                Err(e) => self.show_toast(ctx, e),
-            },
-            Err(e) => self.show_toast(ctx, e),
-        }
-    }
-
-    pub(super) fn save_excerpt_card_png(&mut self, ctx: &egui::Context, spec: ExcerptCardSpec) {
-        let is_en = self.lang() == ResolvedLang::EnUs;
-        let clean = spec
-            .doc_title
-            .trim_end_matches(".pdf")
-            .trim_end_matches(".PDF");
-        let default_name = format!("{clean}_p{}_card.png", spec.page_num + 1);
-        let filter_name = if is_en { "PNG Image" } else { "PNG 图片" };
-        if let Some(dst) = rfd::FileDialog::new()
-            .set_file_name(&default_name)
-            .add_filter(filter_name, &["png"])
-            .save_file()
-        {
-            match render_excerpt_card_rgba(&spec) {
-                Ok((w, h, premul)) => {
-                    let straight = unpremultiply_rgba(&premul);
-                    match save_rgba_as_png(&dst, w, h, &straight) {
-                        Ok(()) => {
-                            let msg = if is_en {
-                                "Saved excerpt card image"
-                            } else {
-                                "已保存手帐摘录卡片图"
-                            };
-                            self.show_toast(ctx, msg);
-                        }
-                        Err(e) => self.show_toast(ctx, e),
-                    }
-                }
-                Err(e) => self.show_toast(ctx, e),
-            }
-        }
     }
 
     fn jump_to_cross_doc_note(&mut self, entry: &CrossDocNoteEntry) {
@@ -403,13 +347,16 @@ impl TocoReaderApp {
     }
 
     pub(crate) fn new_paper_card(&mut self) {
-        self.open_card_export_modal(ExcerptCardSpec::with_defaults(
-            "行到水穷处，\n坐看云起时。".to_owned(), String::new(), vec![], "终南别业".into(),
-            0, AnnoColor::Sky, self.settings.margin_note_style, self.palette().dark, self.lang(),
-        ));
-        if let Some(state) = self.card_export_modal.as_mut() {
-            state.saved = Some(serde_json::json!({"author":"王维", "by":""}));
-        }
+        let mut draft = card_studio::CardDraft::new(
+            "行到水穷处，\n坐看云起时。".to_owned(),
+            String::new(),
+            vec![],
+            "终南别业".into(),
+            0,
+            self.lang(),
+        );
+        draft.saved = Some(serde_json::json!({"author": "王维", "by": ""}));
+        self.open_card_studio(draft);
     }
 
     pub(super) fn show_note_wall_tab(&mut self, ui: &mut Ui, pal: &ThemePalette) {
@@ -466,8 +413,7 @@ impl TocoReaderApp {
 
         let note_style = self.settings.margin_note_style;
         let mut jump_to: Option<CrossDocNoteEntry> = None;
-        let mut copy_card_spec: Option<ExcerptCardSpec> = None;
-        let mut save_card_spec: Option<ExcerptCardSpec> = None;
+        let mut open_card_draft: Option<card_studio::CardDraft> = None;
 
         egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
                 ui.visuals_mut().extreme_bg_color = Color32::TRANSPARENT;
@@ -477,180 +423,133 @@ impl TocoReaderApp {
                     .show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
                         ui.spacing_mut().item_spacing.y = 10.0;
-                        if self.show_card_shelf(ui, pal) {
-                            return;
-                        }
-                        // Clean single-row search + Filter button (zero redundant "便签墙 0" title; colors & tags tucked inside Filter popover)
+
+                        // Single unified header row: section tabs + New card on the left,
+                        // Search + Filter on the right (when viewing Notes)!
                         let has_active_filter =
                             self.note_wall_color.is_some() || self.note_wall_tag.is_some();
                         let mut filter_btn_rect = Rect::NOTHING;
+                        let mut opened_new_card = false;
                         ui.horizontal(|ui| {
-                            // Compact search pill on the left
-                            let search_w = (ui.available_width() - 96.0).clamp(160.0, 280.0);
-                            let (search_r, _) =
-                                ui.allocate_exact_size(Vec2::new(search_w, 28.0), Sense::hover());
-                            ui.painter()
-                                .rect_filled(search_r, CONTROL_RADIUS, pal.bg_input);
-                            paint_icon(
-                                ui.painter(),
-                                Rect::from_center_size(
-                                    Pos2::new(search_r.left() + 14.0, search_r.center().y),
-                                    Vec2::splat(13.0),
-                                ),
-                                Icon::Search,
-                                pal.ink_muted,
-                            );
-                            let edit_r = Rect::from_min_max(
-                                Pos2::new(search_r.left() + 26.0, search_r.top() + 4.0),
-                                Pos2::new(search_r.right() - 8.0, search_r.bottom() - 4.0),
-                            );
-                            ui.scope_builder(
-                                egui::UiBuilder::new()
-                                    .max_rect(edit_r)
-                                    .layout(Layout::left_to_right(Align::Center)),
-                                |ui| {
-                                    ui.add_sized(
-                                        edit_r.size(),
-                                        TextEdit::singleline(&mut self.note_wall_query)
-                                            .id_salt("note_wall_search_edit")
-                                            .frame(Frame::NONE)
-                                            .margin(Margin::ZERO)
-                                            .vertical_align(Align::Center)
-                                            .font(caption())
-                                            .text_color(pal.ink_primary)
-                                            .hint_text(if is_en {
-                                                "Search notes, quotes, #tags…"
-                                            } else {
-                                                "搜索便签、摘录或 #标签…"
-                                            }),
+                            opened_new_card = self.show_card_shelf_tabs(ui, pal);
+                            if !opened_new_card && self.studio.shelf.section == card_studio::Section::Notes {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let flbl = if is_en { "Filter" } else { "筛选" };
+                                    let ftw = ui
+                                        .painter()
+                                        .layout_no_wrap(flbl.to_owned(), caption(), pal.ink_primary)
+                                        .size()
+                                        .x;
+                                    let (fr, fresp) = ui.allocate_exact_size(
+                                        Vec2::new(
+                                            ftw + if has_active_filter { 42.0 } else { 32.0 },
+                                            28.0,
+                                        ),
+                                        Sense::click(),
                                     );
-                                },
-                            );
+                                    filter_btn_rect = fr;
+                                    let fresp = fresp.on_hover_cursor(CursorIcon::PointingHand);
+                                    let f_open = self.note_wall_filter_open;
+                                    if f_open || has_active_filter {
+                                        ui.painter()
+                                            .rect_filled(fr, CONTROL_RADIUS, pal.active_gray);
+                                    } else if fresp.hovered() {
+                                        ui.painter()
+                                            .rect_filled(fr, CONTROL_RADIUS, pal.hover_gray);
+                                    }
+                                    paint_icon(
+                                        ui.painter(),
+                                        Rect::from_center_size(
+                                            Pos2::new(fr.left() + 14.0, fr.center().y),
+                                            Vec2::splat(13.5),
+                                        ),
+                                        if has_active_filter {
+                                            Icon::FilterActive
+                                        } else {
+                                            Icon::Filter
+                                        },
+                                        if f_open || has_active_filter || fresp.hovered() {
+                                            pal.ink_primary
+                                        } else {
+                                            pal.ink_secondary
+                                        },
+                                    );
+                                    ui.painter().text(
+                                        Pos2::new(fr.left() + 26.0, fr.center().y),
+                                        Align2::LEFT_CENTER,
+                                        flbl,
+                                        caption(),
+                                        if f_open || has_active_filter || fresp.hovered() {
+                                            pal.ink_primary
+                                        } else {
+                                            pal.ink_secondary
+                                        },
+                                    );
+                                    if has_active_filter {
+                                        ui.painter().circle_filled(
+                                            Pos2::new(fr.right() - 10.0, fr.center().y),
+                                            3.0,
+                                            pal.brand_accent,
+                                        );
+                                    }
+                                    if fresp.clicked() {
+                                        self.note_wall_filter_open = !self.note_wall_filter_open;
+                                    }
 
-                            // Filter button with active indicator dot
-                            ui.add_space(6.0);
-                            let flbl = if is_en { "Filter" } else { "筛选" };
-                            let ftw = ui
-                                .painter()
-                                .layout_no_wrap(flbl.to_owned(), caption(), pal.ink_primary)
-                                .size()
-                                .x;
-                            let (fr, fresp) = ui.allocate_exact_size(
-                                Vec2::new(ftw + if has_active_filter { 44.0 } else { 34.0 }, 28.0),
-                                Sense::click(),
-                            );
-                            filter_btn_rect = fr;
-                            let fresp = fresp.on_hover_cursor(CursorIcon::PointingHand);
-                            let f_open = self.note_wall_filter_open;
-                            if f_open || has_active_filter {
-                                ui.painter()
-                                    .rect_filled(fr, CONTROL_RADIUS, pal.active_gray);
-                            } else if fresp.hovered() {
-                                ui.painter()
-                                    .rect_filled(fr, CONTROL_RADIUS, pal.hover_gray);
-                            }
-                            paint_icon(
-                                ui.painter(),
-                                Rect::from_center_size(
-                                    Pos2::new(fr.left() + 14.0, fr.center().y),
-                                    Vec2::splat(13.5),
-                                ),
-                                if has_active_filter {
-                                    Icon::FilterActive
-                                } else {
-                                    Icon::Filter
-                                },
-                                if f_open || has_active_filter || fresp.hovered() {
-                                    pal.ink_primary
-                                } else {
-                                    pal.ink_secondary
-                                },
-                            );
-                            ui.painter().text(
-                                Pos2::new(fr.left() + 26.0, fr.center().y),
-                                Align2::LEFT_CENTER,
-                                flbl,
-                                caption(),
-                                if f_open || has_active_filter || fresp.hovered() {
-                                    pal.ink_primary
-                                } else {
-                                    pal.ink_secondary
-                                },
-                            );
-                            if has_active_filter {
-                                ui.painter().circle_filled(
-                                    Pos2::new(fr.right() - 10.0, fr.center().y),
-                                    3.2,
-                                    pal.brand_accent,
-                                );
-                            }
-                            if fresp.clicked() {
-                                self.note_wall_filter_open = !self.note_wall_filter_open;
-                            }
-
-                            // Active filter summary chip (click to clear quickly)
-                            if let Some(c) = self.note_wall_color {
-                                ui.add_space(4.0);
-                                let chip_lbl = format!("{} ×", c.name_for(lang));
-                                let cw = ui
-                                    .painter()
-                                    .layout_no_wrap(chip_lbl.clone(), caption(), pal.ink_primary)
-                                    .size()
-                                    .x;
-                                let (cr, cresp) = ui.allocate_exact_size(
-                                    Vec2::new(cw + 26.0, 24.0),
-                                    Sense::click(),
-                                );
-                                ui.painter()
-                                    .rect_filled(cr, CONTROL_RADIUS, pal.bg_subtle);
-                                ui.painter().circle_filled(
-                                    Pos2::new(cr.left() + 10.0, cr.center().y),
-                                    4.0,
-                                    c.swatch(),
-                                );
-                                ui.painter().text(
-                                    Pos2::new(cr.left() + 19.0, cr.center().y),
-                                    Align2::LEFT_CENTER,
-                                    chip_lbl,
-                                    caption(),
-                                    pal.ink_secondary,
-                                );
-                                if cresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                    self.note_wall_color = None;
-                                }
-                            }
-                            if let Some(ref tf) = self.note_wall_tag.clone() {
-                                ui.add_space(4.0);
-                                let chip_lbl = format!("#{tf} ×");
-                                let cw = ui
-                                    .painter()
-                                    .layout_no_wrap(chip_lbl.clone(), caption(), pal.accent_ink)
-                                    .size()
-                                    .x;
-                                let (cr, cresp) = ui.allocate_exact_size(
-                                    Vec2::new(cw + 16.0, 24.0),
-                                    Sense::click(),
-                                );
-                                ui.painter()
-                                    .rect_filled(cr, CONTROL_RADIUS, pal.brand_accent_soft);
-                                ui.painter().text(
-                                    cr.center(),
-                                    Align2::CENTER_CENTER,
-                                    chip_lbl,
-                                    caption(),
-                                    pal.accent_ink,
-                                );
-                                if cresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                    self.note_wall_tag = None;
-                                }
+                                    let search_w = (ui.available_width() - 8.0).clamp(110.0, 232.0);
+                                    let (search_r, _) = ui.allocate_exact_size(
+                                        Vec2::new(search_w, 28.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter()
+                                        .rect_filled(search_r, CONTROL_RADIUS, pal.bg_input);
+                                    paint_icon(
+                                        ui.painter(),
+                                        Rect::from_center_size(
+                                            Pos2::new(search_r.left() + 14.0, search_r.center().y),
+                                            Vec2::splat(13.0),
+                                        ),
+                                        Icon::Search,
+                                        pal.ink_muted,
+                                    );
+                                    let edit_r = Rect::from_min_max(
+                                        Pos2::new(search_r.left() + 26.0, search_r.top() + 4.0),
+                                        Pos2::new(search_r.right() - 8.0, search_r.bottom() - 4.0),
+                                    );
+                                    ui.scope_builder(
+                                        egui::UiBuilder::new()
+                                            .max_rect(edit_r)
+                                            .layout(Layout::left_to_right(Align::Center)),
+                                        |ui| {
+                                            ui.add_sized(
+                                                edit_r.size(),
+                                                TextEdit::singleline(&mut self.note_wall_query)
+                                                    .id_salt("note_wall_search_edit")
+                                                    .frame(Frame::NONE)
+                                                    .margin(Margin::ZERO)
+                                                    .vertical_align(Align::Center)
+                                                    .font(caption())
+                                                    .text_color(pal.ink_primary)
+                                                    .hint_text(if is_en {
+                                                        "Search notes or #tags…"
+                                                    } else {
+                                                        "搜索便签或 #标签…"
+                                                    }),
+                                            );
+                                        },
+                                    );
+                                });
                             }
                         });
+                        if opened_new_card || self.show_card_shelf_body(ui, pal) {
+                            return;
+                        }
 
                         if self.note_wall_filter_open {
                             let pop_w = 276.0f32.min((ctx.content_rect().width() - 24.0).max(200.0));
                             let pop_pos = Pos2::new(
-                                filter_btn_rect
-                                    .left()
+                                (filter_btn_rect.right() - pop_w)
                                     .clamp(10.0, (ctx.content_rect().right() - pop_w - 10.0).max(10.0)),
                                 filter_btn_rect.bottom() + 6.0,
                             );
@@ -1095,14 +994,7 @@ impl TocoReaderApp {
                                                 wall_dark,
                                             );
 
-                                            // Hover quick actions: copy / save shareable journal excerpt card!
-                                            let btn_copy_r = Rect::from_center_size(
-                                                Pos2::new(
-                                                    card_r.right() - insets.right - 26.0,
-                                                    foot_y,
-                                                ),
-                                                Vec2::splat(20.0),
-                                            );
+                                            // Single hover quick action: open native Paper Studio for this note
                                             let btn_save_r = Rect::from_center_size(
                                                 Pos2::new(
                                                     card_r.right() - insets.right - 5.0,
@@ -1110,14 +1002,6 @@ impl TocoReaderApp {
                                                 ),
                                                 Vec2::splat(20.0),
                                             );
-                                            let r_copy = ui
-                                                .interact(
-                                                    btn_copy_r,
-                                                    Id::new(("nw_copy_card", idx, entry.anno_id)),
-                                                    Sense::click(),
-                                                )
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .on_hover_text(t.copy_excerpt_card);
                                             let r_save = ui
                                                 .interact(
                                                     btn_save_r,
@@ -1126,45 +1010,33 @@ impl TocoReaderApp {
                                                 )
                                                 .on_hover_cursor(CursorIcon::PointingHand)
                                                 .on_hover_text(t.save_excerpt_card);
-                                            if cresp.hovered() || r_copy.hovered() || r_save.hovered()
-                                            {
-                                                for (br, r, ico) in [
-                                                    (btn_copy_r, &r_copy, Icon::CopyCard),
-                                                    (btn_save_r, &r_save, Icon::SaveCard),
-                                                ] {
-                                                    if r.hovered() {
-                                                        ui.painter().rect_filled(
-                                                            br,
-                                                            MICRO_RADIUS,
-                                                            np.tag_bg,
-                                                        );
-                                                    }
-                                                    paint_icon(
-                                                        ui.painter(),
-                                                        Rect::from_center_size(
-                                                            br.center(),
-                                                            Vec2::splat(14.5),
-                                                        ),
-                                                        ico,
-                                                        np.ink_secondary,
+                                            if cresp.hovered() || r_save.hovered() {
+                                                if r_save.hovered() {
+                                                    ui.painter().rect_filled(
+                                                        btn_save_r,
+                                                        MICRO_RADIUS,
+                                                        np.tag_bg,
                                                     );
                                                 }
+                                                paint_icon(
+                                                    ui.painter(),
+                                                    Rect::from_center_size(
+                                                        btn_save_r.center(),
+                                                        Vec2::splat(14.5),
+                                                    ),
+                                                    Icon::SaveCard,
+                                                    np.ink_secondary,
+                                                );
                                             }
-                                            let make_spec = || ExcerptCardSpec::with_defaults(
-                                                entry.quote.clone(),
-                                                entry.note.clone(),
-                                                entry.tags.clone(),
-                                                entry.doc_title.clone(),
-                                                entry.page,
-                                                entry.color,
-                                                note_style,
-                                                wall_dark,
-                                                lang,
-                                            );
-                                            if r_copy.clicked() {
-                                                copy_card_spec = Some(make_spec());
-                                            } else if r_save.clicked() {
-                                                save_card_spec = Some(make_spec());
+                                            if r_save.clicked() {
+                                                open_card_draft = Some(card_studio::CardDraft::new(
+                                                    entry.quote.clone(),
+                                                    entry.note.clone(),
+                                                    entry.tags.clone(),
+                                                    entry.doc_title.clone(),
+                                                    entry.page,
+                                                    lang,
+                                                ));
                                             } else if cresp.clicked() {
                                                 jump_to = Some(entry.clone());
                                             }
@@ -1174,11 +1046,8 @@ impl TocoReaderApp {
                     });
             });
 
-        if let Some(spec) = copy_card_spec {
-            self.copy_excerpt_card_to_clipboard(ctx, spec);
-        }
-        if let Some(spec) = save_card_spec {
-            self.open_card_export_modal(spec);
+        if let Some(draft) = open_card_draft {
+            self.open_card_studio(draft);
         }
         if let Some(entry) = jump_to {
             self.jump_to_cross_doc_note(&entry);
