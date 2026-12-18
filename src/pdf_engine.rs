@@ -2629,7 +2629,7 @@ mod tests {
         let settings = InterpreterSettings::default();
         let p0_text = extract_page_text(&pdf.pages()[0], &settings);
         assert!(
-            p0_text.full_text.contains("OpenPDF"),
+            p0_text.full_text.contains("TocoReader"),
             "extracted text was: {}",
             p0_text.full_text
         );
@@ -2711,7 +2711,7 @@ mod tests {
     #[test]
     fn mmap_loader_and_async_worker_stay_lazy_until_search_requested() {
         let tmp = std::env::temp_dir().join(format!(
-            "openpdf_mmap_worker_test_{}.pdf",
+            "tocoreader_mmap_worker_test_{}.pdf",
             std::process::id()
         ));
         let demo = build_demo_pdf();

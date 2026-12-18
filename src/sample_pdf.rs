@@ -6,14 +6,14 @@ pub fn build_demo_pdf() -> Vec<u8> {
         "0.96 0.96 0.97 rg 48 690 500 92 re f\n",
         "0.85 0.85 0.87 RG 0.8 w 48 690 500 92 re S\n",
         "0.10 0.10 0.11 rg\n",
-        "BT /F2 22 Tf 68 742 Td (OpenPDF Architectural Specification) Tj ET\n",
+        "BT /F2 22 Tf 68 742 Td (TocoReader Architectural Specification) Tj ET\n",
         "0.42 0.42 0.46 rg\n",
         "BT /F1 11 Tf 68 712 Td (Pure Rust PDF Reader - Right-Angle Minimalist Edition) Tj ET\n",
         "0.10 0.10 0.11 rg\n",
         "BT /F2 13 Tf 48 648 Td (1. Design Philosophy) Tj ET\n",
         "0.86 0.86 0.88 RG 0.6 w 48 640 m 548 640 l S\n",
         "0.14 0.14 0.16 rg\n",
-        "BT /F1 10.5 Tf 48 616 Td (OpenPDF eliminates visual clutter through strict right-angle geometry.) Tj ET\n",
+        "BT /F1 10.5 Tf 48 616 Td (TocoReader eliminates visual clutter through strict right-angle geometry.) Tj ET\n",
         "BT /F1 10.5 Tf 48 598 Td (Every surface is separated exclusively by 1px light-gray hairline borders.) Tj ET\n",
         "BT /F1 10.5 Tf 48 580 Td (Functional controls rely strictly on square-cornered icons without labels.) Tj ET\n",
         "BT /F1 10.5 Tf 48 562 Td (Expandable panels pair clean geometric icons with concise section names.) Tj ET\n",
@@ -40,7 +40,7 @@ pub fn build_demo_pdf() -> Vec<u8> {
         "BT /F2 10 Tf 430 330 Td (egui UI) Tj ET\n",
         "BT /F1 9 Tf 420 310 Td (Canvas + Notes) Tj ET\n",
         "0.55 0.55 0.60 rg\n",
-        "BT /F1 9 Tf 48 52 Td (Page 1 of 3  |  OpenPDF Verification Document) Tj ET\n"
+        "BT /F1 9 Tf 48 52 Td (Page 1 of 3  |  TocoReader Verification Document) Tj ET\n"
     );
 
     let page2_stream = concat!(
@@ -64,7 +64,7 @@ pub fn build_demo_pdf() -> Vec<u8> {
         "BT /F1 10.5 Tf 48 478 Td (Ctrl + Z / Y    Undo or redo annotation edits) Tj ET\n",
         "BT /F1 10.5 Tf 48 460 Td (Ctrl + S        Save annotations immediately) Tj ET\n",
         "0.55 0.55 0.60 rg\n",
-        "BT /F1 9 Tf 48 52 Td (Page 2 of 3  |  OpenPDF Verification Document) Tj ET\n"
+        "BT /F1 9 Tf 48 52 Td (Page 2 of 3  |  TocoReader Verification Document) Tj ET\n"
     );
 
     let page3_stream = concat!(
@@ -81,7 +81,7 @@ pub fn build_demo_pdf() -> Vec<u8> {
         "BT /F1 9.5 Tf 48 648 Td (Amber                 Sage                  Sky                   Rose) Tj ET\n",
         "BT /F1 10.5 Tf 48 600 Td (Search keyword check: Rust architecture minimalism right-angle hairline.) Tj ET\n",
         "0.55 0.55 0.60 rg\n",
-        "BT /F1 9 Tf 48 52 Td (Page 3 of 3  |  OpenPDF Verification Document) Tj ET\n"
+        "BT /F1 9 Tf 48 52 Td (Page 3 of 3  |  TocoReader Verification Document) Tj ET\n"
     );
 
     // Build exact PDF objects & xref table

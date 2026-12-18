@@ -505,7 +505,7 @@ pub struct SavedSignature {
     /// Width / height aspect ratio of the signature pad or imported image.
     #[serde(default = "default_sig_aspect")]
     pub aspect: f32,
-    /// Optional transparent PNG filename stored in `%APPDATA%\OpenPDF\note_assets\`.
+    /// Optional transparent PNG filename stored in `%APPDATA%\TocoReader\note_assets\`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_asset: Option<String>,
 }

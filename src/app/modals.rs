@@ -1,7 +1,7 @@
 //! Modal dialogs and transient overlays: properties, close confirmation, theme sync preview, password, and toasts.
 use super::*;
 
-impl OpenPdfApp {
+impl TocoReaderApp {
 
     pub(super) fn show_properties_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         let lang = self.lang();
@@ -218,7 +218,7 @@ impl OpenPdfApp {
             };
             let screen_w = ctx.content_rect().width();
             let max_text_w = (screen_w - 96.0).clamp(220.0, 640.0);
-            egui::Area::new(Id::new("openpdf_toast"))
+            egui::Area::new(Id::new("tocoreader_toast"))
                 .order(Order::Tooltip)
                 .anchor(anchor, offset)
                 .interactable(false)
@@ -509,7 +509,7 @@ impl OpenPdfApp {
         else {
             return;
         };
-        egui::Area::new(Id::new("openpdf_busy_pill"))
+        egui::Area::new(Id::new("tocoreader_busy_pill"))
             .order(Order::Tooltip)
             .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -56.0))
             .interactable(false)
@@ -1045,7 +1045,7 @@ impl OpenPdfApp {
                                     ui.add_sized(
                                         inner_edit.size(),
                                         TextEdit::singleline(&mut prompt.input)
-                                            .id_salt("openpdf_pw_input")
+                                            .id_salt("tocoreader_pw_input")
                                             .password(true)
                                             .frame(Frame::NONE)
                                             .margin(Margin::ZERO)

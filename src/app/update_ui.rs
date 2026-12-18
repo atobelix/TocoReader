@@ -2,7 +2,7 @@
 use super::*;
 use crate::updater::{format_bytes, launch_installer, UpdateStatus, RELEASES_PAGE_URL};
 
-impl OpenPdfApp {
+impl TocoReaderApp {
     pub(super) fn show_update_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         if !self.updater.modal_open {
             return;

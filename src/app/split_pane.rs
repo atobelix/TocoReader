@@ -1,7 +1,7 @@
 //! Full-featured right-hand comparison split pane sharing the main rendering & interaction pipeline.
 use super::*;
 
-impl OpenPdfApp {
+impl TocoReaderApp {
     /// Optional right-hand comparison split pane — full-featured reading view sharing the same
     /// rendering & interaction pipeline as the primary canvas (1:1 ViewportRegion up to 2000%,
     /// Two-Page Spread & Auto-Crop Margins, per-page highlight compositing, annotations & search
@@ -47,7 +47,7 @@ impl OpenPdfApp {
             .as_ref()
             .and_then(|m| m.path.clone());
 
-        egui::Panel::right("openpdf_split_pane")
+        egui::Panel::right("tocoreader_split_pane")
             .exact_size(pane_w)
             .frame(Frame::NONE.fill(pal.bg_canvas).inner_margin(Margin::ZERO))
             .show_separator_line(false)

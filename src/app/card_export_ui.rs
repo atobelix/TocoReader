@@ -6,6 +6,8 @@ use crate::card_export::{
 
 pub(super) struct CardExportModalState {
     pub spec: ExcerptCardSpec,
+    pub saved: Option<serde_json::Value>,
+    pub classic: bool,
     preview_tex: Option<(TextureHandle, [usize; 2])>,
     preview_dirty: bool,
 }
@@ -14,20 +16,27 @@ impl CardExportModalState {
     pub(super) fn new(spec: ExcerptCardSpec) -> Self {
         Self {
             spec,
+            saved: None,
+            classic: false,
             preview_tex: None,
             preview_dirty: true,
         }
     }
 }
 
-impl OpenPdfApp {
+impl TocoReaderApp {
     pub(super) fn open_card_export_modal(&mut self, spec: ExcerptCardSpec) {
+        self.studio.reset();
         self.card_export_modal = Some(CardExportModalState::new(spec));
         self.context_menu = None;
         self.context_submenu = None;
     }
 
     pub(super) fn show_card_export_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        if self.card_export_modal.as_ref().is_some_and(|state| !state.classic) {
+            self.show_paper_studio(ctx,pal);
+            return;
+        }
         let Some(mut state) = self.card_export_modal.take() else {
             return;
         };

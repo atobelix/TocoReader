@@ -59,16 +59,17 @@ fn collect_notes_from_store(
     }
 }
 
-impl OpenPdfApp {
+impl TocoReaderApp {
     /// Cached cross-document note index: eliminates 60fps synchronous disk reads & JSON parsing.
     /// Open tabs refresh instantly when `annotations.revision` changes; disk sidecars re-parse ONLY
     /// when a sidecar's `mtime` changes (checked at most once every 2.0s or on explicit invalidation).
     pub(super) fn collect_cross_doc_notes(&mut self, now: f64) -> Vec<CrossDocNoteEntry> {
-        let open_sig: Vec<(u64, u64)> = self
+        let open_sig: Vec<(usize, u64, u64)> = self
             .tabs
             .iter()
-            .filter(|t| !t.is_blank)
-            .map(|t| (t.doc_id, t.annotations.revision))
+            .enumerate()
+            .filter(|(_, t)| !t.is_blank && !t.is_note_wall)
+            .map(|(i, t)| (i, t.doc_id, t.annotations.revision))
             .collect();
         let open_changed = open_sig != self.note_wall_cache.open_tabs_sig;
         let check_disk = self.note_wall_cache.dirty
@@ -135,7 +136,7 @@ impl OpenPdfApp {
 
             // 1) All currently open tabs (live in-memory state takes precedence)
             for (ti, tab) in self.tabs.iter().enumerate() {
-                if tab.is_blank {
+                if tab.is_blank || tab.is_note_wall {
                     continue;
                 }
                 let p = tab.meta.as_ref().and_then(|m| m.path.clone());
@@ -263,7 +264,10 @@ impl OpenPdfApp {
             pal.bg_subtle
         };
         p.rect_filled(btn_r, CONTROL_RADIUS, fill);
-        let lbl = if is_en {
+        let active_wall = self.on_note_wall();
+        let lbl = if active_wall {
+            if is_en { "＋ New excerpt card" } else { "＋ 制作摘录卡片" }.to_owned()
+        } else if is_en {
             format!("Open Note Wall ({})", entries.len())
         } else {
             format!("展开便签卡片墙 ({})", entries.len())
@@ -276,7 +280,7 @@ impl OpenPdfApp {
             pal.ink_primary,
         );
         if btn_resp.clicked() {
-            self.note_wall_open = true;
+            if active_wall { self.new_paper_card(); } else { self.open_note_wall_tab(); }
         }
         ui.add_space(6.0);
 
@@ -382,40 +386,37 @@ impl OpenPdfApp {
         }
     }
 
-    /// Full-canvas serene Sticky-Note Wall modal displaying cross-document notes in real stationery style.
-    pub(super) fn show_note_wall_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
-        if !self.note_wall_open {
-            return;
+    pub(super) fn on_note_wall(&self) -> bool {
+        self.current_tab().is_some_and(|tab| tab.is_note_wall)
+    }
+
+    pub(super) fn open_note_wall_tab(&mut self) {
+        let index = self.tabs.iter().position(|t| t.is_note_wall).unwrap_or_else(|| {
+            let mut tab = DocTab::new(self.next_doc_id, self.tr().note_wall.to_owned(), &self.settings);
+            self.next_doc_id += 1;
+            tab.is_note_wall = true;
+            self.tabs.push(tab);
+            self.tabs.len() - 1
+        });
+        self.switch_to_tab(index);
+    }
+
+    pub(crate) fn new_paper_card(&mut self) {
+        self.open_card_export_modal(ExcerptCardSpec::with_defaults(
+            "行到水穷处，\n坐看云起时。".to_owned(), String::new(), vec![], "终南别业".into(),
+            0, AnnoColor::Sky, self.settings.margin_note_style, self.palette().dark, self.lang(),
+        ));
+        if let Some(state) = self.card_export_modal.as_mut() {
+            state.saved = Some(serde_json::json!({"author":"王维", "by":""}));
         }
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.note_wall_open = false;
-            return;
-        }
+    }
+
+    pub(super) fn show_note_wall_tab(&mut self, ui: &mut Ui, pal: &ThemePalette) {
+        let context = ui.ctx().clone();
+        let ctx = &context;
         let lang = self.lang();
         let t = strings(lang);
         let is_en = lang == ResolvedLang::EnUs;
-        let screen = ctx.content_rect();
-
-        // Backdrop
-        egui::Area::new(Id::new("note_wall_backdrop"))
-            .order(Order::Middle)
-            .fixed_pos(screen.min)
-            .show(ctx, |ui| {
-                let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter()
-                    .rect_filled(r, CornerRadius::ZERO, pal.modal_backdrop);
-                if resp.clicked() {
-                    self.note_wall_open = false;
-                }
-            });
-
-        let modal_w = (screen.width() - 56.0).clamp(620.0, 1080.0);
-        let modal_h = (screen.height() - 56.0).clamp(440.0, 780.0);
-        let pos = Pos2::new(
-            (screen.center().x - modal_w * 0.5).round(),
-            (screen.center().y - modal_h * 0.5).round(),
-        );
-
         let now = ctx.input(|i| i.time);
         let all_entries = self.collect_cross_doc_notes(now);
         let mut all_tags: Vec<String> = Vec::new();
@@ -463,28 +464,22 @@ impl OpenPdfApp {
         let wall_dark = pal.dark;
 
         let note_style = self.settings.margin_note_style;
-        let mut close_wall = false;
         let mut jump_to: Option<CrossDocNoteEntry> = None;
         let mut copy_card_spec: Option<ExcerptCardSpec> = None;
         let mut save_card_spec: Option<ExcerptCardSpec> = None;
 
-        egui::Area::new(Id::new("note_wall_modal"))
-            .order(Order::Foreground)
-            .fixed_pos(pos)
-            .show(ctx, |ui| {
+        egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
                 ui.visuals_mut().extreme_bg_color = Color32::TRANSPARENT;
                 Frame::NONE
                     .fill(pal.bg_popover)
-                    .corner_radius(MODAL_RADIUS)
-                    .stroke(Stroke::new(0.75, pal.line_hair))
-                    .shadow(pal.popover_shadow)
                     .inner_margin(Margin::same(22))
                     .show(ui, |ui| {
-                        ui.set_width(modal_w - 44.0);
-                        ui.set_height(modal_h - 44.0);
+                        ui.set_min_size(ui.available_size());
                         ui.spacing_mut().item_spacing.y = 10.0;
-
-                        // 1) Header row: Title + count + search + close
+                        if self.show_card_shelf(ui, pal) {
+                            return;
+                        }
+                        // Note title, count and search
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(t.note_wall)
@@ -499,25 +494,9 @@ impl OpenPdfApp {
                             );
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_button_sized(
-                                    ui,
-                                    pal,
-                                    Icon::Close,
-                                    Vec2::splat(28.0),
-                                    13.0,
-                                    false,
-                                    true,
-                                    t.close,
-                                )
-                                .clicked()
-                                {
-                                    close_wall = true;
-                                }
-                                ui.add_space(8.0);
-
                                 // Compact search pill
                                 let (search_r, _) =
-                                    ui.allocate_exact_size(Vec2::new(200.0, 28.0), Sense::hover());
+                                    ui.allocate_exact_size(Vec2::new(ui.available_width().min(220.0), 28.0), Sense::hover());
                                 ui.painter()
                                     .rect_filled(search_r, CONTROL_RADIUS, pal.bg_input);
                                 paint_icon(
@@ -632,7 +611,6 @@ impl OpenPdfApp {
                         Frame::NONE
                             .fill(stage_bg)
                             .corner_radius(POPOVER_ITEM_RADIUS)
-                            .stroke(Stroke::new(0.75, pal.line_hair))
                             .inner_margin(Margin::same(16))
                             .show(ui, |ui| {
                                 ui.set_min_size(Vec2::new(
@@ -1003,9 +981,6 @@ impl OpenPdfApp {
                     });
             });
 
-        if close_wall {
-            self.note_wall_open = false;
-        }
         if let Some(spec) = copy_card_spec {
             self.copy_excerpt_card_to_clipboard(ctx, spec);
         }
@@ -1013,7 +988,6 @@ impl OpenPdfApp {
             self.open_card_export_modal(spec);
         }
         if let Some(entry) = jump_to {
-            self.note_wall_open = false;
             self.jump_to_cross_doc_note(&entry);
         }
     }

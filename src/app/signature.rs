@@ -1,6 +1,6 @@
 //! Transparent Handwritten & Cutout-Image Electronic Signature Studio.
 //!
-//! Strictly adheres to OpenPDF's `theme.rs` tokens (`MODAL_RADIUS`, `POPOVER_ITEM_RADIUS`,
+//! Strictly adheres to TocoReader's `theme.rs` tokens (`MODAL_RADIUS`, `POPOVER_ITEM_RADIUS`,
 //! `CONTROL_RADIUS`, `PILL_RADIUS`, `0.75px line_hair`). Uses serene low-glare dark drafting
 //! surfaces in Dark mode (never blinding white slabs), crisp ink swatches with visible contrast
 //! rings, smooth vector ink drawing, white-background PNG auto-cutout, and instant click-to-place.
@@ -83,7 +83,7 @@ fn smooth_stroke(pts: &[[f32; 2]]) -> Vec<[f32; 2]> {
     out
 }
 
-impl OpenPdfApp {
+impl TocoReaderApp {
     pub(super) fn open_signature_modal(&mut self) {
         self.signature_modal_open = true;
         self.sig_replay_start = None;
@@ -545,7 +545,7 @@ impl OpenPdfApp {
                             ui.painter().line(pts, Stroke::new(2.2, live_ink));
                         }
 
-                        // 5) Footer aligned to OpenPDF modal pill button tokens (34px height, PILL_RADIUS)
+                        // 5) Footer aligned to TocoReader modal pill button tokens (34px height, PILL_RADIUS)
                         ui.add_space(2.0);
                         ui.horizontal(|ui| {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

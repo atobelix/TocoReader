@@ -241,7 +241,7 @@ mod tests {
     #[test]
     fn disk_cover_cache_roundtrips_validates_mtime_and_recovers_from_corruption() {
         let root = std::env::temp_dir().join(format!(
-            "openpdf_cover_cache_test_{}",
+            "tocoreader_cover_cache_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);

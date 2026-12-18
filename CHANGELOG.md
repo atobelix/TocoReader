@@ -2,6 +2,13 @@
 
 All notable changes to **TocoReader** are documented in this file.
 
+## [0.1.1]
+
+- Added the native Rust paper editor. It renders textured bookmarks, multi-page reading cards and mixed Chinese/Latin vertical text. Copy, PNG and ZIP use the same rasterizer.
+- Moved the note wall into a document tab with separate collections for cards and reusable styles. Styles omit personal content.
+- Added optional contrast adjustment, undo, ornament unlocking, case-insensitive palette import and independent metadata controls.
+- Kept classic card export and unified TocoReader naming across the application.
+
 ## [0.1.0] - 2026-12-17
 
 ### Highlights

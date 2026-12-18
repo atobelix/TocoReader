@@ -1,7 +1,7 @@
 //! Per-page pointer, link, text selection, and annotation drag interaction.
 use super::*;
 
-impl OpenPdfApp {
+impl TocoReaderApp {
     pub(super) fn handle_page_interaction(
         &mut self,
         ui: &mut Ui,

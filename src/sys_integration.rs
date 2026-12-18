@@ -339,7 +339,7 @@ pub fn save_rgba_as_png(path: &Path, width: usize, height: usize, rgba: &[u8]) -
 }
 
 #[cfg_attr(target_os = "windows", allow(dead_code))]
-fn decode_png_bytes_to_rgba(raw: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+pub(crate) fn decode_png_bytes_to_rgba(raw: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     decode_png_reader(std::io::Cursor::new(raw))
 }
 

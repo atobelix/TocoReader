@@ -53,6 +53,7 @@ mod canvas_input;
 mod canvas_margin;
 mod canvas_popovers;
 mod card_export_ui;
+mod card_studio;
 mod chrome;
 mod doc_panels;
 mod home;
@@ -441,7 +442,7 @@ struct NoteWallCache {
     /// Merged cross-document note list (open tabs + disk sidecars).
     entries: Vec<note_wall::CrossDocNoteEntry>,
     /// Signature of open tabs `(doc_id, annotation_revision)` used to detect in-memory edits.
-    open_tabs_sig: Vec<(u64, u64)>,
+    open_tabs_sig: Vec<(usize, u64, u64)>,
     /// Last egui time when disk mtimes were checked.
     last_disk_check: f64,
     /// Set to true whenever tabs, annotations, library, or aliases change.
@@ -677,6 +678,7 @@ enum ContextMenuKind {
 struct DocTab {
     doc_id: u64,
     is_blank: bool,
+    is_note_wall: bool,
     pending_name: String,
     meta: Option<DocumentMeta>,
     load_error: Option<String>,
@@ -780,6 +782,7 @@ impl DocTab {
         Self {
             doc_id,
             is_blank: false,
+            is_note_wall: false,
             pending_name,
             meta: None,
             load_error: None,
@@ -1336,7 +1339,7 @@ impl DocTab {
     }
 }
 
-pub struct OpenPdfApp {
+pub struct TocoReaderApp {
     engine: PdfEngine,
     settings: AppSettings,
     next_doc_id: u64,
@@ -1437,8 +1440,8 @@ pub struct OpenPdfApp {
     note_image_textures: HashMap<String, (TextureHandle, [usize; 2], u64)>,
     /// Currently open lightbox filename when clicking an attached sticky-note image.
     note_image_lightbox: Option<String>,
-    /// Full-canvas cross-document Sticky-Note Wall modal state + cached index.
-    note_wall_open: bool,
+    /// One wall tab per window. Cards use a separate local shelf, never PDF sidecars.
+    studio: card_studio::Studio,
     note_wall_query: String,
     note_wall_color: Option<AnnoColor>,
     note_wall_tag: Option<String>,
@@ -1470,7 +1473,7 @@ pub struct OpenPdfApp {
     wheel_zoom_streak: f32,
 }
 
-impl OpenPdfApp {
+impl TocoReaderApp {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: LaunchOptions) -> Self {
         Self::with_settings(&cc.egui_ctx, opts, AppSettings::load())
     }
@@ -1617,7 +1620,7 @@ impl OpenPdfApp {
             pinned_link_previews: Vec::new(),
             note_image_textures: HashMap::new(),
             note_image_lightbox: None,
-            note_wall_open: false,
+            studio: card_studio::Studio::default(),
             note_wall_query: String::new(),
             note_wall_color: None,
             note_wall_tag: None,
@@ -1673,6 +1676,9 @@ impl OpenPdfApp {
         if app.tabs.is_empty() {
             app.open_blank_tab();
         }
+        if opts.open_sidebar_tab == Some(SidebarTab::NoteWall) {
+            app.open_note_wall_tab();
+        }
         if opts.open_split && !app.tabs.is_empty() {
             let right_idx = if app.tabs.len() >= 2 { 0 } else { app.active_tab };
             app.split_pane = Some(SplitPaneState::new(right_idx, 0, Some(0)));
@@ -1695,7 +1701,6 @@ impl OpenPdfApp {
             || self.footer_menu_open
             || self.settings_open
             || self.properties_open
-            || self.note_wall_open
             || self.signature_modal_open
             || self.card_export_modal.is_some()
             || self.note_image_lightbox.is_some()
@@ -2178,7 +2183,7 @@ impl OpenPdfApp {
         let tx = self.bg_file_op_tx.clone();
         let repaint = ctx.clone();
         std::thread::Builder::new()
-            .name(format!("openpdf-embed-{doc_id}"))
+            .name(format!("tocoreader-embed-{doc_id}"))
             .spawn(move || {
                 if let Some(h) = stop_handle {
                     h.stop_and_wait();
@@ -2340,7 +2345,7 @@ impl OpenPdfApp {
         let tx = self.bg_file_op_tx.clone();
         let repaint = ctx.clone();
         std::thread::Builder::new()
-            .name(format!("openpdf-org-{doc_id}"))
+            .name(format!("tocoreader-org-{doc_id}"))
             .spawn(move || {
                 if let Some(h) = stop_handle {
                     h.stop_and_wait();
@@ -2521,7 +2526,7 @@ impl OpenPdfApp {
             let tx = self.bg_file_op_tx.clone();
             let repaint = ctx.clone();
             std::thread::Builder::new()
-                .name(format!("openpdf-extract-{doc_id}"))
+                .name(format!("tocoreader-extract-{doc_id}"))
                 .spawn(move || {
                     let res = std::fs::read(&src_path)
                         .map_err(|e| e.to_string())
@@ -2723,7 +2728,7 @@ impl OpenPdfApp {
             let tx = self.bg_file_op_tx.clone();
             let repaint = ctx.clone();
             std::thread::Builder::new()
-                .name(format!("openpdf-export-{doc_id}"))
+                .name(format!("tocoreader-export-{doc_id}"))
                 .spawn(move || {
                     let res = export_annotated_pdf(
                         &src_path,
@@ -2988,7 +2993,7 @@ impl OpenPdfApp {
     fn open_demo_tabs(&mut self) {
         let id1 = self.next_doc_id;
         self.next_doc_id += 1;
-        let mut tab1 = DocTab::new(id1, "OpenPDF Specification.pdf".into(), &self.settings);
+        let mut tab1 = DocTab::new(id1, "TocoReader Specification.pdf".into(), &self.settings);
         let h_id = tab1.annotations.add(
             0,
             AnnoColor::Amber,
@@ -2999,7 +3004,7 @@ impl OpenPdfApp {
                     x1: 0.62,
                     y1: 0.273,
                 }],
-                text: "OpenPDF eliminates visual clutter through strict right-angle geometry."
+                text: "TocoReader eliminates visual clutter through strict right-angle geometry."
                     .into(),
             },
         );
@@ -3032,7 +3037,7 @@ impl OpenPdfApp {
         self.tabs.push(tab1);
         self.engine.send(EngineCommand::LoadBytes {
             doc_id: id1,
-            name: "OpenPDF Specification.pdf".into(),
+            name: "TocoReader Specification.pdf".into(),
             bytes: build_demo_pdf(),
         });
 
@@ -3683,6 +3688,7 @@ impl OpenPdfApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.card_export_modal.is_some() { return; }
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
             if let Some(path) = file.path
@@ -3799,10 +3805,10 @@ impl OpenPdfApp {
         if open_file {
             self.open_files_dialog();
         }
-        if print_file && !self.tabs.is_empty() {
+        if print_file && !self.tabs.is_empty() && !self.on_note_wall() {
             self.print_current_doc(ctx);
         }
-        if doc_props && !self.tabs.is_empty() {
+        if doc_props && !self.tabs.is_empty() && !self.on_note_wall() {
             self.properties_open = !self.properties_open;
         }
         if close_tab && !self.tabs.is_empty() {
@@ -3811,7 +3817,7 @@ impl OpenPdfApp {
         if reopen_tab {
             self.reopen_closed_tab(ctx);
         }
-        if toggle_bookmark {
+        if toggle_bookmark && !self.on_note_wall() {
             self.toggle_page_bookmark(ctx);
         }
         if !typing && !self.settings_open && self.current_tab().is_some_and(|t| t.meta.is_some())
@@ -3829,7 +3835,7 @@ impl OpenPdfApp {
                 ToolMode::Snapshot
             };
         }
-        if toggle_split {
+        if toggle_split && !self.on_note_wall() {
             self.toggle_split_view(ctx);
         }
         if toggle_crop && self.current_tab().is_some_and(|t| t.meta.is_some()) {
@@ -3920,8 +3926,6 @@ impl OpenPdfApp {
                 self.note_image_lightbox = None;
             } else if self.card_export_modal.is_some() {
                 self.card_export_modal = None;
-            } else if self.note_wall_open {
-                self.note_wall_open = false;
             } else if self.page_thumb_menu.is_some() {
                 self.page_thumb_menu = None;
             } else if self.global_search_open {
@@ -3972,12 +3976,13 @@ impl OpenPdfApp {
                     tab.annotations.reset_text_undo_coalescing();
                 } else if self.tool != ToolMode::Select {
                     self.tool = ToolMode::Select;
-                } else if self.markup_open && !tab.is_blank {
+                } else if self.markup_open && !tab.is_blank && !tab.is_note_wall {
                     self.toggle_markup();
                 }
             }
         }
 
+        if self.on_note_wall() { return; }
         let mut saved_toast = false;
         let smart_copy = self.settings.smart_copy_text;
         let copy_from_split = do_copy
@@ -4262,7 +4267,7 @@ impl OpenPdfApp {
                 || self.doc_find_open
                 || self.global_search_open
                 || self.properties_open
-                || self.note_wall_open
+                || self.on_note_wall()
                 || self.toolbar_dropdown.is_some()
                 || self.context_menu.is_some())
         {
@@ -4271,7 +4276,7 @@ impl OpenPdfApp {
         let pal = self.palette();
         let immersive_fs = self.is_immersive_fullscreen(&ctx);
 
-        if immersive_fs {
+        if immersive_fs && !self.on_note_wall() {
             // True Immersive Fullscreen: 100% document canvas, hover top edge to reveal floating tools!
             self.show_split_pane(ui, &pal);
             self.show_canvas(ui, &pal);
@@ -4281,10 +4286,16 @@ impl OpenPdfApp {
             // Full-height Docked Workspace Sidebar FIRST (pushes BOTH Top Tab Bar AND Main Content right together!)
             let sidebar_w = self.show_sidebar_drawer(ui, &pal);
             self.show_titlebar_and_tabs(ui, &pal, sidebar_w);
-            self.show_reader_bar(ui, &pal);
-            let doc_nav_edge = self.show_doc_nav_drawer(ui, &pal);
-            self.show_split_pane(ui, &pal);
-            self.show_canvas(ui, &pal);
+            let doc_nav_edge = if self.on_note_wall() {
+                self.show_note_wall_tab(ui, &pal);
+                None
+            } else {
+                self.show_reader_bar(ui, &pal);
+                let edge = self.show_doc_nav_drawer(ui, &pal);
+                self.show_split_pane(ui, &pal);
+                self.show_canvas(ui, &pal);
+                edge
+            };
             // Flicker-free permanent chrome & resize handles rendered directly inside root `ui` right above panels (still below all modals/popovers!)
             self.show_top_left_chrome(ui, &pal, sidebar_w);
             self.show_panel_resize_handles(ui, &pal, sidebar_w, doc_nav_edge);
@@ -4304,7 +4315,6 @@ impl OpenPdfApp {
         self.show_password_modal(&ctx, &pal);
         self.show_link_hover_preview_card(&ctx, &pal);
         self.show_note_image_lightbox(&ctx, &pal);
-        self.show_note_wall_modal(&ctx, &pal);
         self.show_card_export_modal(&ctx, &pal);
         self.show_signature_modal(&ctx, &pal);
         self.show_update_modal(&ctx, &pal);
@@ -4356,7 +4366,7 @@ impl OpenPdfApp {
     }
 }
 
-impl eframe::App for OpenPdfApp {
+impl eframe::App for TocoReaderApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }

@@ -68,7 +68,7 @@ fn open_button(ui: &mut Ui, pal: &ThemePalette, rect: Rect, label: &str, tip: &s
         .clicked()
 }
 
-impl OpenPdfApp {
+impl TocoReaderApp {
     pub(super) fn show_welcome_state(&mut self, ui: &mut Ui, pal: &ThemePalette) {
         let t = self.tr();
         let recents = self.settings.recent_files.clone();

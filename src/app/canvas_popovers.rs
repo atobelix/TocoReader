@@ -1,7 +1,7 @@
 //! Floating in-canvas popovers, annotation inspector, and context menus.
 use super::*;
 
-impl OpenPdfApp {
+impl TocoReaderApp {
     pub(super) fn show_freetext_popup(
         &mut self,
         ctx: &egui::Context,
@@ -1248,7 +1248,7 @@ impl OpenPdfApp {
         let mut sub_trigger_rect: Option<Rect> = None;
 
         // Concentric 20px outer / 8px padding / 12px row radius for refined visual alignment
-        let resp = egui::Area::new(Id::new("openpdf_context_menu"))
+        let resp = egui::Area::new(Id::new("tocoreader_context_menu"))
             .order(Order::Foreground)
             .fixed_pos(menu_pos)
             .show(ctx, |ui| {
@@ -1427,6 +1427,9 @@ impl OpenPdfApp {
                                         AnnotationKind::Note { content, .. } => {
                                             (String::new(), content.clone())
                                         }
+                                        AnnotationKind::FreeText { content, .. } => {
+                                            (content.clone(), anno_snap.comment.clone())
+                                        }
                                         AnnotationKind::Highlight { text, .. }
                                         | AnnotationKind::Underline { text, .. }
                                         | AnnotationKind::Strikeout { text, .. } => {
@@ -1520,8 +1523,8 @@ impl OpenPdfApp {
                                         sub_anchor = Some((sub_kind, mr.rect.top() - 8.0));
                                         sub_trigger_rect = Some(mr.rect);
                                     }
-                                    if menu_row(ui, pal, Icon::CopyCard, t.copy_excerpt_card, "") {
-                                        if let Some(sel) = self.tabs[self.active_tab].selection.take() {
+                                    if menu_row(ui, pal, Icon::SaveCard, t.save_excerpt_card, "") {
+                                        if let Some(sel) = self.tabs[self.active_tab].selection.as_ref() {
                                             let raw = sel.full_text();
                                             let quote = if self.settings.smart_copy_text {
                                                 smart_clean_copied_text(&raw)
@@ -1759,7 +1762,7 @@ impl OpenPdfApp {
                 TITLEBAR_HEIGHT + 4.0,
                 (content.bottom() - 196.0).max(TITLEBAR_HEIGHT + 4.0),
             );
-            let sresp = egui::Area::new(Id::new("openpdf_context_submenu"))
+            let sresp = egui::Area::new(Id::new("tocoreader_context_submenu"))
                 .order(Order::Tooltip)
                 .fixed_pos(Pos2::new(sub_x, sub_y))
                 .show(ctx, |ui| {

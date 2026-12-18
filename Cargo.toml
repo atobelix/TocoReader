@@ -1,9 +1,9 @@
 [package]
-name = "openpdf"
-version = "0.1.0"
+name = "tocoreader"
+version = "0.1.1"
 edition = "2024"
 authors = ["atolix <101154387+atobelix@users.noreply.github.com>"]
-description = "TocoReader — High-performance pure-Rust offline desktop PDF reader and annotator."
+description = "TocoReader — Offline desktop PDF reader with a native Rust vector engine and excerpt cards."
 license-file = "LICENSE"
 repository = "https://github.com/atobelix/TocoReader"
 homepage = "https://github.com/atobelix/TocoReader"
@@ -16,6 +16,8 @@ name = "TocoReader"
 path = "src/main.rs"
 
 [dependencies]
+tocoreader-card-pack = { path = "vendor/card-pack" }
+base64 = "0.22"
 eframe = ">=0.31, <0.38"
 flate2 = "1"
 hayro = "0.10"

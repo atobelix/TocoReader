@@ -172,7 +172,7 @@ pub(crate) fn downsample_white_mask(pixmap: &Pixmap, dst_size: u16, ss: u16) -> 
 fn get_or_load_icon_texture(ctx: &egui::Context, icon: Icon, phys_px: u16) -> TextureHandle {
     let key = (icon, phys_px);
     if let Some(tex) = ctx.data_mut(|d| {
-        d.get_temp::<IconTextureCache>(Id::new("openpdf_icon_tex_cache"))
+        d.get_temp::<IconTextureCache>(Id::new("tocoreader_icon_tex_cache"))
             .and_then(|c| c.textures.get(&key).cloned())
     }) {
         return tex;
@@ -184,12 +184,12 @@ fn get_or_load_icon_texture(ctx: &egui::Context, icon: Icon, phys_px: u16) -> Te
         rasterize_svg_icon(icon.svg_source(), phys_px)
     };
     let tex = ctx.load_texture(
-        format!("openpdf_icon_{icon:?}_{phys_px}"),
+        format!("tocoreader_icon_{icon:?}_{phys_px}"),
         image,
         TextureOptions::LINEAR,
     );
     ctx.data_mut(|d| {
-        let cache = d.get_temp_mut_or_default::<IconTextureCache>(Id::new("openpdf_icon_tex_cache"));
+        let cache = d.get_temp_mut_or_default::<IconTextureCache>(Id::new("tocoreader_icon_tex_cache"));
         if cache.textures.len() > 512 {
             cache.textures.clear();
         }
@@ -610,7 +610,7 @@ pub fn paint_svg_path(
     let stroke_bucket = (stroke_w * 20.0).round() as u16;
     let key = (cache_key.to_owned(), stroke_bucket, phys_px);
     let existing = ctx.data_mut(|d| {
-        d.get_temp::<SvgPathCache>(Id::new("openpdf_svg_path_cache"))
+        d.get_temp::<SvgPathCache>(Id::new("tocoreader_svg_path_cache"))
             .and_then(|c| c.textures.get(&key).cloned())
     });
     let tex = if let Some(t) = existing {
@@ -618,12 +618,12 @@ pub fn paint_svg_path(
     } else {
         let img = rasterize_path_d(path_d, stroke_w as f64, phys_px);
         let t = ctx.load_texture(
-            format!("openpdf_cat_icon_{cache_key}_{stroke_bucket}_{phys_px}"),
+            format!("tocoreader_cat_icon_{cache_key}_{stroke_bucket}_{phys_px}"),
             img,
             TextureOptions::LINEAR,
         );
         ctx.data_mut(|d| {
-            let cache = d.get_temp_mut_or_default::<SvgPathCache>(Id::new("openpdf_svg_path_cache"));
+            let cache = d.get_temp_mut_or_default::<SvgPathCache>(Id::new("tocoreader_svg_path_cache"));
             if cache.textures.len() > 512 {
                 cache.textures.clear();
             }

@@ -25,7 +25,7 @@ pub struct ExportBytesResult {
     pub assigned_native_objs: Vec<(u64, (u32, u16))>,
 }
 
-/// Export a standard PDF file containing all OpenPDF annotations appended cleanly via an
+/// Export a standard PDF file containing all TocoReader annotations appended cleanly via an
 /// incremental update (preserves original document streams & fidelity 100%, viewable in
 /// Adobe Acrobat, Edge, Chrome, Foxit, Preview, etc.).
 pub fn export_annotated_pdf(
@@ -1132,7 +1132,7 @@ mod tests {
                         x1: 0.5,
                         y1: 0.23,
                     }],
-                    text: "OpenPDF".into(),
+                    text: "TocoReader".into(),
                 },
                 comment: "测试批注".into(),
                 tags: vec!["重点".into()],
@@ -1443,7 +1443,7 @@ mod tests {
     #[test]
     fn encrypted_rc4_and_aes128_pdfs_export_and_decrypt_annotations_cleanly() {
         for use_aes128 in [false, true] {
-            let pw = "openpdf2026";
+            let pw = "tocoreader2026";
             let enc_pdf = build_encrypted_pdf(use_aes128, pw);
             assert!(
                 Pdf::new_with_password(enc_pdf.clone(), pw).is_ok(),

@@ -174,7 +174,7 @@ fn chevron(ui: &Ui, rect: Rect, ink: Color32) {
     );
 }
 
-impl OpenPdfApp {
+impl TocoReaderApp {
     pub(super) fn toggle_markup(&mut self) {
         self.markup_open = !self.markup_open;
         self.toolbar_dropdown = None;
@@ -760,7 +760,7 @@ impl OpenPdfApp {
         let y = hidden_y + (target_y - hidden_y) * ease;
         let x = (screen.center().x - bar_w * 0.5).round();
 
-        egui::Area::new(Id::new("openpdf_fs_floating_bar"))
+        egui::Area::new(Id::new("tocoreader_fs_floating_bar"))
             .order(Order::Foreground)
             .fixed_pos(Pos2::new(x, y))
             .show(ctx, |ui| {
@@ -1234,7 +1234,9 @@ impl OpenPdfApp {
         let mut next = None;
         for (idx, tab) in self.tabs.iter().enumerate() {
             let active = idx == self.active_tab;
-            let icon = if tab.is_blank {
+            let icon = if tab.is_note_wall {
+                Icon::NoteWall
+            } else if tab.is_blank {
                 Icon::BrandMark
             } else {
                 Icon::Document
@@ -1264,7 +1266,9 @@ impl OpenPdfApp {
         self.context_submenu = None;
         self.toolbar_dropdown = None;
         self.autoscroll_anchor = None;
-        if self.tabs[idx].is_blank {
+        if self.tabs[idx].is_note_wall {
+            self.doc_find_open = false;
+        } else if self.tabs[idx].is_blank {
             self.doc_nav_panel = None;
             self.doc_find_open = false;
         } else if was_home && !self.sidebar_open && self.settings.open_sidebar_by_default {

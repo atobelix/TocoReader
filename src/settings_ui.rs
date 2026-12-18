@@ -152,9 +152,9 @@ pub fn show_settings_modal(
     let t = strings(lang);
     let is_en = lang == ResolvedLang::EnUs;
 
-    let dd_mem_id = Id::new("openpdf_settings_dropdown_state");
-    let query_mem_id = Id::new("openpdf_settings_search_query");
-    let drag_grab_id = Id::new("openpdf_settings_drag_grab");
+    let dd_mem_id = Id::new("tocoreader_settings_dropdown_state");
+    let query_mem_id = Id::new("tocoreader_settings_search_query");
+    let drag_grab_id = Id::new("tocoreader_settings_drag_grab");
 
     let anim_t = ctx.animate_bool_with_time(Id::new("settings_modal_anim"), *open, 0.16);
     if anim_t <= 0.01 {
@@ -628,7 +628,7 @@ pub fn show_settings_modal(
         );
         let needs_scroll = desired_h > max_box_h + 1.0;
 
-        let area_resp = egui::Area::new(Id::new("openpdf_settings_dd_popover"))
+        let area_resp = egui::Area::new(Id::new("tocoreader_settings_dd_popover"))
             .order(Order::Tooltip)
             .fixed_pos(pos)
             .show(ctx, |ui| {

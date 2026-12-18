@@ -48,6 +48,7 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut initial_files: Vec<PathBuf> = Vec::new();
     let mut demo_mode = false;
+    let mut card_studio = false;
     let mut open_sidebar_tab: Option<app::SidebarTab> = None;
     let open_bookmarks = false;
     let mut open_markup_bar = false;
@@ -67,6 +68,8 @@ fn main() -> eframe::Result {
     for arg in &args {
         match arg.as_str() {
             "--demo" => demo_mode = true,
+            "--card-studio" => card_studio = true,
+            "--panel=notes" => open_sidebar_tab = Some(app::SidebarTab::NoteWall),
             "--panel=library" => open_sidebar_tab = Some(app::SidebarTab::Library),
             "--panel=pages" => open_sidebar_tab = Some(app::SidebarTab::Pages),
             "--panel=outline" => open_sidebar_tab = Some(app::SidebarTab::Outline),
@@ -133,6 +136,8 @@ fn main() -> eframe::Result {
 
     // Single-instance handoff: opening a PDF from Explorer merges seamlessly into the running window!
     if !new_instance
+        && !card_studio
+        && open_sidebar_tab != Some(app::SidebarTab::NoteWall)
         && !demo_mode
         && !open_settings
         && !open_theme_prompt
@@ -156,7 +161,7 @@ fn main() -> eframe::Result {
         "TocoReader",
         native_options,
         Box::new(move |cc| {
-            Ok(Box::new(app::OpenPdfApp::new(
+            let mut reader = app::TocoReaderApp::new(
                 cc,
                 app::LaunchOptions {
                     initial_files,
@@ -175,7 +180,11 @@ fn main() -> eframe::Result {
                     force_language,
                     initial_page,
                 },
-            )))
+            );
+            if card_studio {
+                reader.new_paper_card();
+            }
+            Ok(Box::new(reader))
         }),
     )
 }

@@ -1,7 +1,7 @@
 use super::*;
 
-fn fixture(ctx: &egui::Context) -> OpenPdfApp {
-    OpenPdfApp::with_settings(
+fn fixture(ctx: &egui::Context) -> TocoReaderApp {
+    TocoReaderApp::with_settings(
         ctx,
         LaunchOptions {
             initial_files: Vec::new(),
@@ -27,7 +27,7 @@ fn fixture(ctx: &egui::Context) -> OpenPdfApp {
 // Use egui's own input and painting passes. No native windows, IPC or user settings.
 fn frame(
     ctx: &egui::Context,
-    app: &mut OpenPdfApp,
+    app: &mut TocoReaderApp,
     size: Vec2,
     events: Vec<Event>,
 ) -> egui::FullOutput {
@@ -40,7 +40,7 @@ fn frame(
     ctx.run_ui(raw, |ui| app.draw(ui))
 }
 
-fn click(ctx: &egui::Context, app: &mut OpenPdfApp, size: Vec2, x: f32, y: f32) {
+fn click(ctx: &egui::Context, app: &mut TocoReaderApp, size: Vec2, x: f32, y: f32) {
     let pos = Pos2::new(x, y);
     for pressed in [true, false] {
         frame(
@@ -70,7 +70,7 @@ fn label(out: &egui::FullOutput, value: &str) -> Option<Rect> {
     })
 }
 
-fn document(app: &mut OpenPdfApp, idx: usize) -> DocTab {
+fn document(app: &mut TocoReaderApp, idx: usize) -> DocTab {
     let id = app.next_doc_id;
     app.next_doc_id += 1;
     let name = format!("文档 {idx}.pdf");
@@ -171,7 +171,7 @@ fn compact_layout_and_tab_overflow() {
     }
 }
 
-fn settle(ctx: &egui::Context, app: &mut OpenPdfApp, size: Vec2) -> egui::FullOutput {
+fn settle(ctx: &egui::Context, app: &mut TocoReaderApp, size: Vec2) -> egui::FullOutput {
     for _ in 0..3 {
         frame(ctx, app, size, vec![]);
     }
@@ -604,7 +604,7 @@ fn fullscreen_intro_slides_up_and_40px_top_zone_reveals_bar() {
     let size = Vec2::new(1320.0, 860.0);
     app.tabs[0] = document(&mut app, 1);
 
-    let run_at = |t: f64, app: &mut OpenPdfApp, events: Vec<Event>| {
+    let run_at = |t: f64, app: &mut TocoReaderApp, events: Vec<Event>| {
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             time: Some(t),
@@ -790,7 +790,7 @@ fn tabular_numerals_have_identical_width_and_multi_dpi_scaling_stays_aligned() {
     // Run 1 frame so font atlas initializes with bundled SIL OFL Noto Sans + Noto Sans SC + JetBrains Mono
     let _ = frame(&ctx, &mut app, Vec2::new(1280.0, 800.0), vec![]);
 
-    // 1) Verify every digit 0..=9 in `OpenPDF Tabular` has strictly identical advance width (zero jitter!)
+    // 1) Verify every digit 0..=9 in `TocoReader Tabular` has strictly identical advance width (zero jitter!)
     ctx.fonts_mut(|f| {
         let font_14 = crate::theme::tabular_body();
         let widths: Vec<f32> = ('0'..='9')
@@ -1160,7 +1160,7 @@ fn sticky_note_presets_combinator_dark_cardstock_and_settings_rows() {
     app_fresh.open_blank_tab();
     assert!(!app_fresh.sidebar_open, "switching to a blank tab must NOT forcibly re-open a closed sidebar");
 
-    let app_from_file = OpenPdfApp::with_settings(
+    let app_from_file = TocoReaderApp::with_settings(
         &ctx,
         LaunchOptions {
             initial_files: vec![PathBuf::from("double_clicked.pdf")],
@@ -1187,7 +1187,7 @@ fn sticky_note_presets_combinator_dark_cardstock_and_settings_rows() {
 
 #[test]
 fn phase1_fingerprint_recovery_in_place_embed_and_session_restore() {
-    let tmp = std::env::temp_dir().join(format!("openpdf_p1_test_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("tocoreader_p1_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
@@ -1242,7 +1242,7 @@ fn phase1_fingerprint_recovery_in_place_embed_and_session_restore() {
         active_tab: 0,
         split_tab: Some(0),
     });
-    let app = OpenPdfApp::with_settings(
+    let app = TocoReaderApp::with_settings(
         &ctx,
         LaunchOptions {
             initial_files: Vec::new(),
@@ -1277,7 +1277,7 @@ fn phase1_fingerprint_recovery_in_place_embed_and_session_restore() {
 
 #[test]
 fn phase2_markdown_checkbox_image_assets_and_selection_lookup() {
-    let tmp = std::env::temp_dir().join(format!("openpdf_p2_test_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("tocoreader_p2_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     let pdf_path = tmp.join("p2_doc.pdf");
@@ -1391,7 +1391,11 @@ fn phase3_note_wall_and_hd_journal_excerpt_card_export() {
     let out_sb = settle(&ctx, &mut app, size);
     assert!(label(&out_sb, "展开便签卡片墙 (1)").is_some());
 
-    app.note_wall_open = true;
+    let n = app.tabs.len();
+    app.open_note_wall_tab();
+    app.open_note_wall_tab();
+    assert!(app.on_note_wall());
+    assert_eq!(app.tabs.len(), n + 1);
     let out_wall = settle(&ctx, &mut app, size);
     assert!(label(&out_wall, "便签墙汇总验证").is_some());
     assert!(label(&out_wall, "#灵感").is_some());
@@ -1622,7 +1626,7 @@ fn engineering_audit_regressions_all_fixed() {
 
     // 4) In-place embed backfills native_obj -> reload & merge produces ZERO duplicates
     let tmp_pdf = std::env::temp_dir().join(format!(
-        "openpdf_embed_dedup_test_{}.pdf",
+        "tocoreader_embed_dedup_test_{}.pdf",
         std::process::id()
     ));
     let tmp_sidecar = AnnotationStore::sidecar_path(&tmp_pdf);
@@ -1641,7 +1645,7 @@ fn engineering_audit_regressions_all_fixed() {
                 x1: 0.5,
                 y1: 0.24,
             }],
-            text: "OpenPDF".into(),
+            text: "TocoReader".into(),
         },
     );
     let mapping = crate::pdf_export::write_annotations_in_place(
@@ -1760,11 +1764,13 @@ fn engineering_audit_regressions_all_fixed() {
     }
     let _ = settle(&ctx, &mut app, size);
 
-    // 11) Note wall blocks canvas wheel scroll, and Card Export Studio modal renders live preview cleanly
-    app.note_wall_open = true;
-    assert!(app.has_blocking_overlay());
+    // 11) The wall is a regular tab. The editor is a blocking modal.
+    let doc = app.active_tab;
+    app.open_note_wall_tab();
+    assert!(app.on_note_wall());
     let _ = settle(&ctx, &mut app, size);
-    app.note_wall_open = false;
+    app.switch_to_tab(doc);
+    assert!(!app.on_note_wall());
 
     let card_spec = crate::card_export::ExcerptCardSpec::with_defaults(
         "Sample editorial quote".into(),
@@ -1779,6 +1785,7 @@ fn engineering_audit_regressions_all_fixed() {
     );
     app.open_card_export_modal(card_spec);
     assert!(app.has_blocking_overlay());
+    app.card_export_modal.as_mut().unwrap().classic = true;
     let ce_out = settle(&ctx, &mut app, size);
     assert!(label(&ce_out, "Export Excerpt Card").is_some());
     assert!(label(&ce_out, "Pure White").is_some());
@@ -1927,4 +1934,62 @@ fn auto_updater_sidebar_badge_and_modal_render_in_both_themes_and_languages() {
     assert!(label(&en_out, "Download Update").is_some());
     assert!(label(&en_out, "Skip this version").is_some());
     assert!(label(&en_out, "发现新版本").is_none());
+}
+
+#[test]
+fn wall_tab_navigation_shelf_and_small_window() {
+    let ctx = egui::Context::default();
+    let mut app = fixture(&ctx);
+    let active = app.active_tab;
+    let first = app.tabs[active].doc_id;
+    app.sidebar_open = true;
+    app.sidebar_tab = SidebarTab::NoteWall;
+    app.open_note_wall_tab();
+    let size = Vec2::new(760., 500.);
+    for (label_text, hint) in [
+        ("收藏卡片", "还没有收藏卡片"),
+        ("收藏样式", "还没有收藏样式"),
+        ("全部便签", "暂无匹配的便签"),
+    ] {
+        let output = settle(&ctx, &mut app, size);
+        let rect = label(&output, label_text).expect("visible tab");
+        assert!(rect.right() < size.x);
+        click(&ctx, &mut app, size, rect.center().x, rect.center().y);
+        let output = settle(&ctx, &mut app, size);
+        assert!(label(&output, hint).is_some(), "missing {hint}");
+        assert!(!app.has_blocking_overlay());
+    }
+    app.request_close_tab(app.active_tab);
+    assert_eq!(app.tabs[app.active_tab].doc_id, first);
+}
+
+#[test]
+fn native_paper_studio_navigation_and_controls() {
+    let ctx = egui::Context::default();
+    let mut app = fixture(&ctx);
+    let size = Vec2::new(760.,500.);
+    app.new_paper_card();
+    let click_text = |name:&str,app:&mut TocoReaderApp|{
+        let out=settle(&ctx,app,size);
+        let target=label(&out,name).unwrap_or_else(||panic!("missing {name}"));
+        assert!(target.right()<=size.x&&target.bottom()<=size.y,"{name}: {target:?}");
+        click(&ctx,app,size,target.center().x,target.center().y);
+    };
+    click_text("竖版",&mut app);
+    click_text("版式",&mut app);
+    click_text("简约",&mut app);
+    click_text("起笔",&mut app);
+    click_text("星标",&mut app);
+    click_text("装饰",&mut app);
+    click_text("无装饰",&mut app);
+    click_text("已锁定 · 解除",&mut app);
+    click_text("样式",&mut app);
+    click_text("精选样式",&mut app);
+    click_text("返回",&mut app);
+    click_text("内容",&mut app);
+    let out=settle(&ctx,&mut app,size);
+    assert!(label(&out,"保存 PNG").is_some());
+    assert!(label(&out,"复制图片").is_some());
+    assert!(label(&out,"作者").is_some());
+    assert!(app.card_export_modal.is_some());
 }

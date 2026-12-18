@@ -1,7 +1,7 @@
 //! Curated PDF library panel, 3-view category editor dialog, and library context menus.
 use super::*;
 
-impl OpenPdfApp {
+impl TocoReaderApp {
 
     pub(super) fn open_new_collection_dialog(&mut self, pending_file: Option<PathBuf>) {
         if self.collection_dialog.is_some() {
@@ -2004,7 +2004,7 @@ impl OpenPdfApp {
                 .clamp(TITLEBAR_HEIGHT + 4.0, (screen.bottom() - 250.0).max(TITLEBAR_HEIGHT + 4.0)),
         );
 
-        let main_resp = egui::Area::new(Id::new("openpdf_lib_menu"))
+        let main_resp = egui::Area::new(Id::new("tocoreader_lib_menu"))
             .order(Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
@@ -2294,7 +2294,7 @@ impl OpenPdfApp {
             );
             let cols = self.settings.collections.clone();
             let in_any_col = cols.iter().any(|c| c.files.contains(&path));
-            let sresp = egui::Area::new(Id::new("openpdf_lib_submenu"))
+            let sresp = egui::Area::new(Id::new("tocoreader_lib_submenu"))
                 .order(Order::Tooltip)
                 .fixed_pos(clamped)
                 .show(ctx, |ui| {

@@ -22,7 +22,7 @@ pub(super) struct PageOverlayOut<'a> {
     pub comment_anchor_screen: &'a mut Option<(u64, Pos2, AnnoColor, String)>,
 }
 
-impl OpenPdfApp {
+impl TocoReaderApp {
     pub(super) fn paint_page_annotations_and_overlays(
         &mut self,
         ui: &mut Ui,

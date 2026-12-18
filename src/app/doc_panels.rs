@@ -1,7 +1,7 @@
 //! Document inspector panels: page thumbnails, outline tree, bookmarks, and annotations list.
 use super::*;
 
-impl OpenPdfApp {
+impl TocoReaderApp {
 
     /// Clean single-column page thumbnail strip with multi-select & lossless page organization
     /// (reorder, delete, extract, merge PDF — zero top-toolbar bloat!).

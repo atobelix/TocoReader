@@ -478,6 +478,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
 name = "bit-set"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1765,10 +1771,23 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
 
 [[package]]
@@ -2445,22 +2464,6 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
-
-[[package]]
-name = "openpdf"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "flate2",
- "hayro",
- "hayro-interpret",
- "hayro-syntax",
- "memmap2",
- "png",
- "rfd",
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "orbclient"
@@ -3430,6 +3433,38 @@ checksum = "abc840c238154d58f9e86b2792261edfde565a17696e1cda1a449de27979801a"
 dependencies = [
  "displaydoc",
  "zerovec",
+]
+
+[[package]]
+name = "tocoreader"
+version = "0.1.1"
+dependencies = [
+ "base64",
+ "eframe",
+ "flate2",
+ "hayro",
+ "hayro-interpret",
+ "hayro-syntax",
+ "memmap2",
+ "png",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tocoreader-card-pack",
+]
+
+[[package]]
+name = "tocoreader-card-pack"
+version = "1.1.0"
+dependencies = [
+ "ab_glyph",
+ "base64",
+ "crc32fast",
+ "flate2",
+ "image",
+ "png",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 //! Top window chrome, curved tabs, dropdowns, workspace sidebar, resize handles, and document nav drawer.
 use super::*;
 
-impl OpenPdfApp {
+impl TocoReaderApp {
     /// Window title bar with curved active tab (shifts right smoothly with the Notion-style sidebar!),
     /// always-on-top Pin button, ☰ common actions menu (containing Settings), and native Win 3 buttons.
     pub(super) fn show_titlebar_and_tabs(&mut self, ui: &mut Ui, pal: &ThemePalette, sidebar_w: f32) {
@@ -9,7 +9,7 @@ impl OpenPdfApp {
         let is_maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
         let bar_frame = Frame::NONE.fill(pal.bg_titlebar).inner_margin(Margin::ZERO);
 
-        egui::Panel::top("openpdf_titlebar")
+        egui::Panel::top("tocoreader_titlebar")
             .exact_size(TITLEBAR_HEIGHT)
             .frame(bar_frame)
             .show_separator_line(false)
@@ -128,7 +128,12 @@ impl OpenPdfApp {
                             }
                         }
 
-                        let text_left = if tab.has_session_edits() {
+                        let text_left = if tab.is_note_wall {
+                            paint_icon(p, Rect::from_center_size(
+                                Pos2::new(tab_rect.left() + 17.0, tab_rect.center().y), Vec2::splat(15.0)),
+                                Icon::NoteWall, pal.ink_secondary);
+                            tab_rect.left() + 29.0
+                        } else if tab.has_session_edits() {
                             p.circle_filled(
                                 Pos2::new(tab_rect.left() + 13.0, tab_rect.center().y),
                                 2.8,
@@ -549,7 +554,7 @@ impl OpenPdfApp {
             self.toolbar_dropdown = None;
             return;
         }
-        let menu_id = Id::new(("openpdf_tb_dropdown", std::mem::discriminant(&kind)));
+        let menu_id = Id::new(("tocoreader_tb_dropdown", std::mem::discriminant(&kind)));
         // Adaptive flip upward if below-space is severely constrained (e.g. compact window)
         let avail_below = (content.bottom() - trigger_rect.bottom() - 18.0).max(0.0);
         let avail_above = (trigger_rect.top() - content.top() - 18.0).max(0.0);
@@ -1059,7 +1064,7 @@ impl OpenPdfApp {
 
         ui.scope_builder(
             egui::UiBuilder::new()
-                .id_salt("openpdf_top_left_chrome")
+                .id_salt("tocoreader_top_left_chrome")
                 .max_rect(rect)
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
@@ -1256,7 +1261,7 @@ impl OpenPdfApp {
                 Pos2::new(rx - 4.0, cr.top()),
                 Pos2::new(rx + 4.0, cr.bottom()),
             );
-            let hresp = ui.interact(handle_r, Id::new("openpdf_sb_resize_handle"), Sense::drag());
+            let hresp = ui.interact(handle_r, Id::new("tocoreader_sb_resize_handle"), Sense::drag());
             if hresp.hovered() || self.sidebar_resizing {
                 ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
@@ -1285,7 +1290,7 @@ impl OpenPdfApp {
         // 2) Document Inspector Drawer resize handle
         if let Some((rx, y0, y1)) = doc_nav_edge {
             let handle_r = Rect::from_min_max(Pos2::new(rx - 4.0, y0), Pos2::new(rx + 4.0, y1));
-            let hresp = ui.interact(handle_r, Id::new("openpdf_dn_resize_handle"), Sense::drag());
+            let hresp = ui.interact(handle_r, Id::new("tocoreader_dn_resize_handle"), Sense::drag());
             if hresp.hovered() || self.doc_nav_resizing {
                 ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
@@ -1372,7 +1377,7 @@ impl OpenPdfApp {
 
         let side_frame = Frame::NONE.fill(pal.bg_sidebar).inner_margin(Margin::ZERO);
 
-        egui::Panel::left("openpdf_sidebar")
+        egui::Panel::left("tocoreader_sidebar")
             .resizable(false)
             .exact_size(drawer_w)
             .frame(side_frame)
@@ -1531,6 +1536,9 @@ impl OpenPdfApp {
                             }
                             if resp.clicked() {
                                 self.sidebar_tab = tab_kind;
+                                if tab_kind == SidebarTab::NoteWall {
+                                    self.open_note_wall_tab();
+                                }
                             }
                         }
 
@@ -2163,7 +2171,7 @@ impl OpenPdfApp {
         );
 
         let mut close_menu = false;
-        let resp = egui::Area::new(Id::new("openpdf_sb_footer_popover"))
+        let resp = egui::Area::new(Id::new("tocoreader_sb_footer_popover"))
             .order(Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
@@ -2288,7 +2296,7 @@ impl OpenPdfApp {
         };
 
         let mut edge_out = None;
-        egui::Panel::left("openpdf_doc_nav")
+        egui::Panel::left("tocoreader_doc_nav")
             .resizable(false)
             .exact_size(drawer_w)
             .frame(Frame::NONE.fill(pal.bg_sidebar).inner_margin(Margin::ZERO))

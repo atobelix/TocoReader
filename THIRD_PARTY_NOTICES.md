@@ -10,6 +10,7 @@ Each third-party component remains licensed under its respective original licens
 | **Noto Sans** (Regular, Bold) | SIL Open Font License 1.1 (OFL-1.1) | Google Fonts |
 | **Noto Sans SC** (Regular) | SIL Open Font License 1.1 (OFL-1.1) | Google Fonts |
 | **JetBrains Mono** (Regular) | SIL Open Font License 1.1 (OFL-1.1) | JetBrains |
+| **Huiwen Mincho** (20241203, WNGNXAN, punctuation fixes by bosswnx) | CC0 1.0 | [Huiwen Mincho Improved](https://github.com/bosswnx/huiwenmincho-improved/releases/tag/20241203) |
 
 ## Core Rust Dependencies
 
@@ -23,3 +24,9 @@ Each third-party component remains licensed under its respective original licens
 | **png** | MIT OR Apache-2.0 | PNG encoding and decoding |
 | **rfd** | MIT | Native OS file open/save dialogs |
 | **serde / serde_json** | MIT OR Apache-2.0 | Local settings and annotation serialization |
+| **ab_glyph** | Apache-2.0 | Native type rasterization |
+| **image** | MIT OR Apache-2.0 | Image resampling and local avatars |
+| **base64** | MIT OR Apache-2.0 | Embedded user pictures |
+| **crc32fast** | MIT OR Apache-2.0 | PNG archive integrity checks |
+
+The paper editor uses the bundled Huiwen Mincho font and the reader's fallback fonts. A system serif typeface may be selected if available. The system typeface is not redistributed.

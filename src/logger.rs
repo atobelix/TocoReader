@@ -58,9 +58,9 @@ mod tests {
 
     #[test]
     fn logger_writes_and_rotates_cleanly() {
-        let dir = std::env::temp_dir().join(format!("openpdf_log_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tocoreader_log_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let log_path = dir.join("openpdf.log");
+        let log_path = dir.join("tocoreader.log");
 
         write_entry(&log_path, "ERROR", "pdf_parse", "unexpected EOF\nin xref");
         let content = fs::read_to_string(&log_path).expect("log file must exist");

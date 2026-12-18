@@ -116,7 +116,7 @@ struct ViewerAction {
     jump_to: Option<(u64, usize, f32)>,
 }
 
-impl OpenPdfApp {
+impl TocoReaderApp {
     /// Returns true if `pos` hovers any visible citation mini-viewer (hover or pinned).
     /// Used so main canvas & split pane yield wheel/Ctrl+wheel events cleanly to the mini-viewer.
     pub(super) fn is_any_link_preview_interacting(&self) -> bool {

@@ -1,7 +1,7 @@
 //! Native PDF annotation parser & PDF text string decoder.
 //!
 //! Reads standard PDF annotations written by external readers (Adobe Acrobat, Edge, Chrome,
-//! Foxit, Preview, PDF.js, and OpenPDF's own exported PDFs) into OpenPDF's editable `Annotation`
+//! Foxit, Preview, PDF.js, and TocoReader's own exported PDFs) into TocoReader's editable `Annotation`
 //! model so users can view, edit, comment, re-color, delete, and cleanly re-export them.
 
 use crate::annotations::{AnnoColor, Annotation, AnnotationKind, NormRect};

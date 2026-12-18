@@ -1,7 +1,7 @@
 //! Main PDF canvas, split-pane view, page pointer/text interaction, and inline annotation popovers.
 use super::*;
 
-impl OpenPdfApp {
+impl TocoReaderApp {
     pub(super) fn show_canvas(&mut self, ui: &mut Ui, pal: &ThemePalette) {
         let tone = self.settings.paper_tone;
         let is_new_tab = self.tabs.is_empty() || self.tabs[self.active_tab].is_blank;

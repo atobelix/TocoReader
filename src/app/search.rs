@@ -1,7 +1,7 @@
 //! In-document floating find bar and full-scope global search modal.
 use super::*;
 
-impl OpenPdfApp {
+impl TocoReaderApp {
 
     /// Lightweight floating in-document find bar anchored below the top-right of `reader_bar`.
     /// Default is compact; clicking the match count or list toggle expands a scrollable match list right below.
@@ -29,7 +29,7 @@ impl OpenPdfApp {
         let mut step_dir: i32 = 0;
         let mut pick_hit: Option<usize> = None;
 
-        let area_resp = egui::Area::new(Id::new("openpdf_doc_find_bar"))
+        let area_resp = egui::Area::new(Id::new("tocoreader_doc_find_bar"))
             .order(Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {

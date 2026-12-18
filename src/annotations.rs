@@ -123,7 +123,7 @@ impl AnnoColor {
         }
     }
 
-    /// Map an arbitrary PDF `/C [r g b]` color (0.0..=1.0) to the nearest OpenPDF palette color.
+    /// Map an arbitrary PDF `/C [r g b]` color (0.0..=1.0) to the nearest TocoReader palette color.
     pub fn from_rgb_f32(r: f32, g: f32, b: f32) -> Self {
         let tr = (r.clamp(0.0, 1.0) * 255.0) as i32;
         let tg = (g.clamp(0.0, 1.0) * 255.0) as i32;
@@ -306,7 +306,7 @@ pub struct Annotation {
     pub comment: String,
     #[serde(default)]
     pub tags: Vec<String>,
-    /// Attached local PNG filenames (e.g. pasted figures/formulas stored in `<pdf>.openpdf_assets/`).
+    /// Attached local PNG filenames (e.g. pasted figures/formulas stored in `<pdf>.tocoreader_assets/`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
     /// Original PDF indirect object `(obj_num, gen_num)` when imported from native PDF `/Annots`.
@@ -710,7 +710,7 @@ pub fn save_note_image_asset(
     }
 }
 
-/// Resolve an attached note image file path (checks sibling `.openpdf_assets/` first, then AppData mirror).
+/// Resolve an attached note image file path (checks sibling `.tocoreader_assets/` first, then AppData mirror).
 pub fn resolve_note_image_path(pdf_path: Option<&Path>, filename: &str) -> Option<PathBuf> {
     if let Some(p) = pdf_path {
         let local = note_assets_sidecar_dir(p).join(filename);

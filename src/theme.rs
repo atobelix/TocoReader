@@ -30,7 +30,7 @@ pub const HAIRLINE_WIDTH: f32 = 0.6;
 pub const GAP: f32 = 4.0;
 
 pub fn heading(size: f32) -> egui::FontId {
-    egui::FontId::new(size, FontFamily::Name("OpenPDF Heading".into()))
+    egui::FontId::new(size, FontFamily::Name("TocoReader Heading".into()))
 }
 
 pub fn body() -> egui::FontId {
@@ -44,7 +44,7 @@ pub fn caption() -> egui::FontId {
 /// Dedicated tabular-numeral sans font family (proportional UI aesthetic + strictly fixed-width digits 0-9)
 /// so page counters, zoom percentages, search hit counts, and outline/bookmark page numbers NEVER jitter.
 pub fn tabular(size: f32) -> egui::FontId {
-    egui::FontId::new(size, FontFamily::Name("OpenPDF Tabular".into()))
+    egui::FontId::new(size, FontFamily::Name("TocoReader Tabular".into()))
 }
 
 pub fn tabular_body() -> egui::FontId {
@@ -653,7 +653,7 @@ const BUNDLED_JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsM
 
 /// Configure deterministic cross-machine typography:
 /// 1) Bundled SIL OFL open-source fonts are PRIMARY so every machine renders identically without jaggies.
-/// 2) Dedicated `OpenPDF Tabular` family ensures zero-jitter numeric counters while preserving proportional UI text.
+/// 2) Dedicated `TocoReader Tabular` family ensures zero-jitter numeric counters while preserving proportional UI text.
 /// 3) System fonts serve only as secondary fallback for rare scripts / extra symbols.
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -706,7 +706,7 @@ pub fn configure_fonts(ctx: &egui::Context) {
         .families
         .insert(FontFamily::Proportional, prop_chain.clone());
 
-    // 2) Dedicated Tabular Numerals family (`OpenPDF Tabular`):
+    // 2) Dedicated Tabular Numerals family (`TocoReader Tabular`):
     //    Explicitly starts with Noto Sans Regular (verified 1128-unit fixed-width digits 0-9) + CJK fallback.
     let mut tabular_chain = vec![
         "bundled_noto_sans".to_owned(),
@@ -715,9 +715,9 @@ pub fn configure_fonts(ctx: &egui::Context) {
     tabular_chain.extend(sys_installed.iter().cloned());
     fonts
         .families
-        .insert(FontFamily::Name("OpenPDF Tabular".into()), tabular_chain);
+        .insert(FontFamily::Name("TocoReader Tabular".into()), tabular_chain);
 
-    // 3) Heading family (`OpenPDF Heading`): Noto Sans Bold -> Noto Sans SC -> Proportional chain
+    // 3) Heading family (`TocoReader Heading`): Noto Sans Bold -> Noto Sans SC -> Proportional chain
     let mut heading_chain = vec![
         "bundled_noto_sans_bold".to_owned(),
         "bundled_noto_sc".to_owned(),
@@ -725,7 +725,7 @@ pub fn configure_fonts(ctx: &egui::Context) {
     heading_chain.extend(prop_chain.iter().cloned());
     fonts
         .families
-        .insert(FontFamily::Name("OpenPDF Heading".into()), heading_chain);
+        .insert(FontFamily::Name("TocoReader Heading".into()), heading_chain);
 
     // 4) Monospace family (shortcuts & hex inputs): JetBrains Mono -> Noto Sans SC -> original mono
     let mut mono_chain = vec![

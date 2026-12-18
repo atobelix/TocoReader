@@ -13,7 +13,7 @@ pub(super) struct MarginColumnParams<'a> {
     pub margin_card_w: f32,
 }
 
-impl OpenPdfApp {
+impl TocoReaderApp {
     pub(super) fn show_canvas_margin_column(&mut self, ui: &mut Ui, mp: MarginColumnParams<'_>) {
         let MarginColumnParams {
             pal,
