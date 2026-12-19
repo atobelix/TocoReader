@@ -484,7 +484,18 @@ impl TocoReaderApp {
             if styles {
                 validation["body"] = json!("");
             }
-            if Design::import(pack(), validation).is_err() {
+            let Some(p) = try_pack() else {
+                self.pending_toast = Some(
+                    if en {
+                        "Card studio assets (pack.bin) not found"
+                    } else {
+                        "未找到摘录卡片素材包 (pack.bin)"
+                    }
+                    .into(),
+                );
+                return true;
+            };
+            if Design::import(p, validation).is_err() {
                 self.pending_toast = Some(
                     if en {
                         "Invalid saved card"

@@ -186,25 +186,72 @@ impl TocoReaderApp {
                     );
                     browse = open_button(ui, pal, button, t.open_file, &strip_shortcut_when_no_alt(ui.ctx(), t.open_file_tip));
                     if dedicated {
-                        let clear_r = Rect::from_center_size(
-                            Pos2::new(button.left() - 22.0, header.center().y),
-                            Vec2::splat(30.0),
+                        let confirm_id = Id::new("recent_tab_clear_confirm");
+                        let confirming: bool = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<bool>(confirm_id))
+                            .unwrap_or(false);
+                        let clear_w = if confirming {
+                            let lbl = if is_en { "Confirm Clear" } else { "确认清空" };
+                            ui.painter()
+                                .layout_no_wrap(lbl.to_owned(), caption(), pal.ink_primary)
+                                .size()
+                                .x
+                                + 20.0
+                        } else {
+                            30.0
+                        };
+                        let clear_r = Rect::from_min_size(
+                            Pos2::new(button.left() - 8.0 - clear_w, header.center().y - 15.0),
+                            Vec2::new(clear_w, 30.0),
                         );
                         let cresp = ui
                             .interact(clear_r, Id::new("recent_tab_clear"), Sense::click())
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(t.clear_recent_history);
-                        if cresp.hovered() {
-                            ui.painter().rect_filled(clear_r, CONTROL_RADIUS, pal.hover_gray);
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        let cresp = if confirming {
+                            cresp
+                        } else {
+                            cresp.on_hover_text(t.clear_recent_history)
+                        };
+                        if confirming {
+                            let danger = Color32::from_rgb(218, 68, 76);
+                            ui.painter().rect_filled(
+                                clear_r,
+                                CONTROL_RADIUS,
+                                with_alpha_factor(danger, if cresp.hovered() { 0.18 } else { 0.11 }),
+                            );
+                            ui.painter().text(
+                                clear_r.center(),
+                                Align2::CENTER_CENTER,
+                                if is_en { "Confirm Clear" } else { "确认清空" },
+                                caption(),
+                                danger,
+                            );
+                        } else {
+                            if cresp.hovered() {
+                                ui.painter()
+                                    .rect_filled(clear_r, CONTROL_RADIUS, pal.hover_gray);
+                            }
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(clear_r.center(), Vec2::splat(15.0)),
+                                Icon::Trash,
+                                if cresp.hovered() {
+                                    pal.ink_primary
+                                } else {
+                                    pal.ink_secondary
+                                },
+                            );
                         }
-                        paint_icon(
-                            ui.painter(),
-                            Rect::from_center_size(clear_r.center(), Vec2::splat(15.0)),
-                            Icon::Trash,
-                            if cresp.hovered() { pal.ink_primary } else { pal.ink_secondary },
-                        );
                         if cresp.clicked() {
-                            clear_recent = true;
+                            if confirming {
+                                clear_recent = true;
+                                ui.ctx().data_mut(|d| d.insert_temp(confirm_id, false));
+                            } else {
+                                ui.ctx().data_mut(|d| d.insert_temp(confirm_id, true));
+                            }
+                        } else if confirming && cresp.clicked_elsewhere() {
+                            ui.ctx().data_mut(|d| d.insert_temp(confirm_id, false));
                         }
 
                         let sort_r = Rect::from_center_size(

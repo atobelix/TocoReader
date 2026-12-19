@@ -4019,7 +4019,8 @@ impl TocoReaderApp {
             } else if self.note_image_lightbox.is_some() {
                 self.note_image_lightbox = None;
             } else if self.card_export_modal.is_some() {
-                self.card_export_modal = None;
+                // Handled step-by-step inside `show_paper_studio` (`Editor::back()`:
+                // popovers -> expanded preview -> sub-page -> close modal).
             } else if self.page_thumb_menu.is_some() {
                 self.page_thumb_menu = None;
             } else if self.global_search_open {

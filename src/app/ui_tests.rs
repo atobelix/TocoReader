@@ -2002,6 +2002,26 @@ fn native_paper_studio_navigation_and_controls() {
     click(&ctx, &mut app, desktop, sans_lbl.center().x, sans_lbl.center().y);
     let after_font = settle(&ctx, &mut app, desktop);
     assert!(label(&after_font, "系统宋体").is_none(), "font popover closes after selecting");
+    // Esc inside Card Studio must step back cleanly (close Font popover first, NOT wipe the whole modal!)
+    let font_lbl2 = label(&after_font, "字体").expect("Font row visible");
+    click(&ctx, &mut app, desktop, font_lbl2.center().x, font_lbl2.center().y);
+    let font_pop2 = settle(&ctx, &mut app, desktop);
+    assert!(label(&font_pop2, "系统宋体").is_some());
+    let _ = frame(
+        &ctx,
+        &mut app,
+        desktop,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let after_esc = settle(&ctx, &mut app, desktop);
+    assert!(app.card_export_modal.is_some(), "Esc must only close font popover, not entire card studio");
+    assert!(label(&after_esc, "系统宋体").is_none(), "font popover closed by Esc");
     click_text("内容", &mut app);
     let out = settle(&ctx, &mut app, size);
     assert!(label(&out, "保存 PNG").is_some());

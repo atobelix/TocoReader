@@ -243,13 +243,6 @@ impl Editor {
                 ui.spacing_mut().item_spacing = Vec2::new(6., 6.);
                 let is_en = self.is_en();
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(24.), Sense::hover());
-                    paint_icon(
-                        ui.painter(),
-                        Rect::from_center_size(r.center(), Vec2::splat(20.)),
-                        Icon::BrandMark,
-                        p.ink_primary,
-                    );
                     ui.label(
                         RichText::new(if is_en { "Export Excerpt Card" } else { "导出摘录卡片" })
                             .font(heading(17.))
@@ -330,8 +323,16 @@ impl Editor {
         }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.back();
-        } else if response.backdrop_response.clicked() && self.expanded {
-            self.expanded = false;
+        } else if response.backdrop_response.clicked() {
+            if self.font_menu_open {
+                self.font_menu_open = false;
+            } else if self.save_menu_open {
+                self.save_menu_open = false;
+            } else if self.expanded {
+                self.expanded = false;
+            } else if !self.saving {
+                self.close = true;
+            }
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::S)) {
             self.save()
@@ -402,7 +403,7 @@ impl Editor {
             let slide_t = ui.ctx().animate_bool_with_time(
                 Id::new("paper_orient_slide"),
                 self.d.look.vertical,
-                0.14,
+                motion_duration(ui.ctx(), 0.14),
             );
             let thumb_x = left_r.left() + (right_r.left() - left_r.left()) * slide_t;
             let thumb_r = Rect::from_min_size(Pos2::new(thumb_x, left_r.top()), left_r.size());
@@ -459,6 +460,27 @@ impl Editor {
             stage.min + Vec2::new(23., 47.),
             stage.max - Vec2::new(23., if warning { 54. } else { 33. }),
         );
+        // Natural Ctrl+Wheel zoom directly over the card preview stage
+        let pointer_in_stage = ui
+            .ctx()
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|pos| stage.contains(pos));
+        if pointer_in_stage {
+            let (ctrl_scroll_y, pinch) = ui.ctx().input(|i| {
+                let s = if i.modifiers.ctrl || i.modifiers.command {
+                    i.smooth_scroll_delta.y
+                } else {
+                    0.0
+                };
+                (s, i.zoom_delta())
+            });
+            if ctrl_scroll_y.abs() > 0.5 {
+                let step = if ctrl_scroll_y > 0.0 { 0.25 } else { -0.25 };
+                self.zoom = (self.zoom + step).clamp(0.5, 4.0);
+            } else if (pinch - 1.0).abs() > 0.01 {
+                self.zoom = (self.zoom * pinch).clamp(0.5, 4.0);
+            }
+        }
         let zoom_dur = motion_duration(ui.ctx(), 0.13);
         let disp_zoom = ui
             .ctx()
@@ -481,7 +503,11 @@ impl Editor {
                 image(&view, tex, r, false);
                 if view
                     .interact(r, Id::new("paper-detail"), Sense::click())
-                    .on_hover_cursor(CursorIcon::ZoomIn)
+                    .on_hover_cursor(if self.expanded {
+                        CursorIcon::ZoomOut
+                    } else {
+                        CursorIcon::ZoomIn
+                    })
                     .clicked()
                 {
                     self.expanded = !self.expanded;
@@ -498,7 +524,7 @@ impl Editor {
             ui.painter().text(
                 space.center(),
                 Align2::CENTER_CENTER,
-                "正在准备纸张…",
+                if is_en { "Preparing paper…" } else { "正在准备纸张…" },
                 body(),
                 p.ink_muted,
             );
@@ -511,18 +537,32 @@ impl Editor {
             );
             ui.painter().rect_filled(bar, 14., p.bg_popover);
             child(ui, bar.shrink2(Vec2::new(8., 2.))).horizontal_centered(|ui| {
-                small(
-                    ui,
-                    p,
-                    &format!("{}对比偏低  {r:.2}∶1", ["纸张", "文字", "墨色", "点色"][i]),
-                );
+                let low_msg = if is_en {
+                    format!(
+                        "Low {} contrast  {r:.2}:1",
+                        ["paper", "text", "ink", "accent"][i]
+                    )
+                } else {
+                    format!("{}对比偏低  {r:.2}∶1", ["纸张", "文字", "墨色", "点色"][i])
+                };
+                small(ui, p, &low_msg);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon(ui, p, Icon::Close, "这组颜色不再提醒") {
+                    if icon(
+                        ui,
+                        p,
+                        Icon::Close,
+                        if is_en { "Dismiss for these colors" } else { "这组颜色不再提醒" },
+                    ) {
                         self.ignored = Some(self.d.look.colors.clone());
                     }
-                    if tab_button(ui, p, "一键调整", false).clicked() {
+                    if tab_button(ui, p, if is_en { "Auto Fix" } else { "一键调整" }, false)
+                        .clicked()
+                    {
                         self.d.look.fix();
-                        self.say("已调整墨色，可撤销");
+                        let msg = self
+                            .tr("已调整墨色，可撤销", "Ink contrast adjusted (undoable)")
+                            .to_owned();
+                        self.say(msg);
                     }
                 });
             });
@@ -808,7 +848,12 @@ impl Editor {
                         ) {
                             l.seed = l.seed.wrapping_mul(1664525).wrapping_add(1013904223);
                         }
-                        if row(ui, p, if is_en { "Binding" } else { "装订" }, edge(&l.edge)) {
+                        if row(
+                            ui,
+                            p,
+                            if is_en { "Binding" } else { "装订" },
+                            edge(&l.edge, is_en),
+                        ) {
                             self.list = List::Edges;
                         }
                     }
@@ -817,7 +862,7 @@ impl Editor {
                             if row(
                                 ui,
                                 p,
-                                edge(k),
+                                edge(k, is_en),
                                 if self.d.look.edge == k {
                                     if is_en { "Active" } else { "使用中" }
                                 } else {
@@ -1133,9 +1178,15 @@ impl Editor {
         }
     }
     fn palette_panel(&mut self, ui: &mut Ui, p: &ThemePalette) {
+        let is_en = self.is_en();
         ui.horizontal(|ui| {
             let inks = self.d.look.inks();
-            for (i, label) in ["底色", "文字", "墨色", "点色"].iter().enumerate() {
+            let names = if is_en {
+                ["Paper", "Text", "Ink", "Accent"]
+            } else {
+                ["底色", "文字", "墨色", "点色"]
+            };
+            for (i, label) in names.iter().enumerate() {
                 ui.vertical(|ui| {
                     ui.set_width(54.);
                     let mut rgb = inks[i];
@@ -1440,12 +1491,16 @@ impl Editor {
         }
     }
 }
-fn edge(k: &str) -> &str {
-    match k {
-        "rule" => "细线",
-        "thread" => "线装",
-        "slip" => "书脊",
-        _ => "素面",
+fn edge(k: &str, is_en: bool) -> &'static str {
+    match (k, is_en) {
+        ("rule", true) => "Ruled",
+        ("rule", false) => "细线",
+        ("thread", true) => "Stitched",
+        ("thread", false) => "线装",
+        ("slip", true) => "Spine",
+        ("slip", false) => "书脊",
+        (_, true) => "Plain",
+        (_, false) => "素面",
     }
 }
 fn color(raw: &str) -> Color32 {

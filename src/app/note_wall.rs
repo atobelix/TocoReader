@@ -512,9 +512,13 @@ impl TocoReaderApp {
                                         Icon::Search,
                                         pal.ink_muted,
                                     );
+                                    let has_q = !self.note_wall_query.is_empty();
                                     let edit_r = Rect::from_min_max(
                                         Pos2::new(search_r.left() + 26.0, search_r.top() + 4.0),
-                                        Pos2::new(search_r.right() - 8.0, search_r.bottom() - 4.0),
+                                        Pos2::new(
+                                            search_r.right() - if has_q { 24.0 } else { 8.0 },
+                                            search_r.bottom() - 4.0,
+                                        ),
                                     );
                                     ui.scope_builder(
                                         egui::UiBuilder::new()
@@ -538,7 +542,39 @@ impl TocoReaderApp {
                                             );
                                         },
                                     );
+                                    if has_q {
+                                        let clr_r = Rect::from_center_size(
+                                            Pos2::new(search_r.right() - 13.0, search_r.center().y),
+                                            Vec2::splat(18.0),
+                                        );
+                                        let clr_resp = ui
+                                            .interact(
+                                                clr_r,
+                                                Id::new("nw_search_clear"),
+                                                Sense::click(),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand);
+                                        if clr_resp.hovered() {
+                                            ui.painter()
+                                                .rect_filled(clr_r, MICRO_RADIUS, pal.hover_gray);
+                                        }
+                                        paint_icon(
+                                            ui.painter(),
+                                            Rect::from_center_size(clr_r.center(), Vec2::splat(11.0)),
+                                            Icon::Close,
+                                            if clr_resp.hovered() {
+                                                pal.ink_primary
+                                            } else {
+                                                pal.ink_muted
+                                            },
+                                        );
+                                        if clr_resp.clicked() {
+                                            self.note_wall_query.clear();
+                                        }
+                                    }
                                 });
+                            } else {
+                                self.note_wall_filter_open = false;
                             }
                         });
                         if opened_new_card || self.show_card_shelf_body(ui, pal) {

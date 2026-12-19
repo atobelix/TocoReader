@@ -440,6 +440,13 @@ impl TocoReaderApp {
                                         )
                                     })
                                     .inner;
+                                // Allow Ctrl+Enter / Cmd+Enter to submit feedback directly from the text box
+                                if edit_resp.has_focus()
+                                    && !self.feedback.description.trim().is_empty()
+                                    && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Enter))
+                                {
+                                    do_submit = true;
+                                }
                                 if self.feedback.focus_input {
                                     edit_resp.request_focus();
                                     self.feedback.focus_input = false;

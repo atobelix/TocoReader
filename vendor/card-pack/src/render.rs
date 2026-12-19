@@ -258,6 +258,7 @@ impl Canvas<'_> {
         mask: &str,
         tint: BlitTint,
         focus: f32,
+        max_scale: Option<f32>,
     ) {
         let [x, y, w, h] = area.map(|v| v * self.s);
         let cover = matches!(
@@ -265,7 +266,12 @@ impl Canvas<'_> {
             "round" | "arch" | "moonrise" | "coast" | "sash" | "steps" | "sidebar" | "avatar"
         );
         let (u, v) = (w / sw as f32, h / sh as f32);
-        let k = if cover { u.max(v) } else { u.min(v) };
+        let mut k = if cover { u.max(v) } else { u.min(v) };
+        if !cover
+            && let Some(cap) = max_scale
+        {
+            k = k.min(cap);
+        }
         // Keep tree crowns and breaking waves intact in the panoramic band.
         let ky = if matches!(mask, "coast" | "steps" | "sash")
             && w > h * 2.
@@ -276,14 +282,53 @@ impl Canvas<'_> {
             k
         };
         let (left, top) = ((w - sw as f32 * k) * focus, (h - sh as f32 * ky) * 0.5);
-        for j in 0..h.ceil() as i32 {
-            for i in 0..w.ceil() as i32 {
+        let sw_i = sw as i32;
+        let sh_i = sh as i32;
+        let colors = self.colors;
+        let tap_rgba = |sx: i32, sy: i32| -> ([f32; 3], f32) {
+            if !cover && (sx < 0 || sy < 0 || sx >= sw_i || sy >= sh_i) {
+                return ([0.; 3], 0.);
+            }
+            let cx = sx.clamp(0, sw_i - 1) as u32;
+            let cy = sy.clamp(0, sh_i - 1) as u32;
+            let p = ((cy * sw + cx) * 4) as usize;
+            let col = match tint {
+                BlitTint::Ornament { dual, spot } => {
+                    colors[if dual
+                        && spot
+                        && bytes[p] as i16 - bytes[p + 1] as i16 > 40
+                    {
+                        3
+                    } else {
+                        2
+                    }]
+                }
+                BlitTint::Solid(rgb_col) => rgb_col,
+                BlitTint::None => [bytes[p], bytes[p + 1], bytes[p + 2]],
+            };
+            ([col[0] as f32, col[1] as f32, col[2] as f32], bytes[p + 3] as f32)
+        };
+        let bicubic = k >= 1.0 || ky >= 1.0;
+        let j0 = if cover { 0 } else { (top.floor() as i32 - 1).max(0) };
+        let j1 = if cover {
+            h.ceil() as i32
+        } else {
+            ((top + sh as f32 * ky).ceil() as i32 + 1).min(h.ceil() as i32)
+        };
+        let i0 = if cover { 0 } else { (left.floor() as i32 - 1).max(0) };
+        let i1 = if cover {
+            w.ceil() as i32
+        } else {
+            ((left + sw as f32 * k).ceil() as i32 + 1).min(w.ceil() as i32)
+        };
+        for j in j0..j1 {
+            for i in i0..i1 {
                 let (ix, iy) = (i as f32 + 0.5, j as f32 + 0.5);
                 let (a, b) = ((ix - left) / k, (iy - top) / ky);
-                if a < 0. || b < 0. || a >= sw as f32 || b >= sh as f32 {
+                if a < -0.5 || b < -0.5 || a >= sw as f32 + 0.5 || b >= sh as f32 + 0.5 {
                     continue;
                 }
-                let mut cover = 1.;
+                let mut mask_cov = 1.;
                 if matches!(mask, "round" | "avatar" | "arch" | "moonrise") {
                     let (cx, cy, r) = if mask == "moonrise" {
                         (w, h * 0.5, h * 0.64)
@@ -293,61 +338,114 @@ impl Canvas<'_> {
                         (w * 0.5, h * 0.5, w.min(h) * 0.5)
                     };
                     if mask != "arch" || iy < cy {
-                        cover = (r + 0.5 - ((ix - cx).powi(2) + (iy - cy).powi(2)).sqrt())
+                        mask_cov = (r + 0.5 - ((ix - cx).powi(2) + (iy - cy).powi(2)).sqrt())
                             .clamp(0., 1.);
                     }
                 }
-                if cover == 0. {
+                if mask_cov == 0. {
                     continue;
                 }
-                // Box filter protects fine engraved lines even in reduced-size thumbnails.
-                let n = if k < 0.5 {
-                    3
-                } else if k < 1. {
-                    2
-                } else {
-                    1
-                };
-                let mut sum = [0u32; 4];
-                for dy in 0..n {
-                    for dx in 0..n {
-                        let offset = |v: f32, d: u32, lim: u32| {
-                            ((v + ((d as f32 + 0.5) / n as f32 - 0.5) / k) as u32).min(lim - 1)
-                        };
-                        let p = ((offset(b, dy, sh) * sw + offset(a, dx, sw)) * 4) as usize;
-                        let col = match tint {
-                            BlitTint::Ornament { dual, spot } => {
-                                self.colors[if dual
-                                    && spot
-                                    && bytes[p] as i16 - bytes[p + 1] as i16 > 40
-                                {
-                                    3
-                                } else {
-                                    2
-                                }]
+                if bicubic {
+                    // Catmull-Rom 4x4 bicubic interpolation eliminates staircase pixelation on upscaled ornaments.
+                    let fx = a - 0.5;
+                    let fy = b - 0.5;
+                    let ix0 = fx.floor() as i32;
+                    let iy0 = fy.floor() as i32;
+                    let wx = catmull_rom(fx - ix0 as f32);
+                    let wy = catmull_rom(fy - iy0 as f32);
+                    let mut sum_rgb = [0f32; 3];
+                    let mut sum_a = 0f32;
+                    for (ry, &wy_v) in wy.iter().enumerate() {
+                        let sy = iy0 + ry as i32 - 1;
+                        for (rx, &wx_v) in wx.iter().enumerate() {
+                            let sx = ix0 + rx as i32 - 1;
+                            let wt = wx_v * wy_v;
+                            let (c, al) = tap_rgba(sx, sy);
+                            sum_a += wt * al;
+                            if al > 0. {
+                                let wa = wt * al;
+                                sum_rgb[0] += wa * c[0];
+                                sum_rgb[1] += wa * c[1];
+                                sum_rgb[2] += wa * c[2];
                             }
-                            BlitTint::Solid(rgb_col) => rgb_col,
-                            BlitTint::None => [bytes[p], bytes[p + 1], bytes[p + 2]],
-                        };
-                        let alpha = bytes[p + 3] as u32;
-                        for t in 0..3 {
-                            sum[t] += alpha * col[t] as u32;
                         }
-                        sum[3] += alpha;
                     }
-                }
-                if sum[3] > 0 {
-                    let col = [0, 1, 2].map(|idx| (sum[idx] / sum[3]) as u8);
-                    self.ink(
-                        x.round() as i32 + i,
-                        y.round() as i32 + j,
-                        col,
-                        cover * sum[3] as f32 / (n * n * 255) as f32,
-                    )
+                    let alpha = (sum_a / 255.).clamp(0., 1.);
+                    if alpha > 0.002 {
+                        let col = match tint {
+                            BlitTint::Solid(rgb_col) => rgb_col,
+                            BlitTint::Ornament { dual: false, .. } => self.colors[2],
+                            _ => {
+                                let denom = sum_a.max(1e-3);
+                                [
+                                    (sum_rgb[0] / denom).clamp(0., 255.).round() as u8,
+                                    (sum_rgb[1] / denom).clamp(0., 255.).round() as u8,
+                                    (sum_rgb[2] / denom).clamp(0., 255.).round() as u8,
+                                ]
+                            }
+                        };
+                        self.ink(x.round() as i32 + i, y.round() as i32 + j, col, mask_cov * alpha);
+                    }
+                } else {
+                    if a < 0. || b < 0. || a >= sw as f32 || b >= sh as f32 {
+                        continue;
+                    }
+                    // Box filter protects fine engraved lines even in reduced-size thumbnails.
+                    let n = if k.min(ky) < 0.5 { 3 } else { 2 };
+                    let mut sum = [0u32; 4];
+                    for dy in 0..n {
+                        for dx in 0..n {
+                            let ox = ((a + ((dx as f32 + 0.5) / n as f32 - 0.5) / k) as i32)
+                                .clamp(0, sw_i - 1) as u32;
+                            let oy = ((b + ((dy as f32 + 0.5) / n as f32 - 0.5) / ky) as i32)
+                                .clamp(0, sh_i - 1) as u32;
+                            let p = ((oy * sw + ox) * 4) as usize;
+                            let col = match tint {
+                                BlitTint::Ornament { dual, spot } => {
+                                    self.colors[if dual
+                                        && spot
+                                        && bytes[p] as i16 - bytes[p + 1] as i16 > 40
+                                    {
+                                        3
+                                    } else {
+                                        2
+                                    }]
+                                }
+                                BlitTint::Solid(rgb_col) => rgb_col,
+                                BlitTint::None => [bytes[p], bytes[p + 1], bytes[p + 2]],
+                            };
+                            let alpha = bytes[p + 3] as u32;
+                            for t in 0..3 {
+                                sum[t] += alpha * col[t] as u32;
+                            }
+                            sum[3] += alpha;
+                        }
+                    }
+                    if sum[3] > 0 {
+                        let col = [0, 1, 2].map(|idx| (sum[idx] / sum[3]) as u8);
+                        self.ink(
+                            x.round() as i32 + i,
+                            y.round() as i32 + j,
+                            col,
+                            mask_cov * sum[3] as f32 / (n * n * 255) as f32,
+                        )
+                    }
                 }
             }
         }
     }
+}
+
+#[inline]
+fn catmull_rom(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3,
+    ]
 }
 
 struct Foot {
@@ -431,6 +529,7 @@ impl Foot {
                 "avatar",
                 BlitTint::None,
                 0.5,
+                None,
             );
             tx += a + 4.;
         }
@@ -463,6 +562,7 @@ impl Foot {
                 "",
                 BlitTint::Solid(c),
                 0.5,
+                None,
             );
         }
         if has_brand_text {
@@ -550,25 +650,46 @@ impl Canvas<'_> {
         mask: &str,
     ) {
         if let Some((img, art)) = mark {
-            let [x, y, w, h] = area;
+            let [mut x, mut y, mut w, mut h] = area;
             let scale = d.look.ornament as f32 / 100.;
-            let scene = matches!(
-                mask,
-                "arch" | "round" | "moonrise" | "sash" | "sidebar" | "coast" | "steps"
-            ) && ![
-                "mini-", "shape-", "point-", "duo-", "glint-", "line-", "flora-",
-            ]
-            .iter()
-            .any(|p| art.id.starts_with(p));
-            let scale = if scene { scale.min(1.) } else { scale };
+            // Only panoramic landscapes (`pano-*`) fill full-bleed scenic bands, and woodblock prints
+            // (`版画`) fill curved apertures (`round`/`arch`/`moonrise`). All standalone objects,
+            // vessels, flowers, plants, animals and stamps (`study-`, `fleur-`, `wild-`, `flora-`,
+            // `duo-`, etc.) always fit completely inside the slot without hard-edge cropping.
+            let is_pano = art.id.starts_with("pano-");
+            let is_woodblock = art.group == "版画";
+            let scene = (is_pano
+                && matches!(
+                    mask,
+                    "arch" | "round" | "moonrise" | "sash" | "sidebar" | "coast" | "steps"
+                ))
+                || (is_woodblock && matches!(mask, "arch" | "round" | "moonrise"));
+            if !scene && matches!(mask, "coast" | "steps" | "sash" | "sidebar" | "moonrise") {
+                // Give standalone motifs natural breathing room inside edge-to-edge slots so they
+                // never press against the card border or clip above the footer.
+                let px = (w * 0.08).min(14.);
+                let py = (h * 0.08).min(10.);
+                x += px;
+                y += py;
+                w = (w - 2. * px).max(16.);
+                h = (h - 2. * py).max(16.);
+            }
+            let eff_scale = if scene { scale.min(1.) } else { scale };
+            // Prevent small decorative stamps/flowers from being over-magnified in large slots while
+            // keeping identical visual proportions between thumbnails (s=0.5) and exports (s=3.0).
+            let max_scale = if scene {
+                None
+            } else {
+                Some(1.6 * (self.s / 3.0) * scale)
+            };
             self.blit(
                 &img.rgba,
                 [img.width, img.height],
                 [
-                    x + w * (1. - scale) * 0.5,
-                    y + h * (1. - scale) * 0.5,
-                    w * scale,
-                    h * scale,
+                    x + w * (1. - eff_scale) * 0.5,
+                    y + h * (1. - eff_scale) * 0.5,
+                    w * eff_scale,
+                    h * eff_scale,
                 ],
                 if scene { mask } else { "" },
                 BlitTint::Ornament {
@@ -580,6 +701,7 @@ impl Canvas<'_> {
                 } else {
                     0.5
                 },
+                max_scale,
             );
         }
     }
@@ -1171,5 +1293,49 @@ mod test_native {
         assert!(b.bitmap.height > 520, "expanded card height {} should grow past 520", b.bitmap.height);
         d.show_note = false;
         assert_eq!(r.render(&p, &d, 0, 1.).unwrap().count, 1);
+    }
+    #[test]
+    fn standalone_ornaments_never_clip_or_over_magnify_in_scenic_slots() {
+        let p = pack();
+        let mut r = Renderer::new(&p, &[], &[]).unwrap();
+        for art_id in ["study-02", "fleur-14"] {
+            let mut d = Design::sample(&p);
+            d.look.vertical = true;
+            d.look.frame = "coast".into();
+            d.look.art = art_id.into();
+            d.look.grain = 0;
+            d.look.fibers = 100;
+            d.show_brand = false;
+            let bm = r.render(&p, &d, 0, 3.).unwrap().bitmap;
+            let paper = d.look.inks()[0];
+            // Check outermost 6px margin at left, right, and bottom of the card:
+            // standalone ornaments must NEVER touch/hard-clip against the card border!
+            let is_ink = |x: u32, y: u32| {
+                let idx = ((y * bm.width + x) * 4) as usize;
+                let dr = (bm.rgba[idx] as i32 - paper[0] as i32).abs();
+                let dg = (bm.rgba[idx + 1] as i32 - paper[1] as i32).abs();
+                let db = (bm.rgba[idx + 2] as i32 - paper[2] as i32).abs();
+                dr + dg + db > 24
+            };
+            let mut border_ink = 0usize;
+            for y in (bm.height - 6)..bm.height {
+                for x in 0..bm.width {
+                    if is_ink(x, y) {
+                        border_ink += 1;
+                    }
+                }
+            }
+            for y in (bm.height * 2 / 3)..bm.height {
+                for x in [0, 1, 2, bm.width - 3, bm.width - 2, bm.width - 1] {
+                    if is_ink(x, y) {
+                        border_ink += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                border_ink, 0,
+                "standalone ornament '{art_id}' must not hard-clip against card edges"
+            );
+        }
     }
 }
