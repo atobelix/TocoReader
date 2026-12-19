@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-  <circle cx="10.45" cy="10.45" r="7.65"/>
-  <path d="M16 16 21.2 21.2"/>
-  <path d="M7.25 10.45h6.4M10.45 7.25v6.4"/>
+  <path d="M16.58 16.58L21.2 21.2" data-layer="accent" data-part="2" style="color:var(--icon-accent,currentColor)"/>
+  <circle cx="10.45" cy="10.45" r="7.65" data-layer="body" data-part="1" style="color:var(--icon-body,currentColor)"/>
+  <path d="M7.25 10.45h6.4M10.45 7.25v6.4" data-layer="detail" data-part="3" style="color:var(--icon-detail,currentColor)"/>
 </svg>

@@ -82,15 +82,37 @@ impl Metrics {
         }
     }
 
-    fn nav_width(self) -> f32 {
-        4.0 * self.side
-            + self.entry
-            + self.total
-            + self.percent
-            + self.picker
-            + self.markup_w
-            + 24.0
-            + 11.0 * self.gap
+    fn nav_width(self, in_reading_mode: bool, has_reading_toggle: bool) -> f32 {
+        if in_reading_mode {
+            let left_controls = if has_reading_toggle {
+                self.side + self.gap + self.picker
+            } else {
+                self.picker
+            };
+            // [Reading?] [Aa v] | [- 100% +] | [< 1 / N >] | [NotesMargin]
+            left_controls
+                + 24.0
+                + 5.0 * self.side
+                + self.percent
+                + self.entry
+                + self.total
+                + 11.0 * self.gap
+        } else {
+            let reading_extra = if has_reading_toggle {
+                self.side + self.gap
+            } else {
+                0.0
+            };
+            4.0 * self.side
+                + self.entry
+                + self.total
+                + self.percent
+                + self.picker
+                + reading_extra
+                + self.markup_w
+                + 24.0
+                + 11.0 * self.gap
+        }
     }
 
     fn markup_width(self) -> f32 {
@@ -213,23 +235,45 @@ impl TocoReaderApp {
         self.show_toast(ctx, msg);
     }
 
-    pub(super) fn show_reader_bar(&mut self, ui: &mut Ui, pal: &ThemePalette) {
+    pub(super) fn reader_bar_height(&self) -> f32 {
         let Some(tab) = self.current_tab().filter(|t| !t.is_blank) else {
-            return;
+            return 0.0;
         };
-        let t = self.tr();
-        let is_en = self.lang() == ResolvedLang::EnUs;
         let loaded = tab.meta.is_some();
-        let expanded = self.markup_open && loaded;
-        let height = TOOLBAR_HEIGHT + if expanded { MARKUP_HEIGHT } else { 0.0 };
+        let expanded = self.markup_open && loaded && !tab.reading_mode;
+        TOOLBAR_HEIGHT + if expanded { MARKUP_HEIGHT } else { 0.0 }
+    }
 
+    pub(super) fn show_reader_bar(&mut self, ui: &mut Ui, pal: &ThemePalette) {
+        let height = self.reader_bar_height();
+        if height <= 0.5 {
+            return;
+        }
         egui::Panel::top("reader_bar")
             .exact_size(height)
             .frame(Frame::NONE.fill(pal.bg_surface))
             .show_separator_line(false)
             .show(ui, |ui| {
                 let full = ui.max_rect();
-                let row = Rect::from_min_size(full.min, Vec2::new(full.width(), TOOLBAR_HEIGHT));
+                self.paint_reader_bar_in_rect(ui, pal, full);
+            });
+    }
+
+    pub(super) fn paint_reader_bar_in_rect(&mut self, ui: &mut Ui, pal: &ThemePalette, full: Rect) {
+        let Some(tab) = self.current_tab().filter(|t| !t.is_blank) else {
+            return;
+        };
+        let t = self.tr();
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let loaded = tab.meta.is_some();
+        let in_reading_mode = tab.reading_mode && loaded;
+        let has_reading_toggle = tab
+            .meta
+            .as_ref()
+            .is_some_and(|m| m.kind == DocumentKind::Pdf);
+        let expanded = self.markup_open && loaded && !in_reading_mode;
+        {
+            let row = Rect::from_min_size(full.min, Vec2::new(full.width(), TOOLBAR_HEIGHT));
                 let toggle_lbl = if self.tool == ToolMode::Snapshot {
                     t.snapshot
                 } else {
@@ -277,7 +321,7 @@ impl TocoReaderApp {
                     let nav_btn = m.button(
                         ui,
                         pal,
-                        if nav_active { Icon::PagesActive } else { Icon::Pages },
+                        Icon::Pages,
                         nav_active,
                         true,
                         if nav_active { t.close_doc_nav_tip } else { t.doc_nav_tip },
@@ -459,7 +503,7 @@ impl TocoReaderApp {
                 });
 
                 // Centered unified reading strip
-                let nav_w = m.nav_width();
+                let nav_w = m.nav_width(in_reading_mode, has_reading_toggle);
                 let sep_pad = if m.compact { 4.0 } else { 8.0 };
                 let min_cx = left.right() + sep_pad + nav_w * 0.5;
                 let max_cx = right.left() - sep_pad - nav_w * 0.5;
@@ -648,7 +692,7 @@ impl TocoReaderApp {
                         }
                     }
                 }
-            });
+        }
     }
 
     /// Hover-to-reveal floating reading pill in Immersive Fullscreen Mode:
@@ -659,7 +703,14 @@ impl TocoReaderApp {
         let has_doc = self
             .current_tab()
             .is_some_and(|t| !t.is_blank && t.meta.is_some());
-        let expanded = has_doc && self.markup_open;
+        let in_reading_mode = self
+            .current_tab()
+            .is_some_and(|tb| tb.meta.is_some() && tb.reading_mode);
+        let has_reading_toggle = self
+            .current_tab()
+            .and_then(|tb| tb.meta.as_ref())
+            .is_some_and(|m| m.kind == DocumentKind::Pdf);
+        let expanded = has_doc && self.markup_open && !in_reading_mode;
         let keep_open = self.toolbar_dropdown.is_some()
             || self.doc_find_open
             || self.global_search_open
@@ -749,7 +800,7 @@ impl TocoReaderApp {
             (exit_label_w + 52.0).ceil().max(116.0)
         };
         let bar_w = if has_doc {
-            (m.nav_width() + extra_tools_w + 24.0)
+            (m.nav_width(in_reading_mode, has_reading_toggle) + extra_tools_w + 24.0)
                 .max(if expanded { m.markup_width() + 24.0 } else { 0.0 })
                 .min(screen.width() - 24.0)
         } else {
@@ -814,7 +865,7 @@ impl TocoReaderApp {
                         }
 
                         // Left/center: full reading controls
-                        let nav_w = m.nav_width();
+                        let nav_w = m.nav_width(in_reading_mode, has_reading_toggle);
                         let right_w = m.side * 3.0 + m.gap * 3.0 + 8.0;
                         let content_w = nav_w + right_w;
                         let start_x = row_r.center().x - content_w * 0.5;
@@ -902,9 +953,215 @@ impl TocoReaderApp {
 
     fn reading_controls(&mut self, ui: &mut Ui, pal: &ThemePalette, m: Metrics, expanded: bool) {
         let t = self.tr();
+        let is_en = self.lang() == ResolvedLang::EnUs;
         let Some(tab) = self.current_tab() else {
             return;
         };
+        let in_reading = tab.reading_mode;
+        let is_pdf = tab.meta.as_ref().is_some_and(|mt| mt.kind == DocumentKind::Pdf);
+
+        if in_reading {
+            // Reading Mode strip: [Exit Reading (PDF)] [Aa v] | [- 100% +] | [< 1 / N >] | [NotesMargin]
+            if is_pdf {
+                let tip = if is_en {
+                    "Back to Original PDF"
+                } else {
+                    "切回原版 PDF"
+                };
+                if m.button(ui, pal, Icon::Reading, true, true, tip).clicked() {
+                    self.toggle_reading_mode();
+                    return;
+                }
+            }
+            let typo_open = matches!(
+                self.toolbar_dropdown,
+                Some(ToolbarDropdown::ReadingTypography { .. })
+            );
+            let aa = control(
+                ui,
+                pal,
+                Vec2::new(m.picker, m.side),
+                typo_open,
+                if is_en {
+                    "Typography, Layout & Immersion"
+                } else {
+                    "排版、分栏与沉浸设置"
+                },
+            );
+            let aa_ink = if typo_open || aa.hovered() {
+                pal.ink_primary
+            } else {
+                pal.ink_secondary
+            };
+            ui.painter().text(
+                aa.rect.center() - Vec2::new(6.0, 0.0),
+                Align2::CENTER_CENTER,
+                "Aa",
+                body(),
+                aa_ink,
+            );
+            chevron(ui, aa.rect, aa_ink);
+            if aa.clicked() {
+                self.toolbar_dropdown =
+                    (!typo_open).then_some(ToolbarDropdown::ReadingTypography {
+                        pos: aa.rect.right_bottom() + Vec2::new(0.0, 6.0),
+                        trigger: aa.rect,
+                    });
+            }
+            subtle_v_sep(ui, pal);
+
+            // Text Zoom controls (- 100% +) — clean 10% increments around 18pt = 100%!
+            let cur_fs = self.settings.reading_typography.font_size;
+            let pct_step = ((cur_fs / 18.0) * 10.0).round();
+            let pct = if (cur_fs - 17.5).abs() < 0.05 {
+                100
+            } else {
+                ((cur_fs / 18.0) * 100.0).round() as i32
+            };
+            if m.button(
+                ui,
+                pal,
+                Icon::ZoomOut,
+                false,
+                cur_fs > 12.6,
+                if is_en { "Decrease text size (Ctrl+-)" } else { "缩小字号 (Ctrl+-)" },
+            )
+            .clicked()
+            {
+                let next_step = (pct_step - 1.0).clamp(7.0, 19.0);
+                self.settings.reading_typography.font_size = (next_step * 1.8).clamp(12.6, 34.2);
+                self.settings.save();
+            }
+            let zoom_btn = control(
+                ui,
+                pal,
+                Vec2::new(m.percent, m.side),
+                false,
+                if is_en { "Reset text size (Ctrl+0)" } else { "重置字号为 100% (Ctrl+0)" },
+            );
+            ui.painter().text(
+                zoom_btn.rect.center(),
+                Align2::CENTER_CENTER,
+                format!("{pct}%"),
+                tabular_body(),
+                pal.ink_primary,
+            );
+            if zoom_btn.clicked() {
+                self.settings.reading_typography.font_size = 18.0;
+                self.settings.save();
+            }
+            if m.button(
+                ui,
+                pal,
+                Icon::ZoomIn,
+                false,
+                cur_fs < 33.8,
+                if is_en { "Increase text size (Ctrl++)" } else { "放大字号 (Ctrl++)" },
+            )
+            .clicked()
+            {
+                let next_step = (pct_step + 1.0).clamp(7.0, 19.0);
+                self.settings.reading_typography.font_size = (next_step * 1.8).clamp(12.6, 34.2);
+                self.settings.save();
+            }
+            subtle_v_sep(ui, pal);
+
+            let (can_prev, can_next) = {
+                let Some(tab) = self.current_tab_mut() else {
+                    return;
+                };
+                let count = tab.page_count();
+                let page = tab.current_page;
+                (page > 0, page + 1 < count)
+            };
+            if m.button(ui, pal, Icon::Prev, false, can_prev, t.prev_page)
+                .clicked()
+                && let Some(tab) = self.current_tab_mut()
+            {
+                tab.jump_to_page(tab.current_page.saturating_sub(1));
+            }
+            {
+                let want_focus_page = std::mem::take(&mut self.focus_page_input);
+                let Some(tab) = self.current_tab_mut() else {
+                    return;
+                };
+                let count = tab.page_count();
+                let entry = centered_singleline_input_with_font(
+                    ui,
+                    pal,
+                    &mut tab.page_input,
+                    Vec2::new(m.entry, 26.0),
+                    true,
+                    "",
+                    Id::new(("page_input", tab.doc_id)),
+                    tabular_body(),
+                );
+                if want_focus_page {
+                    entry.request_focus();
+                }
+                if entry.lost_focus() {
+                    if ui.input(|i| i.key_pressed(Key::Enter))
+                        && let Ok(n) = tab.page_input.trim().parse::<usize>()
+                        && (1..=count).contains(&n)
+                    {
+                        tab.jump_to_page_with_history(n - 1);
+                    } else {
+                        tab.page_input = (tab.current_page + 1).to_string();
+                    }
+                }
+                let (total, _) = ui.allocate_exact_size(Vec2::new(m.total, 24.0), Sense::hover());
+                ui.painter().text(
+                    total.center(),
+                    Align2::CENTER_CENTER,
+                    format!("/ {count}"),
+                    tabular_body(),
+                    pal.ink_secondary,
+                );
+            }
+            if m.button(ui, pal, Icon::Next, false, can_next, t.next_page)
+                .clicked()
+                && let Some(tab) = self.current_tab_mut()
+            {
+                let count = tab.page_count();
+                tab.jump_to_page((tab.current_page + 1).min(count.saturating_sub(1)));
+            }
+            subtle_v_sep(ui, pal);
+
+            // 1-click toggle between Click-to-Inspect notes vs Right-Margin companion notes
+            let margin_on = self.settings.reading_typography.note_display
+                == crate::settings::ReadingNoteDisplay::RightMargin;
+            let notes_tip = if margin_on {
+                if is_en {
+                    "Right-margin notes active (click to switch to click-to-inspect)"
+                } else {
+                    "右侧伴读笔记已开启（点击切换为点击显示批注）"
+                }
+            } else if is_en {
+                "Show notes & highlights in right margin"
+            } else {
+                "在右侧显示批注与笔记"
+            };
+            if m.button(
+                ui,
+                pal,
+                Icon::Annotations,
+                margin_on,
+                true,
+                notes_tip,
+            )
+            .clicked()
+            {
+                self.settings.reading_typography.note_display = if margin_on {
+                    crate::settings::ReadingNoteDisplay::ClickPopup
+                } else {
+                    crate::settings::ReadingNoteDisplay::RightMargin
+                };
+                self.reading_inspect_anno = None;
+                self.settings.save();
+            }
+            return;
+        }
+
         // 1) View / Layout / Rotate dropdown (LEFT of page navigation)
         let view_icon = match (tab.layout_mode, tab.fit_mode) {
             (PageLayoutMode::TwoPageSpread, _) => Icon::TwoPage,
@@ -953,6 +1210,7 @@ impl TocoReaderApp {
         // 2) Page navigation (< 1 / 11 >) with dedicated tabular-numeral font for zero jitter
         {
             let reduced_motion = self.settings.reduce_motion;
+            let want_focus_page = std::mem::take(&mut self.focus_page_input);
             let Some(tab) = self.current_tab_mut() else {
                 return;
             };
@@ -973,6 +1231,9 @@ impl TocoReaderApp {
                 Id::new(("page_input", tab.doc_id)),
                 tabular_body(),
             );
+            if want_focus_page {
+                entry.request_focus();
+            }
             if entry.lost_focus() {
                 if ui.input(|i| i.key_pressed(Key::Enter))
                     && let Ok(n) = tab.page_input.trim().parse::<usize>()
@@ -1031,13 +1292,20 @@ impl TocoReaderApp {
         }
         subtle_v_sep(ui, pal);
 
+        // 3.5) Clean Reading Mode toggle for PDF documents (lossless hybrid reflow)
+        if is_pdf {
+            let rm_tip = if is_en { "Reading Mode" } else { "阅读模式" };
+            if m.button(ui, pal, Icon::Reading, false, true, rm_tip).clicked() {
+                self.toggle_reading_mode();
+                return;
+            }
+        }
+
         // 4) Markup toggle (RIGHT of zoom controls, adaptive width)
         let snapshot = self.tool == ToolMode::Snapshot;
         let toggle_width = m.markup_w;
         let toggle_icon = if snapshot {
             Icon::ExitSnapshot
-        } else if expanded {
-            Icon::MarkupActive
         } else {
             Icon::MarkupToggle
         };
@@ -1230,6 +1498,21 @@ impl TocoReaderApp {
                 },
             );
         }
+        hairline_h(ui, pal);
+        let imm_lbl = if self.lang() == ResolvedLang::EnUs {
+            "Auto-Immersive"
+        } else {
+            "自动沉浸式"
+        };
+        if option(ui, pal, Icon::Fullscreen, imm_lbl, self.settings.auto_immersive).clicked() {
+            self.settings.auto_immersive = !self.settings.auto_immersive;
+            if !self.settings.auto_immersive {
+                self.immersive_engaged = false;
+                self.immersive_peek = false;
+            }
+            self.settings.save();
+            return true;
+        }
         changed
     }
 
@@ -1269,6 +1552,11 @@ impl TocoReaderApp {
         self.context_submenu = None;
         self.toolbar_dropdown = None;
         self.autoscroll_anchor = None;
+        self.reading_selection = None;
+        self.reading_drag_origin = None;
+        self.reading_inspect_anno = None;
+        self.immersive_engaged = false;
+        self.immersive_peek = false;
         if self.tabs[idx].is_note_wall {
             self.doc_find_open = false;
         } else if self.tabs[idx].is_blank {

@@ -1138,6 +1138,7 @@ mod tests {
                 tags: vec!["重点".into()],
                 images: Vec::new(),
                 native_obj: None,
+                flow_span: None,
             },
             Annotation {
                 id: 2,
@@ -1151,6 +1152,7 @@ mod tests {
                 tags: Vec::new(),
                 images: Vec::new(),
                 native_obj: None,
+                flow_span: None,
             },
         ]
     }

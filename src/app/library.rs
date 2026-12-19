@@ -395,7 +395,33 @@ impl TocoReaderApp {
                         }
                     } else {
                         let font = body();
-                        let right_pad = if hovered { 28.0 } else { 10.0 };
+                        let is_en_row = settings.language.resolve() == ResolvedLang::EnUs;
+                        let status_badge: Option<(String, Color32)> =
+                            settings.get_doc_state(path).and_then(|ds| {
+                                match ds.status {
+                                    crate::settings::ReadingStatus::Finished => Some((
+                                        if is_en_row { "Done".into() } else { "已读".into() },
+                                        AnnoColor::Sage.swatch(),
+                                    )),
+                                    crate::settings::ReadingStatus::ToRead => Some((
+                                        if is_en_row { "Queue".into() } else { "待读".into() },
+                                        pal.ink_muted,
+                                    )),
+                                    crate::settings::ReadingStatus::Reading if ds.total_pages > 1 => {
+                                        let pct = (((ds.page + 1) as f32 / ds.total_pages as f32) * 100.0)
+                                            .round()
+                                            .clamp(1.0, 99.0) as i32;
+                                        Some((format!("{pct}%"), pal.accent_ink))
+                                    }
+                                    crate::settings::ReadingStatus::Reading => Some((
+                                        if is_en_row { "Reading".into() } else { "在读".into() },
+                                        pal.accent_ink,
+                                    )),
+                                    crate::settings::ReadingStatus::None => None,
+                                }
+                            });
+                        let badge_w = if !hovered && status_badge.is_some() { 34.0 } else { 0.0 };
+                        let right_pad = if hovered { 28.0 } else { 10.0 + badge_w };
                         let max_w = (rect.width() - indent - right_pad).max(20.0);
                         let disp = truncate_to_width(p, &label, &font, max_w);
                         p.text(
@@ -411,6 +437,17 @@ impl TocoReaderApp {
                                 lerp_color(pal.ink_secondary, pal.ink_primary, 0.35 + hov * 0.65)
                             },
                         );
+                        if !hovered
+                            && let Some((badge_txt, badge_col)) = status_badge
+                        {
+                            p.text(
+                                Pos2::new(rect.right() - 10.0, rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                badge_txt,
+                                tabular_caption(),
+                                with_alpha_factor(badge_col, 0.80),
+                            );
+                        }
 
                         if hovered {
                             paint_icon(
@@ -825,9 +862,10 @@ impl TocoReaderApp {
         } else if let Some(cid) = open_col_icon_editor {
             self.open_edit_collection_dialog(&cid, CategoryModalView::IconLibrary);
         }
+        let doc_filter = DocumentKind::dialog_filter_name(self.lang());
         if import_to_default {
             if let Some(paths) = rfd::FileDialog::new()
-                .add_filter(t.pdf_filter_name, &["pdf"])
+                .add_filter(doc_filter, SUPPORTED_EXTENSIONS)
                 .pick_files()
             {
                 for p in paths {
@@ -853,7 +891,7 @@ impl TocoReaderApp {
         }
         if let Some(cid) = quick_add_col {
             if let Some(paths) = rfd::FileDialog::new()
-                .add_filter(t.pdf_filter_name, &["pdf"])
+                .add_filter(doc_filter, SUPPORTED_EXTENSIONS)
                 .pick_files()
             {
                 for p in paths {
@@ -1245,12 +1283,18 @@ impl TocoReaderApp {
                                         } else {
                                             (1.85, lerp_color(pal.ink_secondary, pal.ink_primary, hov))
                                         };
-                                        paint_svg_path(
+                                        paint_category_icon_animated(
                                             ui.painter(),
                                             Rect::from_center_size(ir.center(), Vec2::splat(20.0)),
+                                            resp.id.with(("category_icon", def.key)),
                                             def.key,
-                                            def.path_d,
                                             stroke_w,
+                                            IconVisualState {
+                                                active,
+                                                hovered: resp.hovered(),
+                                                down: resp.is_pointer_button_down_on(),
+                                                value: None,
+                                            },
                                             tint,
                                         );
                                         if resp.clicked() {
@@ -1880,15 +1924,21 @@ impl TocoReaderApp {
                                                         ),
                                                     )
                                                 };
-                                                paint_svg_path(
+                                                paint_category_icon_animated(
                                                     ui.painter(),
                                                     Rect::from_center_size(
                                                         Pos2::new(ir.left() + 19.0, ir.center().y),
                                                         Vec2::splat(18.0),
                                                     ),
+                                                    resp.id.with(("category_icon", def.key)),
                                                     def.key,
-                                                    def.path_d,
                                                     sw,
+                                                    IconVisualState {
+                                                        active,
+                                                        hovered: resp.hovered(),
+                                                        down: resp.is_pointer_button_down_on(),
+                                                        value: None,
+                                                    },
                                                     itint,
                                                 );
                                                 let lbl_font = FontId::proportional(if lang == ResolvedLang::EnUs { 11.5 } else { 13.0 });
@@ -2035,8 +2085,9 @@ impl TocoReaderApp {
                                     close = true;
                                 }
                                 if menu_row(ui, pal, Icon::ImportPdf, t.add_local_pdfs, "") {
+                                    let doc_filter = DocumentKind::dialog_filter_name(self.lang());
                                     if let Some(paths) = rfd::FileDialog::new()
-                                        .add_filter(t.pdf_filter_name, &["pdf"])
+                                        .add_filter(doc_filter, SUPPORTED_EXTENSIONS)
                                         .pick_files()
                                     {
                                         for p in paths {
@@ -2130,6 +2181,55 @@ impl TocoReaderApp {
                                         Some(Pos2::new(pos.x + menu_w + 6.0, mr.top() - 8.0));
                                 }
 
+                                hairline_h(ui, pal);
+                                // Compact Reading Status strip (`待读 / 在读 / 已读`)
+                                let cur_st = self
+                                    .settings
+                                    .get_doc_state(path)
+                                    .map_or(crate::settings::ReadingStatus::None, |d| d.status);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(6.0);
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for st in [
+                                        crate::settings::ReadingStatus::ToRead,
+                                        crate::settings::ReadingStatus::Reading,
+                                        crate::settings::ReadingStatus::Finished,
+                                    ] {
+                                        let active = cur_st == st;
+                                        let lbl = st.label_for(lang);
+                                        let (sr, sresp) = ui.allocate_exact_size(
+                                            Vec2::new(54.0, 24.0),
+                                            Sense::click(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            sr,
+                                            CONTROL_RADIUS,
+                                            if active {
+                                                pal.brand_accent_soft
+                                            } else if sresp.hovered() {
+                                                pal.hover_gray
+                                            } else {
+                                                pal.bg_subtle
+                                            },
+                                        );
+                                        ui.painter().text(
+                                            sr.center(),
+                                            Align2::CENTER_CENTER,
+                                            lbl,
+                                            caption(),
+                                            if active { pal.accent_ink } else { pal.ink_secondary },
+                                        );
+                                        if sresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                            let next = if active {
+                                                crate::settings::ReadingStatus::None
+                                            } else {
+                                                st
+                                            };
+                                            self.settings.set_doc_status(path, next);
+                                            close = true;
+                                        }
+                                    }
+                                });
                                 hairline_h(ui, pal);
                                 if menu_row(ui, pal, Icon::SplitView, t.open_in_split, "") {
                                     self.open_file_path(path.clone());

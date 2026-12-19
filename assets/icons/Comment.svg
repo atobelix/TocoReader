@@ -1,1 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.2c5.9 0 9.8 3.4 9.8 8.2s-4.15 8.2-9.8 8.2q-1.6 0-3.1-.42L4 21c-.6.21-1.05-.16-.85-.86l1.13-4.04q-2.08-2.1-2.08-4.7c0-4.8 3.9-8.2 9.8-8.2Z M8 9.7h8M8 13.45h5.6"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.87" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3.45C6.48 3.45 2.69 6.81 2.69 11.55C2.69 13.58 3.31 15.28 4.62 16.68L3.71 19.53C3.37 20.59 3.86 21.13 4.95 20.78L9 19.5C9.92 19.78 10.96 19.89 12.03 19.89C17.48 19.89 21.28 16.47 21.28 11.77C21.28 6.9 17.56 3.45 12 3.45Z" data-layer="body" data-part="1" style="color:var(--icon-body,currentColor)"/>
+  <path d="M7.99 9.73H16.01M7.99 13.6H13.45" data-layer="accent" data-part="2" style="color:var(--icon-accent,currentColor)"/>
+</svg>

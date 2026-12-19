@@ -1,9 +1,9 @@
 ; TocoReader Windows Standard Installer (Inno Setup 6)
-; Automatically registers `.pdf` OpenWith & Explorer context menu cleanly without admin elevation.
+; Automatically registers OpenWith (.pdf/.epub/.md/.txt/.cbz) cleanly without admin elevation.
 
 #define MyAppName "TocoReader"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.1"
+  #define MyAppVersion "0.1.2"
 #endif
 #define MyAppPublisher "atolix (TocoReader)"
 #define MyAppURL "https://github.com/atobelix/TocoReader"
@@ -39,7 +39,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "registerpdf"; Description: "Register TocoReader in Windows Open With (.pdf)"; GroupDescription: "System Integration"
+Name: "registerpdf"; Description: "Register TocoReader in Windows Open With (.pdf, .epub, .md, .txt, .cbz)"; GroupDescription: "System Integration"
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -55,10 +55,14 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 
 [Registry]
 ; Clean HKCU OpenWith & ProgID registration (no admin required)
-Root: HKCU; Subkey: "Software\Classes\TocoReader.Document"; ValueType: string; ValueName: ""; ValueData: "TocoReader PDF Document"; Flags: uninsdeletekey; Tasks: registerpdf
+Root: HKCU; Subkey: "Software\Classes\TocoReader.Document"; ValueType: string; ValueName: ""; ValueData: "TocoReader Document"; Flags: uninsdeletekey; Tasks: registerpdf
 Root: HKCU; Subkey: "Software\Classes\TocoReader.Document\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\toco.ico"",0"; Tasks: registerpdf
 Root: HKCU; Subkey: "Software\Classes\TocoReader.Document\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: registerpdf
 Root: HKCU; Subkey: "Software\Classes\.pdf\OpenWithProgids"; ValueType: string; ValueName: "TocoReader.Document"; ValueData: ""; Flags: uninsdeletevalue; Tasks: registerpdf
+Root: HKCU; Subkey: "Software\Classes\.epub\OpenWithProgids"; ValueType: string; ValueName: "TocoReader.Document"; ValueData: ""; Flags: uninsdeletevalue; Tasks: registerpdf
+Root: HKCU; Subkey: "Software\Classes\.md\OpenWithProgids"; ValueType: string; ValueName: "TocoReader.Document"; ValueData: ""; Flags: uninsdeletevalue; Tasks: registerpdf
+Root: HKCU; Subkey: "Software\Classes\.txt\OpenWithProgids"; ValueType: string; ValueName: "TocoReader.Document"; ValueData: ""; Flags: uninsdeletevalue; Tasks: registerpdf
+Root: HKCU; Subkey: "Software\Classes\.cbz\OpenWithProgids"; ValueType: string; ValueName: "TocoReader.Document"; ValueData: ""; Flags: uninsdeletevalue; Tasks: registerpdf
 Root: HKCU; Subkey: "Software\Classes\Applications\{#MyAppExeName}"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "TocoReader"; Flags: uninsdeletekey; Tasks: registerpdf
 Root: HKCU; Subkey: "Software\Classes\Applications\{#MyAppExeName}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: registerpdf
 

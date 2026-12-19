@@ -60,6 +60,49 @@ pub fn shortcut_font() -> egui::FontId {
     egui::FontId::proportional(11.5)
 }
 
+/// Descriptor for an editorial font family selectable in Reading Mode (`Aa`).
+#[derive(Clone, Debug)]
+pub struct ReadingFontChoice {
+    pub id: String,
+    pub label_zh: String,
+    pub label_en: String,
+}
+
+static READING_FONTS: std::sync::OnceLock<Vec<ReadingFontChoice>> = std::sync::OnceLock::new();
+
+pub fn available_reading_fonts() -> &'static [ReadingFontChoice] {
+    READING_FONTS.get().map(Vec::as_slice).unwrap_or(&[])
+}
+
+/// Editorial font helper for Reading Mode (supports custom named family, serif, or sans).
+#[allow(dead_code)]
+pub fn reading_font(size: f32, serif: bool, bold: bool) -> egui::FontId {
+    reading_font_named(size, if serif { "serif" } else { "sans" }, bold)
+}
+
+pub fn reading_font_named(size: f32, family_id: &str, bold: bool) -> egui::FontId {
+    match family_id {
+        "" | "sans" => {
+            if bold {
+                heading(size)
+            } else {
+                egui::FontId::proportional(size)
+            }
+        }
+        "serif" => egui::FontId::new(size, FontFamily::Name("TocoReader Serif".into())),
+        "mono" => egui::FontId::monospace(size),
+        custom => {
+            if available_reading_fonts().iter().any(|f| f.id == custom) {
+                egui::FontId::new(size, FontFamily::Name(format!("TocoRead:{custom}").into()))
+            } else if bold {
+                heading(size)
+            } else {
+                egui::FontId::proportional(size)
+            }
+        }
+    }
+}
+
 pub const MIN_ZOOM: f32 = 0.15;
 pub const MAX_ZOOM: f32 = 20.0; // 2000% vector-sharp zoom via viewport region rendering
 
@@ -732,11 +775,131 @@ pub fn configure_fonts(ctx: &egui::Context) {
         "bundled_jb_mono".to_owned(),
         "bundled_noto_sc".to_owned(),
     ];
-    mono_chain.extend(sys_installed);
+    mono_chain.extend(sys_installed.iter().cloned());
     if let Some(orig_mono) = fonts.families.get(&FontFamily::Monospace) {
         mono_chain.extend(orig_mono.iter().cloned());
     }
     fonts.families.insert(FontFamily::Monospace, mono_chain);
+
+    // 5) Editorial Serif family (`TocoReader Serif`) for Reading Mode: probes OS serif fonts cleanly
+    let serif_candidates: &[(&str, &str)] = &[
+        ("sys_georgia", r"C:\Windows\Fonts\georgia.ttf"),
+        ("sys_simsun", r"C:\Windows\Fonts\simsun.ttc"),
+        ("mac_songti", "/System/Library/Fonts/Supplemental/Songti.ttc"),
+        ("mac_stsong", "/System/Library/Fonts/STSong.ttf"),
+        ("linux_noto_serif_cjk", "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc"),
+        ("linux_dejavu_serif", "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"),
+    ];
+    let mut serif_chain = Vec::new();
+    for (name, path) in serif_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert((*name).to_owned(), Arc::new(FontData::from_owned(bytes)));
+            serif_chain.push((*name).to_owned());
+        }
+    }
+    serif_chain.extend(prop_chain.iter().cloned());
+    fonts
+        .families
+        .insert(FontFamily::Name("TocoReader Serif".into()), serif_chain);
+
+    // 6) Optional named Reading Mode editorial fonts (probed once from OS font dirs, zero binary bloat)
+    let mut choices = vec![
+        ReadingFontChoice {
+            id: "sans".into(),
+            label_zh: "默认黑体".into(),
+            label_en: "Noto Sans".into(),
+        },
+        ReadingFontChoice {
+            id: "serif".into(),
+            label_zh: "系统宋体".into(),
+            label_en: "System Serif".into(),
+        },
+    ];
+    let local_app_fonts = std::env::var_os("LOCALAPPDATA")
+        .map(|d| std::path::PathBuf::from(d).join("Microsoft").join("Windows").join("Fonts"));
+    let extra_specs: &[(&str, &str, &str, &[&str])] = &[
+        (
+            "wenkai",
+            "霞鹜文楷",
+            "LXGW WenKai",
+            &[
+                r"C:\Windows\Fonts\LXGWWenKai-Regular.ttf",
+                r"C:\Windows\Fonts\LXGWWenKaiGB-Regular.ttf",
+                "/Library/Fonts/LXGWWenKai-Regular.ttf",
+                "/usr/share/fonts/truetype/lxgw-wenkai/LXGWWenKai-Regular.ttf",
+            ],
+        ),
+        (
+            "kaiti",
+            "楷体",
+            "KaiTi",
+            &[
+                r"C:\Windows\Fonts\simkai.ttf",
+                "/System/Library/Fonts/Supplemental/Kaiti.ttc",
+                "/System/Library/Fonts/STKaiti.ttc",
+            ],
+        ),
+        (
+            "fangsong",
+            "仿宋",
+            "FangSong",
+            &[
+                r"C:\Windows\Fonts\simfang.ttf",
+                "/System/Library/Fonts/Supplemental/FangSong.ttf",
+            ],
+        ),
+        (
+            "source_serif",
+            "思源宋体",
+            "Source Han Serif",
+            &[
+                r"C:\Windows\Fonts\SourceHanSerifCN-Regular.otf",
+                r"C:\Windows\Fonts\NotoSerifCJKsc-Regular.otf",
+                "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+            ],
+        ),
+    ];
+    for &(id, zh, en, paths) in extra_specs {
+        let mut loaded_bytes: Option<Vec<u8>> = None;
+        for p in paths {
+            if let Ok(b) = std::fs::read(p) {
+                loaded_bytes = Some(b);
+                break;
+            }
+        }
+        // Also check per-user Windows fonts directory (`%LOCALAPPDATA%\Microsoft\Windows\Fonts`)
+        if loaded_bytes.is_none()
+            && let Some(ref user_dir) = local_app_fonts
+        {
+            for p in paths {
+                if let Some(fname) = std::path::Path::new(p).file_name()
+                    && let Ok(b) = std::fs::read(user_dir.join(fname))
+                {
+                    loaded_bytes = Some(b);
+                    break;
+                }
+            }
+        }
+        if let Some(bytes) = loaded_bytes {
+            let key = format!("read_font_{id}");
+            fonts
+                .font_data
+                .insert(key.clone(), Arc::new(FontData::from_owned(bytes)));
+            let mut chain = vec![key];
+            chain.extend(prop_chain.iter().cloned());
+            fonts
+                .families
+                .insert(FontFamily::Name(format!("TocoRead:{id}").into()), chain);
+            choices.push(ReadingFontChoice {
+                id: id.into(),
+                label_zh: zh.into(),
+                label_en: en.into(),
+            });
+        }
+    }
+    let _ = READING_FONTS.set(choices);
 
     ctx.set_fonts(fonts);
 }

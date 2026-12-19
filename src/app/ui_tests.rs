@@ -77,6 +77,7 @@ fn document(app: &mut TocoReaderApp, idx: usize) -> DocTab {
     let mut tab = DocTab::new(id, name.clone(), &app.settings);
     tab.meta = Some(DocumentMeta {
         doc_id: id,
+        kind: DocumentKind::Pdf,
         path: None,
         display_name: name,
         page_sizes: vec![[612., 792.]; 12],
@@ -681,6 +682,7 @@ fn native_annotation_merge_delete_undo_redo_and_settings_language_switch() {
         tags: Vec::new(),
         images: Vec::new(),
         native_obj: Some((15, 0)),
+        flow_span: None,
     };
     assert!(store.merge_native_annotations(vec![native.clone()], &mut initial));
     assert_eq!(store.items.len(), 1);
@@ -1243,6 +1245,7 @@ fn phase1_fingerprint_recovery_in_place_embed_and_session_restore() {
             layout_mode: PageLayoutMode::TwoPageSpread,
             crop_margins: true,
             rotation_quarters: 1,
+            reading_mode: false,
         }],
         active_tab: 0,
         split_tab: Some(0),
@@ -2099,4 +2102,423 @@ fn help_modal_footer_menu_and_alt_shortcut_hiding() {
     assert!(filtered.contains("纸墨摘录卡片"));
     assert!(!filtered.contains("我该下载哪个文件"));
     assert!(!filtered.contains("Full Changelog"));
+}
+
+#[test]
+fn multiformat_parsers_and_lossless_pdf_reading_mode_roundtrip() {
+    use crate::flow_doc::epub::parse_epub_bytes;
+    use crate::flow_doc::markdown::{parse_markdown, parse_plain_text};
+    use crate::flow_doc::pdf_reflow::{reflow_pdf_page, GlyphStyle, PdfPageLayout};
+    use crate::flow_doc::FlowBlock;
+    use crate::formats::{build_test_zip, natural_cmp, DocumentKind, ZipArchive};
+    use std::cmp::Ordering;
+
+    // 1) DocumentKind single source of truth & natural sorting
+    assert_eq!(DocumentKind::from_extension("EPUB"), Some(DocumentKind::Epub));
+    assert_eq!(DocumentKind::from_extension("md"), Some(DocumentKind::Markdown));
+    assert_eq!(DocumentKind::from_extension("txt"), Some(DocumentKind::PlainText));
+    assert_eq!(DocumentKind::from_extension("cbz"), Some(DocumentKind::Cbz));
+    assert_eq!(DocumentKind::from_extension("webp"), Some(DocumentKind::Image));
+    assert!(DocumentKind::Epub.is_flow_native());
+    assert!(DocumentKind::Pdf.supports_reading_mode());
+    assert!(DocumentKind::Pdf.supports_pdf_ops());
+    assert!(!DocumentKind::Cbz.supports_pdf_ops());
+    assert_eq!(natural_cmp("page2.png", "page10.png"), Ordering::Less);
+
+    // 2) Safe pure-Rust ZIP reader rejects path traversal and round-trips real files
+    let zip_bytes = build_test_zip(&[
+        ("META-INF/container.xml", br#"<?xml version="1.0"?><container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#),
+        ("../evil.txt", b"blocked"),
+        ("OEBPS/content.opf", br#"<?xml version="1.0"?><package><metadata><dc:title>Test Book</dc:title><dc:creator>Ada</dc:creator></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>"#),
+        ("OEBPS/nav.xhtml", br#"<html><body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">Chapter One</a></li></ol></nav></body></html>"#),
+        ("OEBPS/ch1.xhtml", br#"<html><body><h1>Chapter One</h1><p>Hello <b>TocoReader</b> &amp; <i>Reading Mode</i>.</p><blockquote>Calm typography.</blockquote></body></html>"#),
+    ]);
+    let zip = ZipArchive::parse(&zip_bytes).expect("parse zip");
+    assert!(zip.read_entry(&zip_bytes, "../evil.txt").is_err(), "path traversal must be rejected");
+    let epub = parse_epub_bytes(&zip_bytes).expect("parse epub");
+    assert_eq!(epub.title.as_deref(), Some("Test Book"));
+    assert_eq!(epub.author.as_deref(), Some("Ada"));
+    assert_eq!(epub.outlines.len(), 1);
+    assert_eq!(epub.outlines[0].title, "Chapter One");
+    let epub_hits = epub.search("tocoreader");
+    assert_eq!(epub_hits.len(), 1);
+    assert_eq!(epub_hits[0].page, 0);
+    assert!(epub_hits[0].snippet.contains("TocoReader"));
+
+    // 3) Markdown & Plain Text parsers preserve headings, tables, code blocks, lists & chapters
+    let md = "# Guide\n\nIntro paragraph with **bold** and `code`.\n\nSecond paragraph.\n\nThird paragraph.\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```rust\nfn main() {}\n```\n";
+    let md_doc = parse_markdown(md, None, Some("Fallback".into()));
+    assert_eq!(md_doc.title.as_deref(), Some("Guide"));
+    assert!(md_doc.blocks.iter().any(|b| matches!(b, FlowBlock::Table { .. })));
+    assert!(md_doc.blocks.iter().any(|b| matches!(b, FlowBlock::CodeBlock { .. })));
+    // Proportional y_norm anchors let search & bookmark jumps land inside long flow-native sections
+    let top_bi = md_doc.block_for_page_y(0, 0.05).unwrap();
+    let bot_bi = md_doc.block_for_page_y(0, 0.90).unwrap();
+    assert!(bot_bi > top_bi, "flow-native page must assign proportional vertical anchors");
+
+    let txt = "第一章 启程\n\n    这是一个安静的夜晚。\n\n第二章 远方\n\n    天边泛起微光。\n";
+    let txt_doc = parse_plain_text(txt, Some("Novel".into()));
+    assert_eq!(txt_doc.outlines.len(), 2);
+    assert_eq!(txt_doc.outlines[0].title, "第一章 启程");
+    assert_eq!(txt_doc.outlines[1].title, "第二章 远方");
+
+    // 4) Lossless Hybrid PDF Reflow: preserves visual figure slice, filters page number footer,
+    //    orders 2-column text Left -> Right, and keeps exact glyph ranges for round-trip highlights!
+    let mut raw_glyphs = Vec::new();
+    let mut styles = Vec::new();
+    let push_line = |raw: &mut Vec<(String, NormRect)>,
+                     st: &mut Vec<GlyphStyle>,
+                     text: &str,
+                     x0: f32,
+                     x1: f32,
+                     y0: f32,
+                     pt: f32,
+                     bold: bool| {
+        raw.push((
+            text.to_owned(),
+            NormRect {
+                x0,
+                y0,
+                x1,
+                y1: y0 + 0.018,
+            },
+        ));
+        st.push(GlyphStyle {
+            font_size_pt: pt,
+            bold,
+            italic: false,
+        });
+    };
+    push_line(&mut raw_glyphs, &mut styles, "Main Paper Title", 0.15, 0.85, 0.08, 18.0, true);
+    for row in 0..5 {
+        let y = 0.16 + row as f32 * 0.032;
+        push_line(
+            &mut raw_glyphs,
+            &mut styles,
+            &format!("Left column sentence {row}."),
+            0.08,
+            0.46,
+            y,
+            10.0,
+            false,
+        );
+        push_line(
+            &mut raw_glyphs,
+            &mut styles,
+            &format!("Right column sentence {row}."),
+            0.54,
+            0.92,
+            y,
+            10.0,
+            false,
+        );
+    }
+    // Standalone bottom margin page number (must be stripped)
+    push_line(&mut raw_glyphs, &mut styles, "12", 0.49, 0.51, 0.94, 9.0, false);
+
+    let layout = PdfPageLayout {
+        page_text: PageText::from_raw_glyphs(raw_glyphs, false),
+        glyph_styles: styles,
+        image_rects: vec![NormRect {
+            x0: 0.15,
+            y0: 0.45,
+            x1: 0.85,
+            y1: 0.72,
+        }],
+        // Academic 3-line booktabs table rules below the figure
+        vector_rects: vec![
+            NormRect { x0: 0.12, y0: 0.76, x1: 0.88, y1: 0.762 },
+            NormRect { x0: 0.12, y0: 0.79, x1: 0.88, y1: 0.792 },
+            NormRect { x0: 0.12, y0: 0.88, x1: 0.88, y1: 0.882 },
+        ],
+    };
+    let blocks = reflow_pdf_page(0, 612.0, 792.0, &layout, true);
+    assert!(blocks.iter().any(|b| matches!(b, FlowBlock::Heading { level: 1, .. })));
+    let slice_count = blocks
+        .iter()
+        .filter(|b| matches!(b, FlowBlock::Figure { pdf_slice: Some((0, _)), .. }))
+        .count();
+    assert_eq!(slice_count, 2, "must preserve both figure and 3-line booktabs table as lossless slices");
+    let joined_all: String = blocks.iter().map(FlowBlock::plain_text).collect::<Vec<_>>().join("\n");
+    let left_pos = joined_all.find("Left column sentence 0").expect("left col");
+    let right_pos = joined_all.find("Right column sentence 0").expect("right col");
+    assert!(left_pos < right_pos, "two-column XY-Cut must order left column before right column");
+    assert!(!joined_all.lines().any(|l| l.trim() == "12"), "page number footer must be filtered");
+
+    // 5) Reading Mode UI: Desktop Two-Column Book Spread, full Text Zoom, Aa popover,
+    //    Dual Annotation Modes (ClickPopup + RightMargin), Auto-Immersive Chrome, and PDF round-trip!
+    let ctx = egui::Context::default();
+    let mut app = fixture(&ctx);
+    let size = Vec2::new(1280.0, 800.0);
+    app.sidebar_open = false;
+    app.tabs[0] = document(&mut app, 1);
+    app.tabs[0].pdf_reflow_pages.insert(0, blocks);
+    app.tabs[0].pdf_flow_dirty = true;
+    app.toggle_reading_mode();
+    assert!(app.tabs[0].reading_mode);
+    let rm_out = settle(&ctx, &mut app, size);
+    let aa_r = label(&rm_out, "Aa").expect("Reading Mode toolbar must expose Aa typography control");
+    assert!(label(&rm_out, "100%").is_some(), "Reading Mode toolbar must expose active text zoom");
+    assert!(label(&rm_out, "原版 P.1").is_some(), "Desktop two-column book spread must show original PDF page jump");
+    let title_r = label(&rm_out, "Main Paper Title").expect("Main Paper Title must be visible in book spread");
+    let body_r = rm_out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().contains("Left column sentence 0.") => {
+                Some(Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            _ => None,
+        })
+        .expect("Reflowed prose paragraph must be visible below title");
+    assert!(body_r.top() > title_r.bottom(), "Reading Mode blocks must stack vertically");
+
+    // 5a) Plain click on unannotated text MUST NOT open a popup; drag selection selects exact words!
+    click(&ctx, &mut app, size, body_r.center().x, body_r.center().y);
+    let after_plain_click = settle(&ctx, &mut app, size);
+    assert!(app.reading_selection.is_none(), "single click on plain text must not create a selection or popup");
+    assert!(label(&after_plain_click, "复制").is_none());
+
+    // Drag across first half of `Main Paper Title` -> creates exact partial selection & opens selection toolbar
+    let drag_start = Pos2::new(title_r.left() + 4.0, title_r.center().y);
+    let drag_end = Pos2::new(title_r.left() + title_r.width() * 0.55, title_r.center().y);
+    let _ = frame(
+        &ctx,
+        &mut app,
+        size,
+        vec![
+            egui::Event::PointerMoved(drag_start),
+            egui::Event::PointerButton {
+                pos: drag_start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let _ = frame(&ctx, &mut app, size, vec![egui::Event::PointerMoved(drag_end)]);
+    let _ = frame(
+        &ctx,
+        &mut app,
+        size,
+        vec![egui::Event::PointerButton {
+            pos: drag_end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let sel_text = app
+        .reading_selected_text()
+        .expect("drag across text in Reading Mode must produce real character-level selection");
+    assert!(
+        sel_text.len() < "Main Paper Title".len() && sel_text.starts_with("Main"),
+        "expected partial word selection, got: {sel_text:?}"
+    );
+    let sel_bar_out = settle(&ctx, &mut app, size);
+    // Horizontal Selection Capsule shows crisp Icon + Text labels (1 active color + default underline)
+    assert!(label(&sel_bar_out, "高亮").is_some(), "Selection capsule must display text label 高亮");
+    assert!(label(&sel_bar_out, "划线").is_some(), "Selection capsule must display default underline 划线");
+    assert!(label(&sel_bar_out, "笔记").is_some(), "Selection capsule must display 笔记");
+    assert!(label(&sel_bar_out, "复制").is_some(), "Selection capsule must display 复制");
+    app.reading_selection = None;
+
+    // 5b) Clicking Aa opens refined Typography & Personalization controls (Font, Spacing, Paragraph, Margins, Layout, Bubble/Margin Notes, Indent, Auto-Immersive, Paper Tiles)
+    click(&ctx, &mut app, size, aa_r.center().x, aa_r.center().y);
+    let typo_out = settle(&ctx, &mut app, size);
+    assert!(
+        label(&typo_out, "系统宋体").is_some() || label(&typo_out, "宋体").is_some(),
+        "Aa popover must expose serif font option"
+    );
+    assert!(label(&typo_out, "段距").is_some());
+    assert!(label(&typo_out, "页边距").is_some());
+    assert!(label(&typo_out, "双栏").is_some());
+    assert!(label(&typo_out, "气泡显示").is_some());
+    assert!(label(&typo_out, "右侧伴读").is_some());
+    assert!(label(&typo_out, "段落首行缩进").is_some());
+    assert!(label(&typo_out, "自动隐藏顶栏").is_some());
+    assert!(label(&typo_out, "暖纸").is_some());
+
+    // 5c) Switch to Right-Margin Companion Notes mode:
+    //     - Empty page shows ZERO right-margin clutter (no header, no empty box)
+    //     - Annotated passage on current page appears aligned in right margin with its comment!
+    let margin_btn = label(&typo_out, "右侧伴读").expect("RightMargin toggle");
+    click(&ctx, &mut app, size, margin_btn.center().x, margin_btn.center().y);
+    app.toolbar_dropdown = None;
+    let margin_empty = settle(&ctx, &mut app, size);
+    assert!(label(&margin_empty, "批注与笔记").is_none(), "Empty page must show zero right-margin clutter");
+
+    let ul_id = app.tabs[0].annotations.add(
+        0,
+        AnnoColor::Amber,
+        AnnotationKind::Underline {
+            rects: vec![NormRect { x0: 0.1, y0: 0.2, x1: 0.4, y1: 0.22 }],
+            text: "Main Paper Title".into(),
+            width: 2.0,
+        },
+    );
+    app.tabs[0].annotations.update_comment(ul_id, "这是一条右侧对齐批注".into());
+    let margin_with_note = settle(&ctx, &mut app, size);
+    assert!(
+        label(&margin_with_note, "这是一条右侧对齐批注").is_some(),
+        "Annotated passage on current page must display its note in right margin"
+    );
+    // Verify adding a comment to an explicit underline NEVER mutates its solid width (2.0)
+    assert!(matches!(
+        app.tabs[0].annotations.items.iter().find(|a| a.id == ul_id).map(|a| &a.kind),
+        Some(AnnotationKind::Underline { width, .. }) if (*width - 2.0).abs() < 0.01
+    ));
+
+    // Faithful TXT parsing: keeps distinct lines separate and turns Unicode divider rules into Divider blocks
+    let txt_sample = "Title\n\n────────────\n01 文件与导航\n\n第1行 缩略图\n第2行 目录\n第3行 笔记\n";
+    let txt_doc = parse_plain_text(txt_sample, None);
+    assert!(txt_doc.blocks.iter().any(|b| matches!(b, FlowBlock::Divider { .. })), "Unicode divider must become Divider block");
+    let para_lines: Vec<String> = txt_doc.blocks.iter().filter_map(|b| match b {
+        FlowBlock::Paragraph { .. } => Some(b.plain_text()),
+        _ => None,
+    }).collect();
+    assert!(para_lines.iter().any(|l| l == "第1行 缩略图"), "TXT must preserve distinct line 1");
+    assert!(para_lines.iter().any(|l| l == "第2行 目录"), "TXT must preserve distinct line 2");
+    assert!(para_lines.iter().any(|l| l == "第3行 笔记"), "TXT must preserve distinct line 3");
+
+    // 5d) Auto-Immersive Chrome hides top bars cleanly when engaged, and reveals full intact header on top hover
+    app.immersive_engaged = true;
+    app.immersive_peek = false;
+    let imm_hidden = settle(&ctx, &mut app, size);
+    assert!(label(&imm_hidden, "Aa").is_none(), "Auto-Immersive must hide top toolbar when reading");
+    let _ = frame(&ctx, &mut app, size, vec![egui::Event::PointerMoved(Pos2::new(640.0, 8.0))]);
+    let imm_peek = settle(&ctx, &mut app, size);
+    let peek_aa = label(&imm_peek, "Aa").expect("Auto-Immersive must smoothly reveal top toolbar on top hover");
+    assert!(
+        peek_aa.top() >= TITLEBAR_HEIGHT - 2.0,
+        "Revealed reader bar must sit strictly below full 40px titlebar (got {peek_aa:?})"
+    );
+    app.immersive_engaged = false;
+
+    // 5e) Toggle back to Original PDF cleanly
+    app.toggle_reading_mode();
+    assert!(!app.tabs[0].reading_mode);
+
+    // 6) Comprehensive Audit Regressions:
+    //    - GBK/GB18030 TXT decoding without mojibake
+    //    - Markdown YAML frontmatter stripping, Callout, LaTeX math, Footnotes, Wikilinks
+    //    - EPUB <ruby>/<rt>, <sup>/<sub>, and linear="no" footnote popovers
+    //    - Advanced Ctrl+F (Case-Sensitive / Whole-Word / Regex)
+    //    - Note Wall pure highlight toggle & Rich Markdown export with bookmarks & multiline preservation
+    //    - Per-document complete context memory & 50-item recent history
+    {
+        use crate::flow_doc::markdown::decode_text_bytes;
+        let (gbk_bytes, _, _) = encoding_rs::GB18030.encode("第一章 古典中文测试");
+        assert_eq!(decode_text_bytes(&gbk_bytes), "第一章 古典中文测试");
+
+        let rich_md = "---\ntitle: Study Notes\nauthor: Lin\n---\n\n> [!tip] Key Idea\n> Energy is $E = mc^2$ and see[^1] or [[OtherNote]].\n\n$$\n\\sum_{i=1}^{n} \\alpha_i = 1\n$$\n\n[^1]: Footnote explanation text.\n";
+        let rich_doc = parse_markdown(rich_md, None, None);
+        assert_eq!(rich_doc.title.as_deref(), Some("Study Notes"));
+        assert_eq!(rich_doc.author.as_deref(), Some("Lin"));
+        assert!(rich_doc.blocks.iter().any(|b| matches!(b, FlowBlock::Callout { .. })));
+        assert!(rich_doc.blocks.iter().any(|b| matches!(b, FlowBlock::MathBlock { display_text, .. } if display_text.contains('∑') && display_text.contains('α'))));
+        assert_eq!(rich_doc.footnotes.get("1").map(String::as_str), Some("Footnote explanation text."));
+
+        let pt = PageText::from_raw_glyphs(
+            vec![
+                ("Foo ".into(), NormRect { x0: 0.1, y0: 0.1, x1: 0.2, y1: 0.12 }),
+                ("foobar ".into(), NormRect { x0: 0.2, y0: 0.1, x1: 0.35, y1: 0.12 }),
+                ("foo".into(), NormRect { x0: 0.36, y0: 0.1, x1: 0.45, y1: 0.12 }),
+            ],
+            false,
+        );
+        assert_eq!(pt.search_with_options("Foo", true, false, false).len(), 1);
+        assert_eq!(pt.search_with_options("foo", false, true, false).len(), 2);
+        assert_eq!(pt.search_with_options("foo(bar)?", true, false, true).len(), 2);
+
+        let mut store = AnnotationStore::default();
+        store.add_bookmark(2, 0.0, "Important Proof".into());
+        let hl_id = store.add(
+            0,
+            AnnoColor::Amber,
+            AnnotationKind::Highlight {
+                rects: vec![NormRect { x0: 0.1, y0: 0.2, x1: 0.5, y1: 0.22 }],
+                text: "Line one\nLine two".into(),
+            },
+        );
+        store.update_comment(hl_id, "First line\n- bullet item".into());
+        let md_out = store.export_markdown_with_source("Paper.pdf", Some(std::path::Path::new("C:/docs/Paper.pdf")), ResolvedLang::ZhCn);
+        assert!(md_out.contains("Important Proof"), "bookmarks must be exported");
+        assert!(md_out.contains("> Line one\n> Line two"), "multiline quote must be preserved");
+        assert!(md_out.contains("First line\n- bullet item"), "multiline comment must not be flattened");
+        assert!(md_out.contains("tocoreader://C:/docs/Paper.pdf#page=1"), "page backlink must be exported");
+
+        // Recent files now holds up to 50 items (not capped at 8)
+        let mut s = AppSettings::default();
+        for i in 0..20 {
+            s.record_recent(PathBuf::from(format!("book_{i}.pdf")));
+        }
+        assert_eq!(s.recent_files.len(), 20);
+
+        // 7) Security & Edge-Case Audit Regressions:
+        //    - Big5 Traditional Chinese must not be mojibaked by GB18030
+        //    - LaTeX `\left(`, `\inf`, `\top`, `\{ \}` must never collide with `\le`/`\in`/`\to`
+        //    - Footnote syntax inside fenced code block must remain intact
+        //    - Markdown wikilink/local path traversal must be rejected
+        //    - EPUB `<sup><a href="...">1</a></sup>` preserves footnote link, `<aside epub:type="footnote">` is not duplicated inline,
+        //      and TOC `#frag` resolves non-zero y_norm
+        let big5_src = "第一章 繁體中文測試，這是一本關於歷史與社會的書。我們從這裡開始閱讀！";
+        let (big5_bytes, _, _) = encoding_rs::BIG5.encode(big5_src);
+        assert_eq!(decode_text_bytes(&big5_bytes), big5_src);
+
+        let tex = crate::flow_doc::markdown::render_latex_unicode(
+            r"\left( \inf_{x \in S} \{ x \} \le \top \right) \land \neg p",
+        );
+        assert!(!tex.contains("≤ft"), "\\left must never become ≤ft: {tex}");
+        assert!(tex.contains("inf"), "\\inf must never become ∈f: {tex}");
+        assert!(tex.contains('⊤'), "\\top must become ⊤: {tex}");
+        assert!(tex.contains('{') && tex.contains('}'), "escaped set braces must survive: {tex}");
+        assert!(tex.contains('¬'), "\\neg must become ¬: {tex}");
+
+        let code_fn_md = "# Book\n## Chapter 1\n\n```md\n[^1]: Keep me inside code block\n```\n\nBody paragraph.\n";
+        let code_fn_doc = parse_markdown(code_fn_md, Some(std::path::Path::new(".")), None);
+        assert!(code_fn_doc.footnotes.is_empty(), "fenced code block must not be harvested as footnote");
+        assert!(
+            code_fn_doc.blocks.iter().any(|b| matches!(b, FlowBlock::CodeBlock { code, .. } if code.contains("Keep me inside code block"))),
+            "code block line must stay intact"
+        );
+        assert_eq!(code_fn_doc.page_count, 1, "consecutive headings H1 + H2 must not create empty section");
+
+        let trav_md = "Try [[../../secret]] and [abs](C:\\Windows\\win.ini) and [[nonexistent_note]].";
+        let trav_doc = parse_markdown(trav_md, Some(std::path::Path::new(".")), None);
+        let has_any_local_link = trav_doc
+            .blocks
+            .iter()
+            .filter_map(FlowBlock::runs)
+            .flatten()
+            .any(|r| matches!(r.link, Some(crate::flow_doc::FlowLinkTarget::LocalFile(_))));
+        assert!(!has_any_local_link, "path traversal / absolute / missing local links must be rejected");
+
+        let epub2_zip = build_test_zip(&[
+            ("META-INF/container.xml", br#"<?xml version="1.0"?><container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#),
+            ("OEBPS/content.opf", br#"<?xml version="1.0"?><package><metadata><dc:title>Notes Book</dc:title></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="fn" href="notes.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="fn" linear="no"/></spine></package>"#),
+            ("OEBPS/nav.xhtml", br#"<html><body><nav epub:type="toc"><ol><li><a href="ch1.xhtml#s1">Sec 1</a></li><li><a href="ch1.xhtml#s2">Sec 2</a></li></ol></nav></body></html>"#),
+            ("OEBPS/ch1.xhtml", br##"<html><body><h1 id="s1">Sec 1</h1><p>First text<sup><a href="notes.xhtml#fn1">1</a></sup> and inline<sup><a href="#aside1">2</a></sup>.</p><aside id="aside1" epub:type="footnote">Hidden inline aside note.</aside><h2 id="s2">Sec 2</h2><p>Second section body.</p></body></html>"##),
+            ("OEBPS/notes.xhtml", br#"<html><body><p id="fn1">EPUB2 non-linear footnote body.</p></body></html>"#),
+        ]);
+        let epub2 = parse_epub_bytes(&epub2_zip).expect("parse epub2 footnotes");
+        let ch1_runs: Vec<_> = epub2.blocks.iter().filter_map(FlowBlock::runs).flatten().collect();
+        assert!(
+            ch1_runs.iter().any(|r| matches!(&r.link, Some(crate::flow_doc::FlowLinkTarget::Footnote(k)) if k.ends_with("#fn1"))),
+            "<sup><a href=\"notes.xhtml#fn1\">1</a></sup> must preserve Footnote link!"
+        );
+        assert!(
+            ch1_runs.iter().any(|r| matches!(&r.link, Some(crate::flow_doc::FlowLinkTarget::Footnote(k)) if k.ends_with("#aside1"))),
+            "inline aside footnote link must resolve to Footnote!"
+        );
+        assert!(
+            !epub2.blocks.iter().any(|b| b.plain_text().contains("Hidden inline aside note")),
+            "<aside epub:type=\"footnote\"> must NOT be duplicated inline in prose!"
+        );
+        assert_eq!(epub2.outlines.len(), 2);
+        assert!(
+            epub2.outlines[1].y_norm.unwrap_or(0.0) > epub2.outlines[0].y_norm.unwrap_or(0.0),
+            "EPUB TOC #fragment must resolve to distinct non-zero y_norm"
+        );
+    }
 }

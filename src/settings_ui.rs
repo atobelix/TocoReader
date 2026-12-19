@@ -1215,6 +1215,26 @@ fn show_reading_settings(
     if toggle_row(
         ui,
         pal,
+        "auto_immersive",
+        if lang == ResolvedLang::EnUs {
+            "Auto-Immersive Chrome"
+        } else {
+            "自动沉浸式阅读"
+        },
+        if lang == ResolvedLang::EnUs {
+            "Smoothly hide top tabs and toolbar while reading; hover the top edge to reveal"
+        } else {
+            "开始阅读翻页时平滑收起顶部标签栏与工具栏，鼠标移至顶部唤出"
+        },
+        &mut settings.auto_immersive,
+    ) {
+        outcome.settings_dirty = true;
+    }
+    flat_divider(ui, pal);
+
+    if toggle_row(
+        ui,
+        pal,
         "cover_alone",
         t.set_cover_alone,
         t.set_cover_alone_desc,
@@ -2494,17 +2514,21 @@ fn show_shortcuts_reference(ui: &mut Ui, pal: &ThemePalette, lang: ResolvedLang)
             ("Middle Click", "Toggle smooth gesture auto-scroll"),
             ("Middle / Space + Drag", "Hand-pan across the canvas"),
             ("Drag Top Tabs", "Reorder open document tabs freely"),
-            ("Ctrl + O", "Open local PDF files"),
+            ("Ctrl + O", "Open local documents (PDF / EPUB / MD / TXT / CBZ / Image)"),
             ("Ctrl + K", "Global search (files, categories, #tags, notes & text)"),
-            ("Ctrl + F", "Find in current document"),
+            ("Ctrl + F", "Find in current document (Case / Whole Word / Regex)"),
+            ("Ctrl + G", "Jump to page number"),
+            ("Ctrl + B", "Toggle left library sidebar"),
+            ("Ctrl + 1–9", "Jump directly to tab 1–9"),
+            ("Ctrl + Tab", "Switch to next tab"),
             ("Ctrl + D", "Toggle bookmark on current page"),
             ("Ctrl + Shift + A", "Show or hide Markup toolbar"),
+            ("V / H / U / N / P / E / T / R", "Quick-switch PDF markup tools"),
             ("Ctrl + S", "Save annotations immediately"),
             ("Ctrl + Shift + S", "Capture HD region snapshot to clipboard"),
             ("Ctrl + \\", "Toggle side-by-side Split View"),
             ("Ctrl + M", "Toggle Auto-Crop White Margins"),
             ("Ctrl + 0", "Reset zoom to 100%"),
-            ("Ctrl + Tab", "Switch to next tab"),
             ("Ctrl + Shift + T", "Reopen last closed tab"),
             ("Ctrl + P / Ctrl + I", "Print document / View document properties"),
             ("Ctrl + Z / Ctrl + Y", "Undo / Redo annotation"),
@@ -2514,21 +2538,25 @@ fn show_shortcuts_reference(ui: &mut Ui, pal: &ThemePalette, lang: ResolvedLang)
         &[
             ("Ctrl + 鼠标滚轮", "以光标为锚点平滑缩放（15% ~ 2000%）"),
             ("鼠标侧键 / Alt + ← →", "在跳转过的阅读位置之间后退 / 前进"),
-            ("点击 PDF 内链接", "跳转文内交叉引用、目录或打开外部网页"),
+            ("点击文档内链接", "跳转文内交叉引用、脚注、目录或打开外部网页"),
             ("鼠标中键单击", "手势无级自动滚动（按上下距离调速）"),
             ("鼠标中键 / Space 拖拽", "抓手平移画布"),
             ("拖动顶部标签页", "自由调整多文档标签顺序"),
-            ("Ctrl + O", "打开本地 PDF 文件"),
+            ("Ctrl + O", "打开本地文档（PDF / EPUB / MD / TXT / CBZ / 图片）"),
             ("Ctrl + K", "全局搜索（文档、分类、#标签、批注与全文）"),
-            ("Ctrl + F", "在本文档中搜索"),
+            ("Ctrl + F", "在本文档中搜索（支持区分大小写 / 全词 / 正则）"),
+            ("Ctrl + G", "快速跳转页码"),
+            ("Ctrl + B", "展开 / 收起左侧资料库边栏"),
+            ("Ctrl + 1–9", "直接切换第 1–9 个标签页"),
+            ("Ctrl + Tab", "切换到下一个标签页"),
             ("Ctrl + D", "添加 / 取消当前页书签"),
             ("Ctrl + Shift + A", "展开或收起标注工具"),
+            ("V / H / U / N / P / E / T / R", "PDF 画布单键切换标注工具"),
             ("Ctrl + S", "立即保存标注"),
             ("Ctrl + Shift + S", "截取高清区域并复制到剪贴板"),
             ("Ctrl + \\", "开启 / 关闭同窗口左右分屏对照"),
             ("Ctrl + M", "一键裁切 / 恢复页面白边"),
             ("Ctrl + 0", "恢复到 100%"),
-            ("Ctrl + Tab", "切换到下一个标签页"),
             ("Ctrl + Shift + T", "恢复刚关闭的标签页"),
             ("Ctrl + P / Ctrl + I", "打印当前文档 / 查看文档属性"),
             ("Ctrl + Z / Ctrl + Y", "撤销 / 重做标注"),

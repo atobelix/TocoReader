@@ -20,9 +20,11 @@ pub(super) struct CrossDocNoteEntry {
     pub note: String,
     pub tags: Vec<String>,
     pub images: Vec<String>,
+    /// True when this entry is a pure highlight/underline without comment, tags, or images.
+    pub is_pure_highlight: bool,
 }
 
-fn collect_notes_from_store(
+pub(super) fn collect_notes_from_store(
     entries: &mut Vec<CrossDocNoteEntry>,
     store: &AnnotationStore,
     path: Option<PathBuf>,
@@ -30,15 +32,22 @@ fn collect_notes_from_store(
     doc_title: String,
 ) {
     for a in &store.items {
-        let (quote, note) = match &a.kind {
-            AnnotationKind::Note { content, .. } => (String::new(), content.clone()),
-            AnnotationKind::FreeText { .. } | AnnotationKind::Signature { .. } => continue,
+        let (quote, note, is_pure_hl) = match &a.kind {
+            AnnotationKind::Note { content, .. } => (String::new(), content.clone(), false),
+            AnnotationKind::FreeText { content, .. } => (String::new(), content.clone(), false),
+            AnnotationKind::Signature { .. } => continue,
             AnnotationKind::Highlight { text, .. }
             | AnnotationKind::Underline { text, .. }
-            | AnnotationKind::Strikeout { text, .. } => (text.clone(), a.comment.clone()),
-            _ => (String::new(), a.comment.clone()),
+            | AnnotationKind::Strikeout { text, .. } => {
+                let pure = a.comment.trim().is_empty() && a.tags.is_empty() && a.images.is_empty();
+                if pure && text.trim().is_empty() {
+                    continue;
+                }
+                (text.clone(), a.comment.clone(), pure)
+            }
+            _ => (String::new(), a.comment.clone(), false),
         };
-        if note.trim().is_empty() && a.tags.is_empty() && a.images.is_empty() {
+        if !is_pure_hl && note.trim().is_empty() && a.tags.is_empty() && a.images.is_empty() {
             continue;
         }
         let anchor = a.anchor_norm();
@@ -54,15 +63,42 @@ fn collect_notes_from_store(
             note,
             tags: a.tags.clone(),
             images: a.images.clone(),
+            is_pure_highlight: is_pure_hl,
         });
     }
 }
 
 impl TocoReaderApp {
-    /// Cached cross-document note index: eliminates 60fps synchronous disk reads & JSON parsing.
-    /// Open tabs refresh instantly when `annotations.revision` changes; disk sidecars re-parse ONLY
-    /// when a sidecar's `mtime` changes (checked at most once every 2.0s or on explicit invalidation).
-    pub(super) fn collect_cross_doc_notes(&mut self, now: f64) -> Vec<CrossDocNoteEntry> {
+    /// Non-blocking cross-document note index:
+    /// - Open tabs refresh instantaneously in memory whenever `annotations.revision` changes.
+    /// - Disk sidecar scanning runs on a background thread and calls `ctx.request_repaint()` on completion.
+    pub(super) fn collect_cross_doc_notes(
+        &mut self,
+        ctx: &egui::Context,
+        now: f64,
+    ) -> Vec<CrossDocNoteEntry> {
+        // 1) Drain any finished background sidecar scan results without blocking
+        let mut disk_changed = false;
+        let mut scan_finished = false;
+        if let Some(rx) = &self.note_wall_cache.scan_rx {
+            match rx.try_recv() {
+                Ok(updates) => {
+                    for (p, mtime, parsed) in updates {
+                        self.note_wall_cache.disk_by_path.insert(p, (mtime, parsed));
+                        disk_changed = true;
+                    }
+                    scan_finished = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    scan_finished = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if scan_finished {
+            self.note_wall_cache.scan_rx = None;
+        }
+
         let open_sig: Vec<(usize, u64, u64)> = self
             .tabs
             .iter()
@@ -71,15 +107,11 @@ impl TocoReaderApp {
             .map(|(i, t)| (i, t.doc_id, t.annotations.revision))
             .collect();
         let open_changed = open_sig != self.note_wall_cache.open_tabs_sig;
-        let check_disk = self.note_wall_cache.dirty
-            || open_changed
-            || (now - self.note_wall_cache.last_disk_check) >= 2.0;
+        let want_disk_scan = self.note_wall_cache.scan_rx.is_none()
+            && (self.note_wall_cache.dirty
+                || open_changed
+                || (now - self.note_wall_cache.last_disk_check) >= 15.0);
 
-        if !self.note_wall_cache.dirty && !open_changed && !check_disk {
-            return self.note_wall_cache.entries.clone();
-        }
-
-        let mut disk_changed = false;
         let mut active_candidates: HashSet<PathBuf> = HashSet::new();
         let mut disk_order: Vec<PathBuf> = Vec::new();
         for p in self
@@ -95,7 +127,7 @@ impl TocoReaderApp {
             }
         }
 
-        if check_disk {
+        if want_disk_scan {
             self.note_wall_cache.last_disk_check = now;
             let prev_len = self.note_wall_cache.disk_by_path.len();
             self.note_wall_cache
@@ -104,29 +136,43 @@ impl TocoReaderApp {
             if self.note_wall_cache.disk_by_path.len() != prev_len {
                 disk_changed = true;
             }
-
-            for p in &disk_order {
-                let sidecar = AnnotationStore::sidecar_path(p);
-                let cur_mtime = std::fs::metadata(&sidecar).and_then(|m| m.modified()).ok();
-                let needs_reload = match self.note_wall_cache.disk_by_path.get(p) {
-                    Some((cached_mtime, _)) => *cached_mtime != cur_mtime,
-                    None => true,
-                };
-                if needs_reload {
-                    let mut parsed = Vec::new();
-                    if cur_mtime.is_some() {
-                        let store = AnnotationStore::load_for_pdf(p);
-                        if !store.items.is_empty() {
-                            let title = self.settings.display_label_for_path(p);
-                            collect_notes_from_store(&mut parsed, &store, Some(p.clone()), None, title);
-                        }
-                    }
-                    self.note_wall_cache
+            // Spawn lightweight background thread to stat & parse changed sidecars off the UI thread
+            let jobs: Vec<(PathBuf, String, Option<SystemTime>)> = disk_order
+                .iter()
+                .map(|p| {
+                    let prev_mtime = self
+                        .note_wall_cache
                         .disk_by_path
-                        .insert(p.clone(), (cur_mtime, parsed));
-                    disk_changed = true;
+                        .get(p)
+                        .and_then(|(m, _)| *m);
+                    (p.clone(), self.settings.display_label_for_path(p), prev_mtime)
+                })
+                .collect();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let repaint_ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let mut updates = Vec::new();
+                for (p, title, prev_mtime) in jobs {
+                    let sidecar = AnnotationStore::sidecar_path(&p);
+                    let cur_mtime = std::fs::metadata(&sidecar).and_then(|m| m.modified()).ok();
+                    if cur_mtime != prev_mtime {
+                        let mut parsed = Vec::new();
+                        if cur_mtime.is_some() {
+                            let store = AnnotationStore::load_for_pdf(&p);
+                            if !store.items.is_empty() {
+                                collect_notes_from_store(&mut parsed, &store, Some(p.clone()), None, title);
+                            }
+                        }
+                        updates.push((p, cur_mtime, parsed));
+                    }
                 }
-            }
+                let had_updates = !updates.is_empty();
+                let _ = tx.send(updates);
+                if had_updates {
+                    repaint_ctx.request_repaint();
+                }
+            });
+            self.note_wall_cache.scan_rx = Some(rx);
         }
 
         if self.note_wall_cache.dirty || open_changed || disk_changed {
@@ -164,7 +210,85 @@ impl TocoReaderApp {
             self.note_wall_cache.dirty = false;
         }
 
-        self.note_wall_cache.entries.clone()
+        if self.note_wall_include_highlights {
+            self.note_wall_cache.entries.clone()
+        } else {
+            self.note_wall_cache
+                .entries
+                .iter()
+                .filter(|e| !e.is_pure_highlight)
+                .cloned()
+                .collect()
+        }
+    }
+
+    /// Export all cross-document notes & highlights currently shown on the Note Wall into one Markdown file.
+    pub(super) fn export_cross_doc_notes_markdown(&mut self, ctx: &egui::Context, entries: &[CrossDocNoteEntry]) {
+        let lang = self.lang();
+        let is_en = lang == ResolvedLang::EnUs;
+        if entries.is_empty() {
+            self.show_toast(
+                ctx,
+                if is_en { "No notes to export" } else { "当前没有可导出的笔记或高亮" },
+            );
+            return;
+        }
+        let mut md = format!(
+            "# {}\n\n",
+            if is_en { "TocoReader — Collected Reading Notes" } else { "TocoReader — 跨文档阅读笔记汇总" }
+        );
+        let mut by_doc: Vec<(String, Vec<&CrossDocNoteEntry>)> = Vec::new();
+        for e in entries {
+            if let Some(group) = by_doc.iter_mut().find(|(t, _)| t == &e.doc_title) {
+                group.1.push(e);
+            } else {
+                by_doc.push((e.doc_title.clone(), vec![e]));
+            }
+        }
+        for (doc_title, mut items) in by_doc {
+            items.sort_by_key(|e| (e.page, e.anno_id));
+            md.push_str(&format!("## {doc_title}\n\n"));
+            for e in items {
+                let pg_lbl = if is_en {
+                    format!("Page {}", e.page + 1)
+                } else {
+                    format!("第 {} 页", e.page + 1)
+                };
+                md.push_str(&format!("### {pg_lbl} · {}\n\n", e.color.name_for(lang)));
+                if !e.quote.trim().is_empty() {
+                    for line in e.quote.trim().lines() {
+                        md.push_str(&format!("> {}\n", line.trim_end()));
+                    }
+                    md.push('\n');
+                }
+                if !e.note.trim().is_empty() {
+                    md.push_str(e.note.trim());
+                    md.push_str("\n\n");
+                }
+                if !e.tags.is_empty() {
+                    let ts = e.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ");
+                    md.push_str(&format!("{ts}\n\n"));
+                }
+            }
+        }
+        let default_name = if is_en {
+            "TocoReader-All-Notes.md"
+        } else {
+            "TocoReader-阅读笔记汇总.md"
+        };
+        if let Some(save_path) = rfd::FileDialog::new()
+            .set_file_name(default_name)
+            .add_filter("Markdown", &["md"])
+            .save_file()
+        {
+            match std::fs::write(&save_path, md) {
+                Ok(_) => self.show_toast(
+                    ctx,
+                    if is_en { "Exported collected notes to Markdown" } else { "已导出跨文档 Markdown 笔记汇总" },
+                ),
+                Err(e) => self.show_toast(ctx, format!("Export failed: {e}")),
+            }
+        }
     }
 
     fn jump_to_cross_doc_note(&mut self, entry: &CrossDocNoteEntry) {
@@ -191,7 +315,8 @@ impl TocoReaderApp {
         let lang = self.lang();
         let is_en = lang == ResolvedLang::EnUs;
         let now = ui.ctx().input(|i| i.time);
-        let entries = self.collect_cross_doc_notes(now);
+        let ctx_sb = ui.ctx().clone();
+        let entries = self.collect_cross_doc_notes(&ctx_sb, now);
 
         // Compact pill button to open full-canvas masonry Note Wall
         let w = ui.available_width();
@@ -365,7 +490,7 @@ impl TocoReaderApp {
         let lang = self.lang();
         let is_en = lang == ResolvedLang::EnUs;
         let now = ctx.input(|i| i.time);
-        let all_entries = self.collect_cross_doc_notes(now);
+        let all_entries = self.collect_cross_doc_notes(ctx, now);
         let mut all_tags: Vec<String> = Vec::new();
         for e in &all_entries {
             for tg in &e.tags {
@@ -425,15 +550,31 @@ impl TocoReaderApp {
 
                         // Single unified header row: section tabs + New card on the left,
                         // Search + Filter on the right (when viewing Notes)!
-                        let has_active_filter =
-                            self.note_wall_color.is_some() || self.note_wall_tag.is_some();
+                        let has_active_filter = self.note_wall_color.is_some()
+                            || self.note_wall_tag.is_some()
+                            || self.note_wall_include_highlights;
                         let mut filter_btn_rect = Rect::NOTHING;
                         let mut opened_new_card = false;
+                        let mut export_all_clicked = false;
                         ui.horizontal(|ui| {
                             opened_new_card = self.show_card_shelf_tabs(ui, pal);
                             if !opened_new_card && self.studio.shelf.section == card_studio::Section::Notes {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
+                                    if icon_button_sized(
+                                        ui,
+                                        pal,
+                                        Icon::ExportNotes,
+                                        Vec2::splat(28.0),
+                                        14.5,
+                                        false,
+                                        true,
+                                        if is_en { "Export all notes (Markdown)" } else { "导出全部笔记 (Markdown)" },
+                                    )
+                                    .clicked()
+                                    {
+                                        export_all_clicked = true;
+                                    }
                                     let flbl = if is_en { "Filter" } else { "筛选" };
                                     let ftw = ui
                                         .painter()
@@ -457,16 +598,19 @@ impl TocoReaderApp {
                                         ui.painter()
                                             .rect_filled(fr, CONTROL_RADIUS, pal.hover_gray);
                                     }
-                                    paint_icon(
+                                    paint_icon_animated(
                                         ui.painter(),
                                         Rect::from_center_size(
                                             Pos2::new(fr.left() + 14.0, fr.center().y),
                                             Vec2::splat(13.5),
                                         ),
-                                        if has_active_filter {
-                                            Icon::FilterActive
-                                        } else {
-                                            Icon::Filter
+                                        Id::new("nw_filter_ico"),
+                                        Icon::Filter,
+                                        IconVisualState {
+                                            active: has_active_filter || f_open,
+                                            hovered: fresp.hovered(),
+                                            down: fresp.is_pointer_button_down_on(),
+                                            value: None,
                                         },
                                         if f_open || has_active_filter || fresp.hovered() {
                                             pal.ink_primary
@@ -580,6 +724,10 @@ impl TocoReaderApp {
                         if opened_new_card || self.show_card_shelf_body(ui, pal) {
                             return;
                         }
+                        if export_all_clicked {
+                            let export_list = self.collect_cross_doc_notes(ctx, now);
+                            self.export_cross_doc_notes_markdown(ctx, &export_list);
+                        }
 
                         if self.note_wall_filter_open {
                             let enter = entrance_progress(ctx, Id::new("nw_filter_pop_enter"), 0.11);
@@ -625,10 +773,43 @@ impl TocoReaderApp {
                                                         {
                                                             self.note_wall_color = None;
                                                             self.note_wall_tag = None;
+                                                            self.note_wall_include_highlights = false;
                                                         }
                                                     });
                                                 }
                                             });
+                                            // Show Pure Highlights toggle (so un-commented highlights are never hidden!)
+                                            ui.horizontal(|ui| {
+                                                let lbl = if is_en { "Include plain highlights" } else { "显示纯高亮划线" };
+                                                ui.label(RichText::new(lbl).font(caption()).color(pal.ink_secondary));
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    let on = self.note_wall_include_highlights;
+                                                    let pill_lbl = if on {
+                                                        if is_en { "On" } else { "已开启" }
+                                                    } else if is_en {
+                                                        "Off"
+                                                    } else {
+                                                        "未开启"
+                                                    };
+                                                    let (pr, presp) = ui.allocate_exact_size(Vec2::new(50.0, 22.0), Sense::click());
+                                                    ui.painter().rect_filled(
+                                                        pr,
+                                                        CONTROL_RADIUS,
+                                                        if on { pal.brand_accent_soft } else { pal.bg_subtle },
+                                                    );
+                                                    ui.painter().text(
+                                                        pr.center(),
+                                                        Align2::CENTER_CENTER,
+                                                        pill_lbl,
+                                                        caption(),
+                                                        if on { pal.accent_ink } else { pal.ink_muted },
+                                                    );
+                                                    if presp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                                        self.note_wall_include_highlights = !on;
+                                                    }
+                                                });
+                                            });
+                                            hairline_h(ui, pal);
                                             ui.horizontal_wrapped(|ui| {
                                                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                                                 for c in AnnoColor::ALL {

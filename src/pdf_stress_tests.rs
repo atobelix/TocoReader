@@ -159,6 +159,7 @@ fn stress_signed_electronic_invoice_pdf() {
             content: "Verified receipt".into(),
         },
         native_obj: None,
+        flow_span: None,
     };
     let exported = build_annotated_pdf_bytes(&bytes, &[anno], &[], None)
         .expect("incremental export on signed PDF should succeed");

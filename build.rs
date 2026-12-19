@@ -55,7 +55,7 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "TocoReader\0"
-            VALUE "FileDescription", "TocoReader — Offline Desktop PDF Reader\0"
+            VALUE "FileDescription", "TocoReader — All-in-One Offline Desktop Reader\0"
             VALUE "FileVersion", "{pkg_ver}.0\0"
             VALUE "InternalName", "TocoReader\0"
             VALUE "LegalCopyright", "Copyright (c) 2026 TocoReader\0"

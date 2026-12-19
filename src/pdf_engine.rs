@@ -1,5 +1,9 @@
 use crate::annotations::{Annotation, NormRect};
 use crate::cover_cache::CoverCache;
+use crate::doc_workers;
+use crate::flow_doc::pdf_reflow::{reflow_pdf_page, GlyphStyle, PdfPageLayout};
+use crate::flow_doc::{FlowBlock, FlowDocument};
+use crate::formats::DocumentKind;
 use crate::native_annots::{decode_pdf_text_string, parse_page_native_annotations};
 use crate::settings::PaperTone;
 use crate::theme::{apply_paper_tone_pixels_smart, sample_edge_bg_colors};
@@ -325,6 +329,84 @@ impl PageText {
         }
         results
     }
+
+    /// Advanced in-document search supporting Case-Sensitive (`Aa`), Whole Word (`W`),
+    /// and regular expressions (`.*` via `regex-lite`).
+    pub fn search_with_options(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        whole_word: bool,
+        use_regex: bool,
+    ) -> Vec<(String, Vec<NormRect>)> {
+        if query.is_empty() || self.full_text.is_empty() {
+            return Vec::new();
+        }
+        if !case_sensitive && !whole_word && !use_regex {
+            return self.search(&query.to_lowercase());
+        }
+        let pattern = if use_regex {
+            let base = if whole_word {
+                format!(r"\b(?:{query})\b")
+            } else {
+                query.to_owned()
+            };
+            if case_sensitive {
+                base
+            } else {
+                format!("(?i){base}")
+            }
+        } else {
+            let escaped = regex_lite::escape(query);
+            let base = if whole_word {
+                format!(r"\b{escaped}\b")
+            } else {
+                escaped
+            };
+            if case_sensitive {
+                base
+            } else {
+                format!("(?i){base}")
+            }
+        };
+        let Ok(re) = regex_lite::Regex::new(&pattern) else {
+            return Vec::new();
+        };
+        let mut results = Vec::new();
+        for m in re.find_iter(&self.full_text) {
+            let o_start = m.start();
+            let o_end = m.end();
+            if o_start >= o_end {
+                continue;
+            }
+            let start_idx = self
+                .char_to_glyph
+                .partition_point(|&(_, b1, _)| (b1 as usize) <= o_start);
+            let mut lo_g: Option<usize> = None;
+            let mut hi_g: Option<usize> = None;
+            for &(b0, b1, g_opt) in &self.char_to_glyph[start_idx..] {
+                if (b0 as usize) >= o_end {
+                    break;
+                }
+                if (b1 as usize) > o_start
+                    && let Some(gi) = g_opt
+                {
+                    let gi = gi as usize;
+                    lo_g = Some(lo_g.map_or(gi, |cur| cur.min(gi)));
+                    hi_g = Some(hi_g.map_or(gi, |cur| cur.max(gi)));
+                }
+            }
+            if let (Some(lo), Some(hi)) = (lo_g, hi_g) {
+                let (_, rects) = self.slice_text_and_rects(lo, hi);
+                let snippet = build_snippet(&self.full_text, o_start, o_end);
+                results.push((snippet, rects));
+                if results.len() >= 120 {
+                    break;
+                }
+            }
+        }
+        results
+    }
 }
 
 fn build_snippet(full: &str, start_b: usize, end_b: usize) -> String {
@@ -369,6 +451,7 @@ pub struct PdfLink {
 #[derive(Clone, Debug)]
 pub struct DocumentMeta {
     pub doc_id: u64,
+    pub kind: DocumentKind,
     pub path: Option<PathBuf>,
     pub display_name: String,
     pub page_sizes: Vec<[f32; 2]>,
@@ -469,6 +552,20 @@ pub enum EngineCommand {
     ExtractAllText {
         doc_id: u64,
     },
+    /// Reflow a PDF page on demand into lossless hybrid `FlowBlock`s for Reading Mode.
+    ReflowPdfPage {
+        doc_id: u64,
+        page: usize,
+    },
+    /// Render a lossless high-DPI visual slice (figure, equation, ruled table, scanned page) for Reading Mode.
+    RenderFlowSlice {
+        doc_id: u64,
+        slice_id: String,
+        page: usize,
+        norm_rect: NormRect,
+        target_w_px: u16,
+        paper_tone: PaperTone,
+    },
     RenderRecentCover {
         path: PathBuf,
     },
@@ -476,6 +573,26 @@ pub enum EngineCommand {
 
 pub enum EngineEvent {
     Loaded(DocumentMeta),
+    /// Emitted once for natively reflowable documents (`EPUB`, `Markdown`, `PlainText`).
+    FlowDocumentReady {
+        doc_id: u64,
+        doc: Box<FlowDocument>,
+    },
+    /// Emitted on demand as PDF pages are reflowed into lossless Reading Mode blocks.
+    PdfReflowPageReady {
+        doc_id: u64,
+        page: usize,
+        blocks: Vec<FlowBlock>,
+    },
+    /// High-DPI visual slice rendered by `hayro` for a figure/equation/table inside PDF Reading Mode.
+    FlowSliceReady {
+        doc_id: u64,
+        slice_id: String,
+        width: usize,
+        height: usize,
+        rgba_premul: Vec<u8>,
+        applied_tone: PaperTone,
+    },
     PasswordRequired {
         doc_id: u64,
         path: PathBuf,
@@ -528,7 +645,7 @@ pub enum EngineEvent {
     },
 }
 
-enum DocWorkerCmd {
+pub(crate) enum DocWorkerCmd {
     Render {
         page: usize,
         kind: RenderKind,
@@ -559,6 +676,16 @@ enum DocWorkerCmd {
         page: usize,
     },
     ExtractAllText,
+    ReflowPdfPage {
+        page: usize,
+    },
+    RenderFlowSlice {
+        slice_id: String,
+        page: usize,
+        norm_rect: NormRect,
+        target_w_px: u16,
+        paper_tone: PaperTone,
+    },
     Shutdown,
 }
 
@@ -709,6 +836,29 @@ impl PdfEngine {
                     let _ = tx.send(DocWorkerCmd::ExtractAllText);
                 }
             }
+            EngineCommand::ReflowPdfPage { doc_id, page } => {
+                if let Some((tx, _)) = self.doc_workers.get(&doc_id) {
+                    let _ = tx.send(DocWorkerCmd::ReflowPdfPage { page });
+                }
+            }
+            EngineCommand::RenderFlowSlice {
+                doc_id,
+                slice_id,
+                page,
+                norm_rect,
+                target_w_px,
+                paper_tone,
+            } => {
+                if let Some((tx, _)) = self.doc_workers.get(&doc_id) {
+                    let _ = tx.send(DocWorkerCmd::RenderFlowSlice {
+                        slice_id,
+                        page,
+                        norm_rect,
+                        target_w_px,
+                        paper_tone,
+                    });
+                }
+            }
             EngineCommand::RenderRecentCover { path } => {
                 let _ = self.cover_tx.send(path);
             }
@@ -741,7 +891,46 @@ impl PdfEngine {
 
         let handle = thread::Builder::new()
             .name(format!("tocoreader-doc-{doc_id}"))
-            .spawn(move || doc_worker_loop(doc_id, source, rx, evt_tx, repaint_ctx))
+            .spawn(move || match source {
+                DocSource::File(path, display_name, password) => {
+                    match DocumentKind::from_path(&path).unwrap_or(DocumentKind::Pdf) {
+                        DocumentKind::Pdf => doc_worker_loop(
+                            doc_id,
+                            DocSource::File(path, display_name, password),
+                            rx,
+                            evt_tx,
+                            repaint_ctx,
+                        ),
+                        kind @ (DocumentKind::Cbz | DocumentKind::Image) => {
+                            doc_workers::cbz_or_image_worker_loop(
+                                doc_id,
+                                kind,
+                                path,
+                                display_name,
+                                rx,
+                                evt_tx,
+                                repaint_ctx,
+                            );
+                        }
+                        kind @ (DocumentKind::Epub
+                        | DocumentKind::Markdown
+                        | DocumentKind::PlainText) => {
+                            doc_workers::flow_doc_worker_loop(
+                                doc_id,
+                                kind,
+                                path,
+                                display_name,
+                                rx,
+                                evt_tx,
+                                repaint_ctx,
+                            );
+                        }
+                    }
+                }
+                DocSource::Bytes(name, bytes) => {
+                    doc_worker_loop(doc_id, DocSource::Bytes(name, bytes), rx, evt_tx, repaint_ctx);
+                }
+            })
             .ok();
         self.doc_workers.insert(doc_id, (tx, handle));
     }
@@ -805,7 +994,22 @@ fn cover_worker_loop(
             continue;
         }
 
-        // 2) Cache miss: memory-map PDF on demand & render page 0 cover thumbnail
+        // 2) Cache miss: non-PDF formats (CBZ / Image / EPUB) or memory-mapped PDF page 0 cover
+        if DocumentKind::from_path(&path).is_some_and(|k| k != DocumentKind::Pdf) {
+            if let Some((width, height, rgba_premul)) = doc_workers::render_non_pdf_cover(&path) {
+                if let Some(ref cc) = cover_cache {
+                    cc.store(&path, width, height, &rgba_premul);
+                }
+                let _ = evt_tx.send(EngineEvent::RecentCoverReady {
+                    path,
+                    width,
+                    height,
+                    rgba_premul,
+                });
+                repaint_ctx.request_repaint();
+            }
+            continue;
+        }
         let Ok((data, _)) = load_pdf_data_from_path(&path) else {
             continue;
         };
@@ -983,6 +1187,7 @@ fn doc_worker_loop(
     // Non-blocking first screen: emit `Loaded` immediately WITHOUT scanning links or extracting text across all pages!
     let _ = evt_tx.send(EngineEvent::Loaded(DocumentMeta {
         doc_id,
+        kind: DocumentKind::Pdf,
         path,
         display_name,
         page_sizes,
@@ -1021,27 +1226,40 @@ fn doc_worker_loop(
         paper_tone: PaperTone,
     }
 
+    struct FlowSliceJob {
+        slice_id: String,
+        page: usize,
+        norm_rect: NormRect,
+        target_w_px: u16,
+        paper_tone: PaperTone,
+    }
+
     #[derive(Default)]
     struct WorkerQueues {
         snapshot: VecDeque<(usize, NormRect, f32)>,
         link_preview: VecDeque<LinkPreviewJob>,
+        flow_slices: VecDeque<FlowSliceJob>,
         region: VecDeque<(usize, RenderKind, PaperTone, bool)>,
         base: VecDeque<(usize, RenderKind, PaperTone, bool)>,
         /// Visible-priority LIFO queue: scrolling to page 300 renders page 300 immediately ahead of 1..299.
         thumb: VecDeque<(usize, RenderKind)>,
+        reflow: VecDeque<usize>,
         priority_meta: VecDeque<usize>,
         text: VecDeque<usize>,
         meta_done: HashSet<usize>,
         extracted: HashSet<usize>,
+        reflowed: HashSet<usize>,
     }
 
     impl WorkerQueues {
         fn is_empty(&self) -> bool {
             self.snapshot.is_empty()
                 && self.link_preview.is_empty()
+                && self.flow_slices.is_empty()
                 && self.region.is_empty()
                 && self.base.is_empty()
                 && self.thumb.is_empty()
+                && self.reflow.is_empty()
                 && self.priority_meta.is_empty()
                 && self.text.is_empty()
         }
@@ -1139,6 +1357,32 @@ fn doc_worker_loop(
                         }
                     }
                 }
+                DocWorkerCmd::ReflowPdfPage { page } => {
+                    if page < page_count
+                        && !self.reflowed.contains(&page)
+                        && !self.reflow.contains(&page)
+                    {
+                        self.reflow.push_back(page);
+                    }
+                }
+                DocWorkerCmd::RenderFlowSlice {
+                    slice_id,
+                    page,
+                    norm_rect,
+                    target_w_px,
+                    paper_tone,
+                } => {
+                    if page < page_count {
+                        self.flow_slices.retain(|j| j.slice_id != slice_id);
+                        self.flow_slices.push_back(FlowSliceJob {
+                            slice_id,
+                            page,
+                            norm_rect,
+                            target_w_px: target_w_px.clamp(120, 2200),
+                            paper_tone,
+                        });
+                    }
+                }
             }
             true
         }
@@ -1146,8 +1390,8 @@ fn doc_worker_loop(
 
     let mut queues = WorkerQueues::default();
     let mut image_rects_cache: HashMap<usize, Vec<NormRect>> = HashMap::new();
-    // Tiny cached PageText table for instant repeated column framing on reference pages (e.g. P.16-18)
-    let mut preview_text_cache: HashMap<usize, PageText> = HashMap::new();
+    // Single-pass layout cache shared between text extraction, link preview framing, and PDF Reading Mode reflow
+    let mut layout_cache: HashMap<usize, PdfPageLayout> = HashMap::new();
 
     // Brief grace window right after `Loaded` so the UI's first-screen `RenderPage` arrives first.
     if let Ok(first_cmd) = cmd_rx.recv_timeout(Duration::from_millis(35)) {
@@ -1239,19 +1483,17 @@ fn doc_worker_loop(
                     };
                     (clamped, [clamped.x0, clamped.x1], job.y_norm)
                 } else {
-                    if !preview_text_cache.contains_key(&page_idx) {
-                        let (pt, rects) = extract_page_text_and_images_cached(
-                            page,
-                            &interp_settings,
-                            &interp_cache,
-                        );
-                        image_rects_cache.entry(page_idx).or_insert(rects);
-                        if preview_text_cache.len() >= 10 {
-                            preview_text_cache.clear();
+                    if !layout_cache.contains_key(&page_idx) {
+                        let layout = extract_page_layout_cached(page, &interp_settings, &interp_cache);
+                        image_rects_cache
+                            .entry(page_idx)
+                            .or_insert_with(|| layout.image_rects.clone());
+                        if layout_cache.len() >= 16 {
+                            layout_cache.clear();
                         }
-                        preview_text_cache.insert(page_idx, pt);
+                        layout_cache.insert(page_idx, layout);
                     }
-                    let pt = &preview_text_cache[&page_idx];
+                    let pt = &layout_cache[&page_idx].page_text;
                     compute_smart_link_preview_frame(
                         pt,
                         pw,
@@ -1322,6 +1564,74 @@ fn doc_worker_loop(
                     width: bmp.width,
                     height: bmp.height,
                     rgba_premul: bmp.rgba_premul,
+                });
+                repaint_ctx.request_repaint();
+            }
+            continue;
+        }
+
+        // Priority 0.75: Lossless high-DPI figure / equation / table slices for PDF Reading Mode
+        if let Some(job) = queues.flow_slices.pop_back() {
+            if let Some(page) = pdf.pages().get(job.page) {
+                let (pw, ph) = page.render_dimensions();
+                let pw = pw.max(1.0);
+                let ph = ph.max(1.0);
+                let nr = NormRect {
+                    x0: job.norm_rect.x0.clamp(0.0, 0.98),
+                    y0: job.norm_rect.y0.clamp(0.0, 0.98),
+                    x1: job.norm_rect.x1.clamp((job.norm_rect.x0 + 0.02).min(1.0), 1.0),
+                    y1: job.norm_rect.y1.clamp((job.norm_rect.y0 + 0.02).min(1.0), 1.0),
+                };
+                let rw_pt = (nr.width() * pw).max(1.0);
+                let rh_pt = (nr.height() * ph).max(1.0);
+                let eff_scale = (job.target_w_px as f32 / rw_pt)
+                    .min(2000.0 / rh_pt)
+                    .clamp(0.5, 6.0);
+                let full_w = pw * eff_scale;
+                let full_h = ph * eff_scale;
+                let crop_x = (nr.x0 * full_w).floor().max(0.0) as u32;
+                let crop_y = (nr.y0 * full_h).floor().max(0.0) as u32;
+                let crop_w = ((nr.width() * full_w).ceil() as u16).clamp(1, 2200);
+                let crop_h = ((nr.height() * full_h).ceil() as u16).clamp(1, 2200);
+                let (img_rects, known) = if job.paper_tone == PaperTone::NightInvert {
+                    let rects = image_rects_cache
+                        .entry(job.page)
+                        .or_insert_with(|| {
+                            extract_page_image_rects_cached(page, &interp_settings, &interp_cache)
+                        })
+                        .clone();
+                    (rects, true)
+                } else {
+                    (Vec::new(), false)
+                };
+                let bmp = rasterize_job(
+                    doc_id,
+                    job.page,
+                    page,
+                    RenderKind::ViewportRegion {
+                        scale_milli: (eff_scale * 1000.0).round() as u32,
+                        crop_x,
+                        crop_y,
+                        crop_w,
+                        crop_h,
+                        norm_rect: nr,
+                    },
+                    &render_cache,
+                    &interp_settings,
+                    &render_settings,
+                    &mut vello_resources,
+                    img_rects,
+                    known,
+                    job.paper_tone,
+                    false,
+                );
+                let _ = evt_tx.send(EngineEvent::FlowSliceReady {
+                    doc_id,
+                    slice_id: job.slice_id,
+                    width: bmp.width,
+                    height: bmp.height,
+                    rgba_premul: bmp.rgba_premul,
+                    applied_tone: bmp.applied_tone,
                 });
                 repaint_ctx.request_repaint();
             }
@@ -1421,6 +1731,47 @@ fn doc_worker_loop(
             continue;
         }
 
+        // Priority 3.5: On-demand PDF Reading Mode lossless hybrid reflow (also emits `PageTextReady` if not yet sent)
+        if let Some(page_idx) = queues.reflow.pop_front() {
+            if queues.reflowed.insert(page_idx)
+                && let Some(page) = pdf.pages().get(page_idx)
+            {
+                let (pw, ph) = page.render_dimensions();
+                if !layout_cache.contains_key(&page_idx) {
+                    let layout = extract_page_layout_cached(page, &interp_settings, &interp_cache);
+                    image_rects_cache
+                        .entry(page_idx)
+                        .or_insert_with(|| layout.image_rects.clone());
+                    if layout_cache.len() >= 16 {
+                        layout_cache.clear();
+                    }
+                    layout_cache.insert(page_idx, layout);
+                }
+                let layout = &layout_cache[&page_idx];
+                if queues.extracted.insert(page_idx) {
+                    let _ = evt_tx.send(EngineEvent::PageTextReady {
+                        doc_id,
+                        page: page_idx,
+                        text: layout.page_text.clone(),
+                    });
+                }
+                let blocks = reflow_pdf_page(
+                    page_idx,
+                    pw.max(1.0),
+                    ph.max(1.0),
+                    layout,
+                    page_count > 1,
+                );
+                let _ = evt_tx.send(EngineEvent::PdfReflowPageReady {
+                    doc_id,
+                    page: page_idx,
+                    blocks,
+                });
+                repaint_ctx.request_repaint();
+            }
+            continue;
+        }
+
         // Priority 4: On-demand visible-page links + native annotations
         if let Some(page_idx) = queues.priority_meta.pop_front() {
             if queues.meta_done.insert(page_idx)
@@ -1454,14 +1805,20 @@ fn doc_worker_loop(
         }
 
         // Priority 5: Lazy / on-demand text extraction (visible pages & user-triggered Ctrl+F/Ctrl+K).
-        // Single-pass extraction reuses `interp_cache` and populates `image_rects_cache` at zero extra cost!
+        // Single-pass extraction reuses `interp_cache` and populates both `image_rects_cache` and `layout_cache`!
         if let Some(page_idx) = queues.text.pop_front() {
             if queues.extracted.insert(page_idx)
                 && let Some(page) = pdf.pages().get(page_idx)
             {
-                let (text, img_rects) =
-                    extract_page_text_and_images_cached(page, &interp_settings, &interp_cache);
-                image_rects_cache.entry(page_idx).or_insert(img_rects);
+                let layout = extract_page_layout_cached(page, &interp_settings, &interp_cache);
+                image_rects_cache
+                    .entry(page_idx)
+                    .or_insert_with(|| layout.image_rects.clone());
+                let text = layout.page_text.clone();
+                if layout_cache.len() >= 16 {
+                    layout_cache.clear();
+                }
+                layout_cache.insert(page_idx, layout);
                 let _ = evt_tx.send(EngineEvent::PageTextReady {
                     doc_id,
                     page: page_idx,
@@ -1781,13 +2138,14 @@ fn raster_image_norm_rect<'a>(
     })
 }
 
-/// Single-pass page interpretation reusing a shared `InterpreterCache`: extracts BOTH compact
-/// `PageText` (with precomputed lowercase search index) AND embedded raster image rects together.
-fn extract_page_text_and_images_cached<'a>(
+/// Single-pass page interpretation reusing a shared `InterpreterCache`: extracts compact
+/// `PageText`, per-glyph `GlyphStyle` (size/bold/italic), embedded raster `image_rects`,
+/// and non-background `vector_rects` together for both normal reading and lossless hybrid Reading Mode.
+pub(crate) fn extract_page_layout_cached<'a>(
     page: &'a Page<'a>,
     settings: &InterpreterSettings,
     cache: &InterpreterCache<'a>,
-) -> (PageText, Vec<NormRect>) {
+) -> PdfPageLayout {
     let (page_w, page_h) = page.render_dimensions();
     let page_w = page_w.max(1.0) as f64;
     let page_h = page_h.max(1.0) as f64;
@@ -1800,6 +2158,7 @@ fn extract_page_text_and_images_cached<'a>(
         page_h,
         glyphs: Vec::new(),
         image_rects: Vec::new(),
+        vector_rects: Vec::new(),
         has_large_image: false,
     };
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1807,34 +2166,47 @@ fn extract_page_text_and_images_cached<'a>(
     }));
 
     // Deduplicate faux-bold / double-struck glyphs (common in Word/WPS Chinese PDF headings)
-    // so selection boxes never double-darken and copied text / search hits never duplicate.
-    let mut deduped: Vec<(String, NormRect)> = Vec::with_capacity(device.glyphs.len());
-    for (text, rect) in device.glyphs {
+    // and mark them `bold = true` for Reading Mode heading/emphasis fidelity!
+    let mut deduped: Vec<(String, NormRect, GlyphStyle)> = Vec::with_capacity(device.glyphs.len());
+    for (text, rect, style) in device.glyphs {
         if text.is_empty() {
             continue;
         }
         let mut merged_dup = false;
         let check_from = deduped.len().saturating_sub(64);
-        for (prev_text, prev_rect) in deduped[check_from..].iter_mut().rev() {
+        for (prev_text, prev_rect, prev_style) in deduped[check_from..].iter_mut().rev() {
             if *prev_text == text && rects_faux_bold_overlap(*prev_rect, rect) {
                 *prev_rect = prev_rect.union(rect);
+                prev_style.bold = true;
                 merged_dup = true;
                 break;
             }
         }
         if !merged_dup {
-            deduped.push((text, rect));
+            deduped.push((text, rect, style));
         }
     }
 
-    let page_text = PageText::from_raw_glyphs(deduped, device.has_large_image);
-    (page_text, device.image_rects)
+    let mut raw_glyphs = Vec::with_capacity(deduped.len());
+    let mut glyph_styles = Vec::with_capacity(deduped.len());
+    for (t, r, s) in deduped {
+        raw_glyphs.push((t, r));
+        glyph_styles.push(s);
+    }
+
+    let page_text = PageText::from_raw_glyphs(raw_glyphs, device.has_large_image);
+    PdfPageLayout {
+        page_text,
+        glyph_styles,
+        image_rects: device.image_rects,
+        vector_rects: device.vector_rects,
+    }
 }
 
 #[allow(dead_code)]
 pub fn extract_page_text(page: &Page<'_>, settings: &InterpreterSettings) -> PageText {
     let cache = InterpreterCache::new();
-    extract_page_text_and_images_cached(page, settings, &cache).0
+    extract_page_layout_cached(page, settings, &cache).page_text
 }
 
 fn rects_faux_bold_overlap(a: NormRect, b: NormRect) -> bool {
@@ -1875,13 +2247,46 @@ fn merge_overlapping_line_rects(rects: &mut Vec<NormRect>) {
 struct TextAndImageExtractorDevice {
     page_w: f64,
     page_h: f64,
-    glyphs: Vec<(String, NormRect)>,
+    glyphs: Vec<(String, NormRect, GlyphStyle)>,
     image_rects: Vec<NormRect>,
+    vector_rects: Vec<NormRect>,
     has_large_image: bool,
 }
 
 impl<'a> Device<'a> for TextAndImageExtractorDevice {
-    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+    fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, _: &DrawMode) {
+        if self.vector_rects.len() >= 512 {
+            return;
+        }
+        let bb = path.bounding_box();
+        if !bb.x0.is_finite() || !bb.y0.is_finite() || !bb.x1.is_finite() || !bb.y1.is_finite() {
+            return;
+        }
+        let tf = props.transform;
+        let corners = [
+            tf * Point::new(bb.x0, bb.y0),
+            tf * Point::new(bb.x1, bb.y0),
+            tf * Point::new(bb.x0, bb.y1),
+            tf * Point::new(bb.x1, bb.y1),
+        ];
+        if !corners.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+            return;
+        }
+        let min_x = corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+        let max_x = corners.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+        let min_y = corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+        let max_y = corners.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+        let nr = NormRect {
+            x0: (min_x / self.page_w).clamp(0.0, 1.0) as f32,
+            y0: (min_y / self.page_h).clamp(0.0, 1.0) as f32,
+            x1: (max_x / self.page_w).clamp(0.0, 1.0) as f32,
+            y1: (max_y / self.page_h).clamp(0.0, 1.0) as f32,
+        };
+        let area = nr.width() * nr.height();
+        if area < 0.88 && (nr.width() >= 0.008 || nr.height() >= 0.008) {
+            self.vector_rects.push(nr);
+        }
+    }
     fn push_clip_path(&mut self, _: &ClipPath) {}
     fn push_transparency_group(
         &mut self,
@@ -1909,12 +2314,13 @@ impl<'a> Device<'a> for TextAndImageExtractorDevice {
         &mut self,
         glyph_run: &GlyphRun<'_, 'a>,
         props: DrawProps<'a>,
-        _draw_mode: &DrawMode,
+        draw_mode: &DrawMode,
     ) {
         const MAX_GLYPHS_PER_PAGE: usize = 60_000;
         if self.glyphs.len() >= MAX_GLYPHS_PER_PAGE {
             return;
         }
+        let mode_bold = matches!(draw_mode, DrawMode::FillAndStroke(_, _));
         for pg in glyph_run.glyphs() {
             if self.glyphs.len() >= MAX_GLYPHS_PER_PAGE {
                 break;
@@ -1936,6 +2342,10 @@ impl<'a> Device<'a> for TextAndImageExtractorDevice {
             }
 
             let combined: Affine = props.transform * pg.transform();
+            let coeffs = combined.as_coeffs();
+            let scale_y = (coeffs[2] * coeffs[2] + coeffs[3] * coeffs[3]).sqrt();
+            let font_size_pt = (scale_y * 1000.0).clamp(5.0, 96.0) as f32;
+            let italic = scale_y > 1e-6 && (coeffs[2].abs() / scale_y) > 0.14;
             let bbox_local = match &**pg {
                 Glyph::Outline(og) => {
                     let adv = og.advance_width().unwrap_or(550.0) as f64;
@@ -1980,7 +2390,15 @@ impl<'a> Device<'a> for TextAndImageExtractorDevice {
             };
 
             if rect.width() > 0.0 || rect.height() > 0.0 {
-                self.glyphs.push((unicode, rect));
+                self.glyphs.push((
+                    unicode,
+                    rect,
+                    GlyphStyle {
+                        font_size_pt,
+                        bold: mode_bold,
+                        italic,
+                    },
+                ));
             }
         }
     }

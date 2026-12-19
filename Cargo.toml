@@ -1,13 +1,13 @@
 [package]
 name = "tocoreader"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 authors = ["atolix <101154387+atobelix@users.noreply.github.com>"]
-description = "TocoReader — Offline desktop PDF reader with a native Rust vector engine and excerpt cards."
+description = "TocoReader — All-in-one pure-Rust offline desktop reader for PDF, EPUB, Markdown, TXT, CBZ & images with annotations and excerpt cards."
 license-file = "LICENSE"
 repository = "https://github.com/atobelix/TocoReader"
 readme = "README.md"
-keywords = ["pdf", "reader", "annotator", "egui", "desktop"]
+keywords = ["reader", "pdf", "epub", "markdown", "desktop"]
 categories = ["gui", "multimedia"]
 
 [[bin]]
@@ -18,12 +18,15 @@ path = "src/main.rs"
 tocoreader-card-pack = { path = "vendor/card-pack" }
 base64 = "0.22"
 eframe = ">=0.35, <0.36"
+encoding_rs = "0.8"
 flate2 = "1"
 hayro = "0.10"
 hayro-interpret = "0.10"
 hayro-syntax = "0.10"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif", "tiff"] }
 memmap2 = "0.9"
 png = "0.18"
+regex-lite = "0.1"
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

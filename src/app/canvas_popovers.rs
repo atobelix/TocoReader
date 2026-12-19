@@ -2,6 +2,10 @@
 use super::*;
 
 impl TocoReaderApp {
+    /// True inline FreeText canvas editing:
+    /// - Single-click selects the text and shows the sleek top control pill (`show_annotation_inspector`).
+    /// - Double-click (or newly placed FreeText) opens a frameless `TextEdit` DIRECTLY INSIDE the blue box
+    ///   at the exact scaled font size & color, with the compact color/size pill floating above it!
     pub(super) fn show_freetext_popup(
         &mut self,
         ctx: &egui::Context,
@@ -13,20 +17,11 @@ impl TocoReaderApp {
     ) {
         let content = ctx.content_rect();
         let top_min = TITLEBAR_HEIGHT + TOOLBAR_HEIGHT + 8.0;
-        let card_w = 264.0;
-        let card_h = 112.0;
-        // Place below the text anchor (or flip above if near bottom) so the live text on PDF stays visible!
-        let pref_y = if screen_pos.y + 28.0 + card_h <= content.bottom() - 12.0 {
-            screen_pos.y + 28.0
-        } else {
-            (screen_pos.y - card_h - 12.0).max(top_min)
-        };
-        let pos = Pos2::new(
-            screen_pos.x.clamp(12.0, (content.right() - card_w - 12.0).max(12.0)),
-            pref_y.clamp(top_min, (content.bottom() - card_h - 8.0).max(top_min)),
-        );
         let auto_save = self.settings.auto_save_annotations;
         let should_focus = self.tabs[self.active_tab].focus_freetext_id == Some(ft_id);
+        let zoom = self.tabs[self.active_tab].zoom.max(0.2);
+        let page_is_dark = self.effective_paper_tone_for_tab(&self.tabs[self.active_tab])
+            == PaperTone::NightInvert;
         let font_sz = self.tabs[self.active_tab]
             .annotations
             .items
@@ -41,35 +36,116 @@ impl TocoReaderApp {
                 }
             })
             .unwrap_or(13.0);
+        let scaled_sz = (font_sz * zoom).clamp(9.0, 96.0);
+        let text_col = if page_is_dark {
+            cur_color.note_ink_accent(true)
+        } else {
+            cur_color.stroke()
+        };
+        let max_box_w = (content.right() - screen_pos.x - 16.0).clamp(110.0, 460.0);
+        let est_w = {
+            let measured = ctx.fonts_mut(|f| {
+                f.layout_no_wrap(
+                    if text.is_empty() {
+                        "输入文字".to_owned()
+                    } else {
+                        text.lines()
+                            .max_by_key(|l| l.len())
+                            .unwrap_or("")
+                            .to_owned()
+                    },
+                    FontId::proportional(scaled_sz),
+                    text_col,
+                )
+                .size()
+                .x
+            });
+            (measured + 28.0).clamp(92.0, max_box_w)
+        };
+        let pad_px = (4.0 * zoom).clamp(3.0, 8.0) as i8;
+        let box_pos = Pos2::new(
+            (screen_pos.x - pad_px as f32).clamp(8.0, (content.right() - 80.0).max(8.0)),
+            (screen_pos.y - pad_px as f32).clamp(top_min, (content.bottom() - 36.0).max(top_min)),
+        );
+
         let mut close = false;
         let mut delete = false;
-        let is_en = self.lang() == ResolvedLang::EnUs;
 
-        let area_resp = egui::Area::new(Id::new(("freetext_editor", ft_id)))
+        // 1) Direct inline TextEdit INSIDE the blue frame right on the PDF page!
+        let inline_resp = egui::Area::new(Id::new(("freetext_inline_box", ft_id)))
             .order(Order::Foreground)
-            .fixed_pos(pos)
+            .fixed_pos(box_pos)
             .show(ctx, |ui| {
                 Frame::NONE
-                    .fill(pal.bg_popover)
-                    .corner_radius(POPOVER_RADIUS)
-                    .stroke(Stroke::new(0.75, pal.line_hair))
-                    .shadow(pal.popover_shadow)
-                    .inner_margin(Margin::same(10))
+                    .fill(Color32::from_rgba_unmultiplied(37, 114, 232, 16))
+                    .corner_radius(MICRO_RADIUS)
+                    .stroke(Stroke::new(1.25, Color32::from_rgb(37, 114, 232)))
+                    .inner_margin(Margin::same(pad_px))
                     .show(ui, |ui| {
-                        ui.set_width(card_w - 20.0);
+                        let resp = ui.add(
+                            TextEdit::multiline(&mut text)
+                                .id_salt(("freetext_edit", ft_id))
+                                .desired_rows(1)
+                                .desired_width(est_w)
+                                .text_color(text_col)
+                                .font(FontId::proportional(scaled_sz))
+                                .frame(Frame::NONE)
+                                .margin(Margin::ZERO)
+                                .hint_text(
+                                    RichText::new(self.tr().freetext_hint)
+                                        .font(FontId::proportional(scaled_sz))
+                                        .color(with_alpha_factor(text_col, 0.45)),
+                                ),
+                        );
+                        if should_focus {
+                            resp.request_focus();
+                            self.tabs[self.active_tab].focus_freetext_id = None;
+                        }
+                        if resp.changed() {
+                            let tab = &mut self.tabs[self.active_tab];
+                            tab.annotations.update_note_content(ft_id, text);
+                            tab.auto_save(auto_save);
+                        }
+                    });
+            });
+
+        // 2) Compact top floating pill right above the blue box (Color + Font Size A- / pt / A+ + Delete)
+        let bar_w = 228.0f32;
+        let bar_h = 34.0f32;
+        let bar_y = if box_pos.y - bar_h - 8.0 >= top_min {
+            box_pos.y - bar_h - 8.0
+        } else {
+            (inline_resp.response.rect.bottom() + 8.0).min(content.bottom() - bar_h - 8.0)
+        };
+        let bar_pos = Pos2::new(
+            (inline_resp.response.rect.center().x - bar_w * 0.5)
+                .clamp(10.0, (content.right() - bar_w - 10.0).max(10.0)),
+            bar_y,
+        );
+        let bar_resp = egui::Area::new(Id::new(("freetext_top_bar", ft_id)))
+            .order(Order::Foreground)
+            .fixed_pos(bar_pos)
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(pal.bg_dropdown)
+                    .corner_radius(POPOVER_RADIUS)
+                    .stroke(Stroke::new(1.0, pal.dropdown_border))
+                    .shadow(pal.popover_shadow)
+                    .inner_margin(Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
+                            ui.spacing_mut().item_spacing.x = 3.0;
                             for color in AnnoColor::ALL {
                                 let (r, resp) =
-                                    ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                                    ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
                                 if color == cur_color {
                                     ui.painter().circle_stroke(
                                         r.center(),
-                                        7.2,
+                                        7.8,
                                         Stroke::new(1.4, color.stroke()),
                                     );
                                 }
-                                ui.painter().circle_filled(r.center(), 4.6, color.swatch());
+                                ui.painter().circle_filled(r.center(), 5.0, color.swatch());
                                 if resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .clicked()
@@ -79,11 +155,10 @@ impl TocoReaderApp {
                                     tab.auto_save(auto_save);
                                 }
                             }
-                            ui.add_space(4.0);
-                            // Compact font size - / pt / +
+                            subtle_v_sep(ui, pal);
                             for (delta, lbl) in [(-2.0f32, "A-"), (2.0f32, "A+")] {
                                 let (br, bresp) = ui.allocate_exact_size(
-                                    Vec2::new(22.0, 20.0),
+                                    Vec2::new(22.0, 22.0),
                                     Sense::click(),
                                 );
                                 let bresp = bresp.on_hover_cursor(CursorIcon::PointingHand);
@@ -95,7 +170,7 @@ impl TocoReaderApp {
                                     Align2::CENTER_CENTER,
                                     lbl,
                                     caption(),
-                                    pal.ink_secondary,
+                                    pal.ink_primary,
                                 );
                                 if bresp.clicked() {
                                     let tab = &mut self.tabs[self.active_tab];
@@ -109,78 +184,34 @@ impl TocoReaderApp {
                                     .font(tabular_caption())
                                     .color(pal.ink_muted),
                             );
-                            let t = self.tr();
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_button_sized(
-                                    ui,
-                                    pal,
-                                    Icon::Close,
-                                    Vec2::splat(20.0),
-                                    10.5,
-                                    false,
-                                    true,
-                                    t.close,
-                                )
-                                .clicked()
-                                {
-                                    close = true;
-                                }
-                                if icon_button_sized(
-                                    ui,
-                                    pal,
-                                    Icon::Trash,
-                                    Vec2::splat(20.0),
-                                    11.0,
-                                    false,
-                                    true,
-                                    t.delete,
-                                )
-                                .clicked()
-                                {
-                                    delete = true;
-                                }
-                            });
+                            subtle_v_sep(ui, pal);
+                            let del_tip = self.tr().delete;
+                            if icon_button_sized(
+                                ui,
+                                pal,
+                                Icon::Trash,
+                                Vec2::splat(22.0),
+                                12.0,
+                                false,
+                                true,
+                                del_tip,
+                            )
+                            .clicked()
+                            {
+                                delete = true;
+                            }
                         });
-                        ui.add_space(6.0);
-                        let resp = ui.add(
-                            TextEdit::multiline(&mut text)
-                                .id_salt(("freetext_edit", ft_id))
-                                .desired_rows(2)
-                                .desired_width(card_w - 24.0)
-                                .text_color(pal.ink_primary)
-                                .font(body())
-                                .frame(Frame::NONE)
-                                .hint_text(self.tr().freetext_hint),
-                        );
-                        if should_focus {
-                            resp.request_focus();
-                            self.tabs[self.active_tab].focus_freetext_id = None;
-                        }
-                        if resp.changed() {
-                            let tab = &mut self.tabs[self.active_tab];
-                            tab.annotations.update_note_content(ft_id, text);
-                            tab.auto_save(auto_save);
-                        }
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(if is_en {
-                                "Drag text on page to move · Delete key to remove"
-                            } else {
-                                "直接拖拽页面文字可移动位置 · 选中按 Delete 删除"
-                            })
-                            .font(caption())
-                            .color(pal.ink_muted),
-                        );
                     });
             });
 
-        // Click outside the editor cleanly closes it (keeps non-empty text selected!)
+        // Click outside BOTH the inline blue box and the top pill cleanly commits editing!
         if !delete
             && !close
             && !should_focus
             && ctx.input(|i| i.pointer.any_pressed())
             && let Some(ptr) = ctx.input(|i| i.pointer.interact_pos())
-            && !area_resp.response.rect.contains(ptr)
+            && !inline_resp.response.rect.contains(ptr)
+            && !bar_resp.response.rect.contains(ptr)
         {
             close = true;
         }
@@ -193,7 +224,6 @@ impl TocoReaderApp {
             tab.auto_save(auto_save);
         } else if close {
             let tab = &mut self.tabs[self.active_tab];
-            // Remove empty freetext automatically on close
             let is_empty = tab.annotations.items.iter().any(|a| {
                 a.id == ft_id
                     && matches!(&a.kind, AnnotationKind::FreeText { content, .. } if content.trim().is_empty())
@@ -573,41 +603,45 @@ impl TocoReaderApp {
         sel: TextSelection,
     ) {
         let lang = self.lang();
-        let t = strings(lang);
+        let is_en = lang == ResolvedLang::EnUs;
         let content = ctx.content_rect();
         let top_min = TITLEBAR_HEIGHT + TOOLBAR_HEIGHT + 8.0;
         let has_lookup = !self.settings.selection_lookup_url.trim().is_empty();
-        // Scale floating selection bar proportionally with paper zoom so UI & paper always feel unified
-        let s = self
-            .tabs
-            .get(self.active_tab)
-            .map_or(1.0, |tb| tb.zoom)
-            .clamp(0.55, 1.45);
-        let base_w = if has_lookup { 300.0 } else { 272.0 };
-        let bar_w = base_w * s;
-        let bar_h = 38.0 * s;
-        let dot_cell = 22.0 * s;
-        let btn_cell = 24.0 * s;
-        let ico_sz = 13.0 * s;
-        let pad_x = (8.0 * s).round().clamp(4.0, 14.0) as i8;
-        let pad_y = (5.0 * s).round().clamp(3.0, 9.0) as i8;
-        let bar_rad = CornerRadius::same((20.0 * s).round().clamp(10.0, 26.0) as u8);
+        let tray_open = self.sel_bar_palette_open;
+        let tray_t = ctx.animate_bool_with_time(
+            Id::new("pdf_sel_tray_anim"),
+            tray_open,
+            motion_duration(ctx, 0.12),
+        );
+        if tray_t > 0.002 && tray_t < 0.998 {
+            ctx.request_repaint();
+        }
+        let bar_w = if is_en { 416.0 } else { 366.0 } + if has_lookup { 56.0 } else { 0.0 };
+        let bar_h = 40.0 + if tray_open { 38.0 } else { 0.0 };
         let now = ctx.input(|i| i.time);
         let width = self.stroke_width;
-        let pop_t = ctx.animate_bool_with_time(Id::new("sel_popover_anim"), true, 0.14);
-        let rise = (1.0 - ease_out_cubic(pop_t)) * 6.0 * s;
+        let pop_t = ctx.animate_bool_with_time(Id::new("sel_popover_anim"), true, 0.12);
+        let rise = (1.0 - ease_out_cubic(pop_t)) * 5.0;
 
-        // Follow user's release hand closely: prefer just below release point; flip above if near bottom.
-        let y = if anchor.y + 14.0 * s + bar_h <= content.bottom() - 12.0 {
-            anchor.y + 14.0 * s + rise
+        let y = if anchor.y + 14.0 + bar_h <= content.bottom() - 12.0 {
+            anchor.y + 14.0 + rise
         } else {
-            (anchor.y - bar_h - 14.0 * s - rise).max(top_min)
+            (anchor.y - bar_h - 14.0 - rise).max(top_min)
         };
         let bar_pos = Pos2::new(
             (anchor.x - bar_w * 0.5).clamp(10.0, (content.right() - bar_w - 10.0).max(10.0)),
             y.max(top_min),
         );
         let auto_save = self.settings.auto_save_annotations;
+        let active_col = self.anno_color;
+
+        let mut apply_hl: Option<AnnoColor> = None;
+        let mut apply_ul = false;
+        let mut apply_st = false;
+        let mut apply_note = false;
+        let mut apply_copy = false;
+        let mut apply_card = false;
+        let mut apply_lookup = false;
 
         egui::Area::new(Id::new("selection_floating_bar"))
             .order(Order::Foreground)
@@ -615,227 +649,299 @@ impl TocoReaderApp {
             .show(ctx, |ui| {
                 Frame::NONE
                     .fill(pal.bg_dropdown)
-                    .corner_radius(bar_rad)
+                    .corner_radius(POPOVER_RADIUS)
                     .stroke(Stroke::new(1.0, pal.dropdown_border))
                     .shadow(pal.popover_shadow)
-                    .inner_margin(Margin::symmetric(pad_x, pad_y))
+                    .inner_margin(Margin::symmetric(8, 5))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 3.0 * s;
+                        ui.spacing_mut().item_spacing = Vec2::new(2.0, 5.0);
 
-                            for color in AnnoColor::ALL {
-                                let (rect, resp) =
-                                    ui.allocate_exact_size(Vec2::splat(dot_cell), Sense::click());
-                                let hov = ui.ctx().animate_bool_with_time(
-                                    Id::new(("sel_pop_col", color as u8)),
-                                    resp.hovered(),
-                                    0.10,
+                        // Row 1: Unified Horizontal Action Capsule (Icon + Label, 1 active color + 1 default underline)
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+
+                            if reading_mode::sel_color_pill(
+                                ui,
+                                pal,
+                                active_col.swatch(),
+                                if is_en { "Highlight" } else { "高亮" },
+                            ) {
+                                apply_hl = Some(active_col);
+                            }
+                            let (chev_r, chev_resp) =
+                                ui.allocate_exact_size(Vec2::new(20.0, 28.0), Sense::click());
+                            if tray_open || chev_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    chev_r,
+                                    CONTROL_RADIUS,
+                                    if tray_open { pal.active_gray } else { pal.hover_gray },
                                 );
-                                let r = (5.5 + hov * 1.4) * s;
-                                if hov > 0.01 {
-                                    ui.painter().circle_stroke(
-                                        rect.center(),
-                                        r + 2.2 * s,
-                                        Stroke::new(
-                                            (1.2 * s).max(0.8),
-                                            with_alpha_factor(color.stroke(), hov),
-                                        ),
-                                    );
-                                }
-                                ui.painter().circle_filled(rect.center(), r, color.swatch());
-                                if resp.on_hover_text(color.name_for(lang)).clicked() {
-                                    self.anno_color = color;
-                                    let tab = &mut self.tabs[self.active_tab];
-                                    for seg in &sel.segments {
-                                        if seg.rects.is_empty() {
-                                            continue;
-                                        }
-                                        let nid = tab.annotations.add(
-                                            seg.page,
-                                            color,
-                                            AnnotationKind::Highlight {
-                                                rects: seg.rects.clone(),
-                                                text: seg.text.clone(),
-                                            },
-                                        );
-                                        tab.anno_created_times.insert(nid, now);
-                                    }
-                                    tab.auto_save(auto_save);
-                                    tab.selection = None;
-                                }
+                            }
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(chev_r.center(), Vec2::splat(11.0)),
+                                if tray_open { Icon::ChevronUp } else { Icon::ChevronDown },
+                                if tray_open || chev_resp.hovered() {
+                                    pal.ink_primary
+                                } else {
+                                    pal.ink_muted
+                                },
+                            );
+                            if chev_resp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(if is_en {
+                                    "Colors & styles"
+                                } else {
+                                    "展开更多颜色与样式"
+                                })
+                                .clicked()
+                            {
+                                self.sel_bar_palette_open = !self.sel_bar_palette_open;
                             }
 
-                            let _ = ui.allocate_exact_size(Vec2::new(8.0 * s, 14.0 * s), Sense::hover());
+                            subtle_v_sep(ui, pal);
 
-                            if icon_button_sized(
+                            if reading_mode::sel_action_pill(
                                 ui,
                                 pal,
                                 Icon::Underline,
-                                Vec2::splat(btn_cell),
-                                ico_sz,
-                                false,
-                                true,
-                                t.tool_underline,
-                            )
-                            .clicked()
-                            {
-                                let color = self.anno_color;
-                                let tab = &mut self.tabs[self.active_tab];
-                                for seg in &sel.segments {
-                                    if seg.rects.is_empty() {
-                                        continue;
-                                    }
-                                    let nid = tab.annotations.add(
-                                        seg.page,
-                                        color,
-                                        AnnotationKind::Underline {
-                                            rects: seg.rects.clone(),
-                                            text: seg.text.clone(),
-                                            width,
-                                        },
-                                    );
-                                    tab.anno_created_times.insert(nid, now);
-                                }
-                                tab.auto_save(auto_save);
-                                tab.selection = None;
+                                if is_en { "Underline" } else { "划线" },
+                            ) {
+                                apply_ul = true;
                             }
-                            if icon_button_sized(
-                                ui,
-                                pal,
-                                Icon::Strikeout,
-                                Vec2::splat(btn_cell),
-                                ico_sz,
-                                false,
-                                true,
-                                t.tool_strikeout,
-                            )
-                            .clicked()
-                            {
-                                let color = self.anno_color;
-                                let tab = &mut self.tabs[self.active_tab];
-                                for seg in &sel.segments {
-                                    if seg.rects.is_empty() {
-                                        continue;
-                                    }
-                                    let nid = tab.annotations.add(
-                                        seg.page,
-                                        color,
-                                        AnnotationKind::Strikeout {
-                                            rects: seg.rects.clone(),
-                                            text: seg.text.clone(),
-                                            width,
-                                        },
-                                    );
-                                    tab.anno_created_times.insert(nid, now);
-                                }
-                                tab.auto_save(auto_save);
-                                tab.selection = None;
-                            }
-
-                            if icon_button_sized(
+                            if reading_mode::sel_action_pill(
                                 ui,
                                 pal,
                                 Icon::NewComment,
-                                Vec2::splat(btn_cell),
-                                ico_sz,
-                                false,
-                                true,
-                                t.add_comment,
-                            )
-                            .clicked()
-                            {
-                                let color = self.anno_color;
-                                let tab = &mut self.tabs[self.active_tab];
-                                let mut primary_id = None;
-                                for seg in &sel.segments {
-                                    if seg.rects.is_empty() {
-                                        continue;
-                                    }
-                                    let nid = tab.annotations.add(
-                                        seg.page,
-                                        color,
-                                        AnnotationKind::Highlight {
-                                            rects: seg.rects.clone(),
-                                            text: seg.text.clone(),
-                                        },
-                                    );
-                                    tab.anno_created_times.insert(nid, now);
-                                    if primary_id.is_none() {
-                                        primary_id = Some(nid);
-                                    }
-                                }
-                                if let Some(new_id) = primary_id {
-                                    tab.selected_anno_id = Some(new_id);
-                                    tab.creating_comment_id = Some(new_id);
-                                    tab.expanded_margin_anno_id = None;
-                                    tab.focus_comment_id = Some(new_id);
-                                }
-                                tab.selection = None;
-                                tab.auto_save(auto_save);
+                                if is_en { "Note" } else { "笔记" },
+                            ) {
+                                apply_note = true;
                             }
-
-                            if icon_button_sized(
+                            if reading_mode::sel_action_pill(
                                 ui,
                                 pal,
                                 Icon::Copy,
-                                Vec2::splat(btn_cell),
-                                ico_sz,
-                                false,
-                                true,
-                                t.copy_text,
-                            )
-                            .clicked()
-                            {
-                                let raw = sel.full_text();
-                                let out = if self.settings.smart_copy_text {
-                                    smart_clean_copied_text(&raw)
-                                } else {
-                                    raw
-                                };
-                                ui.ctx().copy_text(out);
-                                self.tabs[self.active_tab].selection = None;
+                                if is_en { "Copy" } else { "复制" },
+                            ) {
+                                apply_copy = true;
                             }
-
-                            if has_lookup {
-                                let tip = if self.settings.selection_lookup_label.trim().is_empty() {
-                                    if lang == ResolvedLang::EnUs { "Lookup" } else { "查词 / 翻译" }
-                                } else {
-                                    self.settings.selection_lookup_label.as_str()
-                                };
-                                if icon_button_sized(
+                            if reading_mode::sel_action_pill(
+                                ui,
+                                pal,
+                                Icon::SaveCard,
+                                if is_en { "Card" } else { "卡片" },
+                            ) {
+                                apply_card = true;
+                            }
+                            if has_lookup
+                                && reading_mode::sel_action_pill(
                                     ui,
                                     pal,
                                     Icon::ColGlobe,
-                                    Vec2::splat(btn_cell),
-                                    ico_sz,
-                                    false,
-                                    true,
-                                    tip,
+                                    if is_en { "Lookup" } else { "查词" },
                                 )
-                                .clicked()
-                                {
-                                    let raw = sel.full_text();
-                                    let cleaned = if self.settings.smart_copy_text {
-                                        smart_clean_copied_text(&raw)
-                                    } else {
-                                        raw
-                                    };
-                                    let enc = percent_encode_url_param(cleaned.trim());
-                                    let tmpl = self.settings.selection_lookup_url.trim();
-                                    let url = if tmpl.contains("{text}") {
-                                        tmpl.replace("{text}", &enc)
-                                    } else {
-                                        format!("{tmpl}{enc}")
-                                    };
-                                    if let Err(e) = open_external_url(&url) {
-                                        self.show_toast(ctx, e);
-                                    }
-                                    self.tabs[self.active_tab].selection = None;
-                                }
+                            {
+                                apply_lookup = true;
                             }
                         });
+
+                        // Row 2: Expandable Horizontal Color & Style Tray
+                        if tray_t > 0.04 {
+                            ui.scope(|ui| {
+                                ui.multiply_opacity(tray_t);
+                                hairline_h(ui, pal);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for color in AnnoColor::ALL {
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::splat(24.0),
+                                            Sense::click(),
+                                        );
+                                        if color == active_col || resp.hovered() {
+                                            ui.painter().circle_stroke(
+                                                rect.center(),
+                                                9.2,
+                                                Stroke::new(
+                                                    if color == active_col { 1.6 } else { 1.2 },
+                                                    color.stroke(),
+                                                ),
+                                            );
+                                        }
+                                        ui.painter()
+                                            .circle_filled(rect.center(), 6.2, color.swatch());
+                                        if resp
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text(color.name_for(lang))
+                                            .clicked()
+                                        {
+                                            apply_hl = Some(color);
+                                        }
+                                    }
+                                    subtle_v_sep(ui, pal);
+                                    if reading_mode::sel_action_pill(
+                                        ui,
+                                        pal,
+                                        Icon::Highlight,
+                                        if is_en { "Highlight" } else { "高亮" },
+                                    ) {
+                                        apply_hl = Some(active_col);
+                                    }
+                                    if reading_mode::sel_action_pill(
+                                        ui,
+                                        pal,
+                                        Icon::Underline,
+                                        if is_en { "Underline" } else { "下划线" },
+                                    ) {
+                                        apply_ul = true;
+                                    }
+                                    if reading_mode::sel_action_pill(
+                                        ui,
+                                        pal,
+                                        Icon::Strikeout,
+                                        if is_en { "Strike" } else { "删除线" },
+                                    ) {
+                                        apply_st = true;
+                                    }
+                                });
+                            });
+                        }
                     });
             });
+
+        if let Some(color) = apply_hl {
+            self.anno_color = color;
+            let tab = &mut self.tabs[self.active_tab];
+            for seg in &sel.segments {
+                if seg.rects.is_empty() {
+                    continue;
+                }
+                let nid = tab.annotations.add(
+                    seg.page,
+                    color,
+                    AnnotationKind::Highlight {
+                        rects: seg.rects.clone(),
+                        text: seg.text.clone(),
+                    },
+                );
+                tab.anno_created_times.insert(nid, now);
+            }
+            tab.auto_save(auto_save);
+            tab.selection = None;
+            self.sel_bar_palette_open = false;
+        } else if apply_ul {
+            let tab = &mut self.tabs[self.active_tab];
+            for seg in &sel.segments {
+                if seg.rects.is_empty() {
+                    continue;
+                }
+                let nid = tab.annotations.add(
+                    seg.page,
+                    active_col,
+                    AnnotationKind::Underline {
+                        rects: seg.rects.clone(),
+                        text: seg.text.clone(),
+                        width,
+                    },
+                );
+                tab.anno_created_times.insert(nid, now);
+            }
+            tab.auto_save(auto_save);
+            tab.selection = None;
+            self.sel_bar_palette_open = false;
+        } else if apply_st {
+            let tab = &mut self.tabs[self.active_tab];
+            for seg in &sel.segments {
+                if seg.rects.is_empty() {
+                    continue;
+                }
+                let nid = tab.annotations.add(
+                    seg.page,
+                    active_col,
+                    AnnotationKind::Strikeout {
+                        rects: seg.rects.clone(),
+                        text: seg.text.clone(),
+                        width,
+                    },
+                );
+                tab.anno_created_times.insert(nid, now);
+            }
+            tab.auto_save(auto_save);
+            tab.selection = None;
+            self.sel_bar_palette_open = false;
+        } else if apply_note {
+            let tab = &mut self.tabs[self.active_tab];
+            let mut primary_id = None;
+            for seg in &sel.segments {
+                if seg.rects.is_empty() {
+                    continue;
+                }
+                let nid = tab.annotations.add(
+                    seg.page,
+                    active_col,
+                    AnnotationKind::Highlight {
+                        rects: seg.rects.clone(),
+                        text: seg.text.clone(),
+                    },
+                );
+                tab.anno_created_times.insert(nid, now);
+                if primary_id.is_none() {
+                    primary_id = Some(nid);
+                }
+            }
+            if let Some(new_id) = primary_id {
+                tab.selected_anno_id = Some(new_id);
+                tab.creating_comment_id = Some(new_id);
+                tab.expanded_margin_anno_id = None;
+                tab.focus_comment_id = Some(new_id);
+            }
+            tab.selection = None;
+            tab.auto_save(auto_save);
+            self.sel_bar_palette_open = false;
+        } else if apply_copy {
+            let raw = sel.full_text();
+            let out = if self.settings.smart_copy_text {
+                smart_clean_copied_text(&raw)
+            } else {
+                raw
+            };
+            ctx.copy_text(out);
+            self.tabs[self.active_tab].selection = None;
+            self.sel_bar_palette_open = false;
+        } else if apply_card {
+            let raw = sel.full_text();
+            let page = sel.segments.first().map_or(0, |s| s.page);
+            let doc_title = self.tabs[self.active_tab].display_name().to_owned();
+            let draft = card_studio::CardDraft::new(
+                raw,
+                String::new(),
+                Vec::new(),
+                doc_title,
+                page,
+                lang,
+            );
+            self.tabs[self.active_tab].selection = None;
+            self.sel_bar_palette_open = false;
+            self.open_card_studio(draft);
+        } else if apply_lookup {
+            let raw = sel.full_text();
+            let cleaned = if self.settings.smart_copy_text {
+                smart_clean_copied_text(&raw)
+            } else {
+                raw
+            };
+            let enc = percent_encode_url_param(cleaned.trim());
+            let tmpl = self.settings.selection_lookup_url.trim();
+            let url = if tmpl.contains("{text}") {
+                tmpl.replace("{text}", &enc)
+            } else {
+                format!("{tmpl}{enc}")
+            };
+            if let Err(e) = open_external_url(&url) {
+                self.show_toast(ctx, e);
+            }
+            self.tabs[self.active_tab].selection = None;
+            self.sel_bar_palette_open = false;
+        }
     }
 
     pub(super) fn show_annotation_inspector(
@@ -956,23 +1062,29 @@ impl TocoReaderApp {
                                     open_sig_studio = true;
                                 }
                             } else if let AnnotationKind::FreeText { font_size, .. } = kind {
-                                // FreeText Inspector: Edit + Font Size A-/pt/A+ + 5 Colors + Delete
-                                if icon_button_sized(
-                                    ui,
-                                    pal,
-                                    Icon::TypeText,
-                                    Vec2::splat(btn_cell),
-                                    ico_sz,
-                                    false,
-                                    true,
-                                    if is_en { "Edit Text" } else { "编辑文字" },
-                                )
-                                .clicked()
-                                {
-                                    let tab = &mut self.tabs[self.active_tab];
-                                    tab.editing_freetext_id = Some(anno_id);
-                                    tab.focus_freetext_id = Some(anno_id);
+                                // Single-click FreeText top bar: Colors + Font Size A- / pt / A+ (double-click edits directly inside blue box!)
+                                for color in AnnoColor::ALL {
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(Vec2::splat(20.0 * s), Sense::click());
+                                    if cur_color == color {
+                                        ui.painter().circle_stroke(
+                                            rect.center(),
+                                            8.0 * s,
+                                            Stroke::new((1.4 * s).max(0.9), color.stroke()),
+                                        );
+                                    }
+                                    ui.painter().circle_filled(rect.center(), 5.2 * s, color.swatch());
+                                    if resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(color.name_for(self.lang()))
+                                        .clicked()
+                                    {
+                                        let tab = &mut self.tabs[self.active_tab];
+                                        tab.annotations.set_color(anno_id, color);
+                                        tab.auto_save(auto_save);
+                                    }
                                 }
+                                let _ = ui.allocate_exact_size(Vec2::new(6.0 * s, 14.0 * s), Sense::hover());
                                 for (delta, lbl) in [(-2.0f32, "A-"), (2.0f32, "A+")] {
                                     let (br, bresp) = ui.allocate_exact_size(
                                         Vec2::splat(dot_cell),
@@ -1005,28 +1117,6 @@ impl TocoReaderApp {
                                         .font(crate::theme::tabular((12.0 * s).clamp(8.5, 16.0)))
                                         .color(pal.ink_muted),
                                 );
-                                let _ = ui.allocate_exact_size(Vec2::new(8.0 * s, 14.0 * s), Sense::hover());
-                                for color in AnnoColor::ALL {
-                                    let (rect, resp) =
-                                        ui.allocate_exact_size(Vec2::splat(20.0 * s), Sense::click());
-                                    if cur_color == color {
-                                        ui.painter().circle_stroke(
-                                            rect.center(),
-                                            8.0 * s,
-                                            Stroke::new((1.4 * s).max(0.9), color.stroke()),
-                                        );
-                                    }
-                                    ui.painter().circle_filled(rect.center(), 5.2 * s, color.swatch());
-                                    if resp
-                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                        .on_hover_text(color.name_for(self.lang()))
-                                        .clicked()
-                                    {
-                                        let tab = &mut self.tabs[self.active_tab];
-                                        tab.annotations.set_color(anno_id, color);
-                                        tab.auto_save(auto_save);
-                                    }
-                                }
                             } else {
                                 // Standard markup inspector: 5 Colors + Add/Edit Comment + Delete
                                 for color in AnnoColor::ALL {

@@ -350,6 +350,10 @@ fn curl_fetch_text(url: &str, timeout_secs: u32) -> Result<String, String> {
     let output = curl_command()
         .args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--connect-timeout",
             "8",
             "--max-time",
@@ -594,6 +598,10 @@ fn download_asset_with_progress(
     let mut child = curl_command()
         .args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--connect-timeout",
             "10",
             "--max-time",

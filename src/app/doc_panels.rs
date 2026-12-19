@@ -6,15 +6,107 @@ impl TocoReaderApp {
     /// Clean single-column page thumbnail strip with multi-select & lossless page organization
     /// (reorder, delete, extract, merge PDF — zero top-toolbar bloat!).
     pub(super) fn show_pages_panel(&mut self, ui: &mut Ui, pal: &ThemePalette) {
-        let Some((doc_id, has_local_path, page_sizes)) = self.current_tab().and_then(|t| {
-            t.meta
-                .as_ref()
-                .map(|m| (t.doc_id, m.path.is_some(), m.page_sizes.clone()))
-        }) else {
+        let Some((doc_id, is_flow_native, has_local_pdf, page_sizes)) =
+            self.current_tab().and_then(|t| {
+                t.meta.as_ref().map(|m| {
+                    (
+                        t.doc_id,
+                        m.kind.is_flow_native(),
+                        m.path.is_some() && m.kind.supports_pdf_ops(),
+                        m.page_sizes.clone(),
+                    )
+                })
+            })
+        else {
             return;
         };
         let is_en = self.lang() == ResolvedLang::EnUs;
         let page_count = page_sizes.len();
+
+        // For natively reflowable books/docs (EPUB, Markdown, TXT), show clean section cards
+        // instead of empty PDF thumbnail slots.
+        if is_flow_native {
+            let cur_pg = self.tabs[self.active_tab].current_page;
+            let section_titles: Vec<String> = (0..page_count)
+                .map(|pg| {
+                    self.tabs[self.active_tab]
+                        .flow_doc
+                        .as_ref()
+                        .and_then(|fd| {
+                            fd.blocks
+                                .iter()
+                                .find(|b| b.anchor().page == pg && !b.plain_text().trim().is_empty())
+                                .map(|b| b.plain_text().trim().lines().next().unwrap_or("").to_owned())
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            if is_en {
+                                format!("Section {}", pg + 1)
+                            } else {
+                                format!("第 {} 节", pg + 1)
+                            }
+                        })
+                })
+                .collect();
+            let mut jump_pg = None;
+            ScrollArea::vertical()
+                .id_salt(("sidebar_sections_scroll", doc_id))
+                .animated(false)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    let avail_w = ui.available_width();
+                    for (pg, title) in section_titles.iter().enumerate() {
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::new(avail_w, 42.0), Sense::click());
+                        let active = pg == cur_pg;
+                        let hov = ui.ctx().animate_bool_with_time(
+                            Id::new(("sec_row_hov", doc_id, pg)),
+                            resp.hovered() && !active,
+                            0.10,
+                        );
+                        if active {
+                            ui.painter().rect_filled(r, CONTROL_RADIUS, pal.active_gray);
+                        } else if hov > 0.01 {
+                            ui.painter().rect_filled(
+                                r,
+                                CONTROL_RADIUS,
+                                with_alpha_factor(pal.hover_gray, hov),
+                            );
+                        }
+                        let num_txt = format!("{:02}", pg + 1);
+                        ui.painter().text(
+                            Pos2::new(r.left() + 10.0, r.center().y),
+                            Align2::LEFT_CENTER,
+                            num_txt,
+                            tabular_caption(),
+                            if active { pal.accent_ink } else { pal.ink_muted },
+                        );
+                        let clipped = truncate_to_width(
+                            ui.painter(),
+                            title,
+                            &caption(),
+                            (avail_w - 44.0).max(40.0),
+                        );
+                        ui.painter().text(
+                            Pos2::new(r.left() + 34.0, r.center().y),
+                            Align2::LEFT_CENTER,
+                            clipped,
+                            caption(),
+                            if active { pal.ink_primary } else { pal.ink_secondary },
+                        );
+                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            jump_pg = Some(pg);
+                        }
+                    }
+                });
+            if let Some(pg) = jump_pg
+                && let Some(tab) = self.current_tab_mut()
+            {
+                tab.jump_to_page_with_history(pg);
+            }
+            return;
+        }
 
         // Compact quiet organizer action bar (only shown for local PDFs)
         let mut req_move: Option<(usize, isize)> = None;
@@ -22,7 +114,7 @@ impl TocoReaderApp {
         let mut req_extract: Option<Vec<usize>> = None;
         let mut req_delete: Option<Vec<usize>> = None;
 
-        if has_local_path && page_count > 0 {
+        if has_local_pdf && page_count > 0 {
             let tab = &self.tabs[self.active_tab];
             let selected_list: Vec<usize> = if tab.selected_pages.is_empty() {
                 vec![tab.current_page.min(page_count.saturating_sub(1))]
@@ -244,7 +336,7 @@ impl TocoReaderApp {
                                 Vec2::splat(13.0),
                             );
                             p.circle_filled(bm_r.center(), 7.5, pal.bg_surface);
-                            paint_icon(p, bm_r, Icon::Bookmark, pal.accent_ink);
+                            paint_icon_solid(p, bm_r, Icon::Bookmark, pal.accent_ink);
                         }
 
                         p.text(
@@ -309,7 +401,7 @@ impl TocoReaderApp {
                 tab.selected_pages.insert(pg);
                 tab.last_selected_page = Some(pg);
             }
-            if has_local_path {
+            if has_local_pdf {
                 self.page_thumb_menu = Some((pg, pos));
             }
         }

@@ -1,0 +1,5020 @@
+//! Unified Editorial Book Reading Mode shared by EPUB, Markdown, Plain Text, and Lossless Hybrid PDF.
+//!
+//! Architecture:
+//! - **Zero-Flash Cached Pagination**: `BookLayoutKey` depends strictly on geometry + typography + search,
+//!   NEVER on `anno_rev`. Adding/editing annotations or typing notes paints live vector overlays
+//!   (seamless highlight rects & understated dashed underlines) with zero re-layout or blank flash.
+//! - **Exact `FlowSpan` Binding**: Every Reading Mode annotation binds to `(start_block, start_char,
+//!   end_block, end_char)` — zero bleed into neighboring paragraphs, zero selection/highlight mismatch.
+//! - **Calm Editorial Marginalia**: Right-hand notes share the book paper surface, align vertically
+//!   with their passages, support bidirectional hover correspondence, and reveal controls ONLY on hover.
+//! - **No Red Dots, Dashed Underlines for Notes**: General note annotations render as clean dashed
+//!   underlines; explicit color highlights render as smooth seam-free rounded rects behind text.
+//! - **Custom Fonts, Column Width, Footnote Previews & Local `.md` Navigation**.
+
+use super::*;
+use crate::annotations::FlowSpan;
+use crate::flow_doc::{FlowBlock, FlowDocument, FlowLinkTarget, FlowRun};
+use crate::formats::{decode_raster_image, prepare_page_image_for_canvas, DocumentKind};
+use crate::settings::{ReadingLayout, ReadingNoteDisplay};
+use crate::theme::{available_reading_fonts, reading_font_named};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Exact character position inside `FlowDocument::blocks[block_idx]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct FlowTextPos {
+    pub block_idx: usize,
+    pub char_idx: usize,
+}
+
+/// Active native character-level text selection in Reading Mode (supports multi-paragraph & cross-column).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ReadingSelection {
+    pub anchor: FlowTextPos,
+    pub head: FlowTextPos,
+    pub dragging: bool,
+    pub toolbar_anchor: Option<Pos2>,
+}
+
+impl ReadingSelection {
+    pub(super) fn ordered(&self) -> (FlowTextPos, FlowTextPos) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.anchor == self.head
+    }
+}
+
+/// Live matched annotation range inside a single `FlowBlock` (computed dynamically without re-paginating).
+#[derive(Clone, Copy, Debug)]
+struct LiveAnnoSpan {
+    anno_id: u64,
+    color: AnnoColor,
+    char_start: usize,
+    char_end: usize,
+    is_highlight: bool,
+    is_dashed_note: bool,
+    is_underline: bool,
+    is_strike: bool,
+}
+
+/// Visible text slice geometry recorded during layout for unified hit-testing, annotation overlays & selection.
+#[derive(Clone)]
+struct RenderedTextSlice {
+    block_idx: usize,
+    galley: Arc<egui::Galley>,
+    galley_origin: Pos2,
+    clip_rect: Rect,
+    row_start: usize,
+    row_end: usize,
+    annos: Vec<LiveAnnoSpan>,
+    has_link: bool,
+}
+
+/// Pagination cache key — intentionally EXCLUDES `anno_rev` so editing notes/highlights NEVER flashes!
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BookLayoutKey {
+    flow_rev: u64,
+    col_w_px: i32,
+    col_h_px: i32,
+    font_size_tenth: i32,
+    line_height_pct: i32,
+    para_spacing_pct: i32,
+    first_line_indent: bool,
+    font_family_hash: u64,
+    search_hash: u64,
+    tone: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextSliceKind {
+    Heading,
+    Paragraph,
+    Quote,
+    ListItem,
+}
+
+#[derive(Clone)]
+enum BookSlice {
+    TextRows {
+        block_idx: usize,
+        kind: TextSliceKind,
+        galley: Arc<egui::Galley>,
+        row_start: usize,
+        row_end: usize,
+        y_offset: f32,
+        height: f32,
+        top_space: f32,
+        indent: f32,
+        prefix: Option<String>,
+    },
+    Atomic {
+        block_idx: usize,
+        height: f32,
+    },
+}
+
+impl BookSlice {
+    fn block_idx(&self) -> usize {
+        match self {
+            Self::TextRows { block_idx, .. } | Self::Atomic { block_idx, .. } => *block_idx,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct BookColumn {
+    slices: Vec<BookSlice>,
+    first_page: usize,
+    last_page: usize,
+    first_y_norm: f32,
+    first_block: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct CachedBookLayout {
+    key: BookLayoutKey,
+    columns: Vec<BookColumn>,
+}
+
+/// Resolved Reading Mode palette derived strictly from `PaperTone` (serene, book-paper contrast).
+#[derive(Clone, Copy)]
+struct ReadingColors {
+    paper_bg: Color32,
+    spine_line: Color32,
+    spine_shadow: Color32,
+    ink_primary: Color32,
+    ink_secondary: Color32,
+    ink_muted: Color32,
+    code_bg: Color32,
+    quote_bar: Color32,
+    table_header_bg: Color32,
+    divider: Color32,
+    search_hl: Color32,
+    dark_paper: bool,
+}
+
+impl ReadingColors {
+    fn for_tone(tone: PaperTone, pal: &ThemePalette) -> Self {
+        match tone {
+            PaperTone::PureWhite => Self {
+                paper_bg: Color32::from_rgb(252, 252, 250),
+                spine_line: Color32::from_black_alpha(18),
+                spine_shadow: Color32::from_black_alpha(10),
+                ink_primary: Color32::from_rgb(26, 26, 28),
+                ink_secondary: Color32::from_rgb(82, 82, 88),
+                ink_muted: Color32::from_rgb(138, 138, 144),
+                code_bg: Color32::from_rgb(243, 243, 244),
+                quote_bar: Color32::from_rgb(196, 198, 204),
+                table_header_bg: Color32::from_rgb(244, 244, 246),
+                divider: Color32::from_black_alpha(18),
+                search_hl: Color32::from_rgba_unmultiplied(255, 214, 64, 115),
+                dark_paper: false,
+            },
+            PaperTone::WarmPaper => Self {
+                paper_bg: Color32::from_rgb(248, 243, 231),
+                spine_line: Color32::from_rgba_unmultiplied(110, 88, 56, 26),
+                spine_shadow: Color32::from_rgba_unmultiplied(92, 72, 42, 12),
+                ink_primary: Color32::from_rgb(44, 35, 24),
+                ink_secondary: Color32::from_rgb(102, 86, 66),
+                ink_muted: Color32::from_rgb(148, 132, 110),
+                code_bg: Color32::from_rgb(239, 231, 214),
+                quote_bar: Color32::from_rgb(194, 178, 152),
+                table_header_bg: Color32::from_rgb(240, 233, 218),
+                divider: Color32::from_rgba_unmultiplied(92, 74, 48, 24),
+                search_hl: Color32::from_rgba_unmultiplied(245, 198, 56, 120),
+                dark_paper: false,
+            },
+            PaperTone::SoftGray => Self {
+                paper_bg: Color32::from_rgb(236, 238, 240),
+                spine_line: Color32::from_black_alpha(20),
+                spine_shadow: Color32::from_black_alpha(10),
+                ink_primary: Color32::from_rgb(30, 32, 35),
+                ink_secondary: Color32::from_rgb(84, 88, 94),
+                ink_muted: Color32::from_rgb(128, 132, 138),
+                code_bg: Color32::from_rgb(226, 228, 231),
+                quote_bar: Color32::from_rgb(176, 180, 186),
+                table_header_bg: Color32::from_rgb(228, 230, 233),
+                divider: Color32::from_black_alpha(20),
+                search_hl: Color32::from_rgba_unmultiplied(255, 214, 64, 110),
+                dark_paper: false,
+            },
+            PaperTone::NightInvert => Self {
+                paper_bg: Color32::from_rgb(24, 25, 28),
+                spine_line: Color32::from_white_alpha(18),
+                spine_shadow: Color32::from_black_alpha(38),
+                ink_primary: Color32::from_rgb(218, 220, 225),
+                ink_secondary: Color32::from_rgb(154, 158, 166),
+                ink_muted: Color32::from_rgb(108, 112, 120),
+                code_bg: Color32::from_rgb(34, 36, 41),
+                quote_bar: Color32::from_rgb(76, 80, 88),
+                table_header_bg: Color32::from_rgb(32, 34, 39),
+                divider: Color32::from_white_alpha(15),
+                search_hl: with_alpha_factor(pal.brand_accent, 0.44),
+                dark_paper: true,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReadingMarkupStyle {
+    Highlight,
+    Underline,
+    DashedNote,
+    Strikeout,
+}
+
+struct SelectionMarkupAction {
+    page: usize,
+    text: String,
+    anchor_rect: NormRect,
+    glyph_range: Option<(usize, usize)>,
+    flow_span: FlowSpan,
+    color: AnnoColor,
+    style: ReadingMarkupStyle,
+    open_note_editor: bool,
+    anchor_pos: Pos2,
+}
+
+impl DocTab {
+    /// Rebuild `self.flow_doc` for a PDF tab from whichever pages have been reflowed so far.
+    pub(super) fn rebuild_pdf_flow_doc_if_dirty(&mut self) {
+        if !self.pdf_flow_dirty {
+            return;
+        }
+        let Some(meta) = self.meta.as_ref() else {
+            return;
+        };
+        if meta.kind != DocumentKind::Pdf {
+            self.pdf_flow_dirty = false;
+            return;
+        }
+        let page_count = meta.page_sizes.len().max(1);
+        let mut blocks = Vec::new();
+        for pg in 0..page_count {
+            if let Some(page_blocks) = self.pdf_reflow_pages.get(&pg) {
+                blocks.extend(page_blocks.iter().cloned());
+            } else {
+                blocks.push(FlowBlock::PageMarker { page: pg });
+            }
+        }
+        let mut doc = FlowDocument {
+            title: meta.title.clone().or_else(|| Some(meta.display_name.clone())),
+            author: meta.author.clone(),
+            blocks,
+            images: HashMap::new(),
+            footnotes: HashMap::new(),
+            outlines: meta.outlines.clone(),
+            page_count,
+            page_to_block: Vec::new(),
+        };
+        doc.rebuild_page_index();
+        self.flow_doc = Some(doc);
+        self.flow_doc_rev = self.flow_doc_rev.wrapping_add(1);
+        self.reading_layout_cache = None;
+        self.pdf_flow_dirty = false;
+    }
+
+    pub(super) fn invalidate_flow_slices(&mut self) {
+        self.flow_textures.retain(|k, _| !k.starts_with("pdfslice:"));
+        self.flow_slice_requested.clear();
+    }
+}
+
+impl TocoReaderApp {
+    /// Effective paper tone for the active tab (supports separate book tone or per-document override).
+    pub(super) fn effective_paper_tone_for_tab(&self, tab: &DocTab) -> PaperTone {
+        if let Some(t) = tab.paper_tone_override {
+            return t;
+        }
+        if tab
+            .meta
+            .as_ref()
+            .is_some_and(|m| m.kind.is_flow_native())
+            && let Some(bt) = self.settings.book_paper_tone
+        {
+            return bt;
+        }
+        self.settings.paper_tone
+    }
+
+    /// Extract currently selected plain text in Reading Mode (used by `Ctrl+C` and selection toolbar).
+    pub(super) fn reading_selected_text(&self) -> Option<String> {
+        let sel = self.reading_selection.as_ref()?;
+        if sel.is_empty() {
+            return None;
+        }
+        let flow = self.current_tab()?.flow_doc.as_ref()?;
+        let (lo, hi) = sel.ordered();
+        let text = extract_selection_text(flow, lo, hi);
+        (!text.trim().is_empty()).then_some(text)
+    }
+
+    /// Toggle Reading Mode cleanly for the active document (PDF toggles with exact lossless
+    /// round-trip position sync; EPUB/MD/TXT are natively always in Reading Mode).
+    pub(super) fn toggle_reading_mode(&mut self) {
+        let Some((entering, doc_id, page_count)) = self.current_tab().and_then(|tab| {
+            let meta = tab.meta.as_ref()?;
+            if !meta.kind.supports_reading_mode() || meta.kind.is_flow_native() {
+                return None;
+            }
+            Some((!tab.reading_mode, tab.doc_id, meta.page_sizes.len()))
+        }) else {
+            return;
+        };
+        self.reading_selection = None;
+        self.reading_drag_origin = None;
+        self.reading_inspect_anno = None;
+        self.reading_hovered_anno = None;
+        self.reading_footnote_preview = None;
+        self.immersive_engaged = false;
+        self.immersive_peek = false;
+        let mut to_reflow = Vec::new();
+        if let Some(tab) = self.current_tab_mut() {
+            if entering {
+                let anchor_y = tab.current_view_top_y_norm();
+                let cur_pg = tab.current_page.min(page_count.saturating_sub(1));
+                tab.reading_mode = true;
+                tab.pending_flow_sync = Some((cur_pg, anchor_y));
+                tab.pdf_flow_dirty = true;
+                tab.reading_layout_cache = None;
+                tab.selection = None;
+                let start = cur_pg.saturating_sub(2);
+                let end = (cur_pg + 5).min(page_count.saturating_sub(1));
+                if tab.pdf_reflow_requested.insert(cur_pg) {
+                    to_reflow.push(cur_pg);
+                }
+                for pg in start..=end {
+                    if tab.pdf_reflow_requested.insert(pg) {
+                        to_reflow.push(pg);
+                    }
+                }
+            } else {
+                let (pg, y_norm) = tab.last_flow_anchor;
+                tab.reading_mode = false;
+                tab.jump_to_target(pg.min(page_count.saturating_sub(1)), y_norm);
+            }
+        }
+        for pg in to_reflow {
+            self.engine.send(EngineCommand::ReflowPdfPage { doc_id, page: pg });
+        }
+        self.toolbar_dropdown = None;
+    }
+
+    /// Engage auto-immersive top-chrome hiding smoothly if enabled and no sidebars/modals block it.
+    pub(super) fn maybe_engage_auto_immersive(&mut self, ctx: &egui::Context) {
+        if !self.settings.auto_immersive
+            || self.immersive_engaged
+            || self.sidebar_open
+            || self.doc_nav_panel.is_some()
+            || self.toolbar_dropdown.is_some()
+            || self.doc_find_open
+            || self.global_search_open
+            || self.has_blocking_overlay()
+            || self.is_immersive_fullscreen(ctx)
+        {
+            return;
+        }
+        let pointer_in_top = ctx
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|p| p.y <= TITLEBAR_HEIGHT + TOOLBAR_HEIGHT + 16.0);
+        if !pointer_in_top {
+            self.immersive_engaged = true;
+            self.immersive_peek = false;
+            let _ = ctx.animate_bool_with_time(Id::new("auto_immersive_chrome_t"), true, 0.0);
+            ctx.request_repaint();
+        }
+    }
+
+    /// Render the unified Editorial Reading Mode inside `CentralPanel`.
+    pub(super) fn show_reading_mode(&mut self, ui: &mut Ui, pal: &ThemePalette) {
+        let ctx = ui.ctx().clone();
+        let tone = self.effective_paper_tone_for_tab(&self.tabs[self.active_tab]);
+        let rc = ReadingColors::for_tone(tone, pal);
+        let typo = self.settings.reading_typography.clone();
+        let lang = self.lang();
+        let is_en = lang == ResolvedLang::EnUs;
+        let ppp = ctx.pixels_per_point();
+        let now_t = ctx.input(|i| i.time);
+
+        let Some(tab_meta_kind) = self.current_tab().and_then(|t| t.meta.as_ref().map(|m| m.kind))
+        else {
+            return;
+        };
+        let is_pdf = tab_meta_kind == DocumentKind::Pdf;
+        let doc_id = self.tabs[self.active_tab].doc_id;
+
+        if is_pdf {
+            self.tabs[self.active_tab].rebuild_pdf_flow_doc_if_dirty();
+        }
+
+        {
+            let tab = &mut self.tabs[self.active_tab];
+            if let Some((pg, yn)) = tab.pending_scroll_target.take() {
+                tab.pending_flow_sync = Some((pg, yn));
+                tab.pending_scroll_to_page = None;
+            } else if let Some(pg) = tab.pending_scroll_to_page.take() {
+                tab.pending_flow_sync = Some((pg, 0.0));
+            }
+        }
+
+        let Some(flow) = self.tabs[self.active_tab].flow_doc.clone() else {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE.fill(rc.paper_bg))
+                .show(ui, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        if is_en { "Preparing book…" } else { "正在排版阅读视图…" },
+                        body(),
+                        rc.ink_muted,
+                    );
+                });
+            return;
+        };
+
+        let search_q = self.tabs[self.active_tab].search_query.trim().to_lowercase();
+        let annos_snapshot = self.tabs[self.active_tab].annotations.items.clone();
+        let flow_rev = self.tabs[self.active_tab].flow_doc_rev;
+        let pending_sync = self.tabs[self.active_tab].pending_flow_sync;
+        let target_block_idx = pending_sync.and_then(|(pg, yn)| {
+            if is_pdf && !self.tabs[self.active_tab].pdf_reflow_pages.contains_key(&pg) {
+                None
+            } else {
+                flow.block_for_page_y(pg, yn)
+            }
+        });
+        let clear_sync = target_block_idx.is_some();
+
+        let mut req_reflow_pages: Vec<usize> = Vec::new();
+        let mut req_slices: Vec<(String, usize, NormRect, u16)> = Vec::new();
+        let mut decode_flow_images: Vec<String> = Vec::new();
+        let mut jump_to_original: Option<(usize, f32)> = None;
+        let mut jump_to_block: Option<usize> = None;
+        let mut jump_to_page: Option<(usize, f32)> = None;
+        let mut open_uri: Option<String> = None;
+        let mut open_local_file: Option<PathBuf> = None;
+        let mut open_footnote: Option<(String, Pos2)> = None;
+        let mut trigger_immersive = false;
+        let mut visible_pages_range: (usize, usize) = (
+            self.tabs[self.active_tab].current_page,
+            self.tabs[self.active_tab].current_page,
+        );
+        let mut first_visible_anchor: Option<(usize, f32)> = None;
+        let mut rendered_slices: Vec<RenderedTextSlice> = Vec::new();
+        // Map `anno_id -> vertical screen Y` so right-margin notes align 1:1 with their passage!
+        let mut anno_screen_y: HashMap<u64, f32> = HashMap::new();
+        // Inline footnotes visible on the current page/spread: `(key, body, screen_y)`
+        let mut visible_footnotes: Vec<(String, String, f32)> = Vec::new();
+        let hovered_anno_id = self.reading_hovered_anno;
+
+        // Right-margin mode reserves a clean fixed lane in Two-Column mode (zero layout jump across pages!),
+        // while Single-Column mode floats notes directly inside its natural right paper margin!
+        let want_margin = typo.note_display == ReadingNoteDisplay::RightMargin;
+        let margin_target_w = 244.0f32;
+
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(rc.paper_bg).inner_margin(Margin::ZERO))
+            .show(ui, |ui| {
+                let full_rect = ui.available_rect_before_wrap();
+                if (full_rect.size() - self.last_viewport_size).length() > 1.0 {
+                    self.last_viewport_size = full_rect.size();
+                }
+
+                let use_two_col = match typo.layout {
+                    ReadingLayout::TwoColumn => full_rect.width() >= 680.0,
+                    ReadingLayout::Auto => full_rect.width() >= 960.0,
+                    ReadingLayout::Single => false,
+                };
+
+                // In Two-Column + RightMargin, reserve a steady right lane (so pages with/without notes
+                // NEVER shift column width!). In Single-Column, keep `book_rect = full_rect` and place
+                // notes directly in the generous right paper margin next to each paragraph!
+                let two_col_margin_w = if use_two_col && want_margin && full_rect.width() >= 920.0 {
+                    margin_target_w
+                } else {
+                    0.0
+                };
+                let book_rect = Rect::from_min_max(
+                    full_rect.min,
+                    Pos2::new(full_rect.right() - two_col_margin_w, full_rect.bottom()),
+                );
+                let mut single_col_right_edge = book_rect.right();
+
+                if is_pdf
+                    && let Some((pg, _)) = pending_sync
+                    && self.tabs[self.active_tab].pdf_reflow_requested.insert(pg)
+                {
+                    req_reflow_pages.push(pg);
+                }
+
+                if use_two_col {
+                    // =============================================================
+                    // TWO-COLUMN PAGINATED BOOK SPREAD
+                    // =============================================================
+                    let margin_scale = typo.page_margin.clamp(0.6, 1.45);
+                    let outer_x = (book_rect.width() * 0.064 * margin_scale).clamp(28.0, 132.0);
+                    let spine_gap = (64.0 * margin_scale.clamp(0.85, 1.2)).round();
+                    let col_cap = (typo.column_width * 0.78).clamp(400.0, 680.0);
+                    let col_w = ((book_rect.width() - outer_x * 2.0 - spine_gap) * 0.5)
+                        .clamp(240.0, col_cap);
+                    let spread_total_w = col_w * 2.0 + spine_gap;
+                    let spread_left = (book_rect.center().x - spread_total_w * 0.5).round();
+                    let top_pad = (20.0 * margin_scale.clamp(0.8, 1.25)).round();
+                    let header_h = 32.0;
+                    let footer_h = 44.0;
+                    let bot_pad = 14.0;
+                    let col_top = book_rect.top() + top_pad + header_h;
+                    let col_h = (book_rect.height() - top_pad - header_h - footer_h - bot_pad)
+                        .max(180.0);
+
+                    let layout_key = BookLayoutKey {
+                        flow_rev,
+                        col_w_px: col_w.round() as i32,
+                        col_h_px: col_h.round() as i32,
+                        font_size_tenth: (typo.font_size * 10.0).round() as i32,
+                        line_height_pct: (typo.line_height * 100.0).round() as i32,
+                        para_spacing_pct: (typo.paragraph_spacing * 100.0).round() as i32,
+                        first_line_indent: typo.first_line_indent,
+                        font_family_hash: hash_str(typo.resolved_font_family()),
+                        search_hash: hash_str(&search_q),
+                        tone: tone as u8,
+                    };
+
+                    let needs_rebuild = self.tabs[self.active_tab]
+                        .reading_layout_cache
+                        .as_ref()
+                        .is_none_or(|c| c.key != layout_key);
+
+                    if needs_rebuild {
+                        let prev_block = self.tabs[self.active_tab]
+                            .reading_layout_cache
+                            .as_ref()
+                            .and_then(|c| {
+                                let col_i = self.tabs[self.active_tab].reading_spread_idx * 2;
+                                c.columns.get(col_i).map(|col| col.first_block)
+                            });
+                        let columns = paginate_flow_document(
+                            &ctx,
+                            &flow,
+                            col_w,
+                            col_h,
+                            &typo,
+                            &rc,
+                            pal.accent_ink,
+                            &search_q,
+                        );
+                        let new_spread_count = columns.len().div_ceil(2).max(1);
+                        let tab = &mut self.tabs[self.active_tab];
+                        if let Some(pb) = prev_block
+                            && target_block_idx.is_none()
+                        {
+                            let col_pos = columns
+                                .iter()
+                                .position(|c| c.slices.iter().any(|s| s.block_idx() >= pb))
+                                .unwrap_or(0);
+                            tab.reading_spread_idx = (col_pos / 2).min(new_spread_count - 1);
+                        } else {
+                            tab.reading_spread_idx =
+                                tab.reading_spread_idx.min(new_spread_count - 1);
+                        }
+                        tab.reading_layout_cache = Some(CachedBookLayout {
+                            key: layout_key,
+                            columns,
+                        });
+                    }
+
+                    if let Some(t_bi) = target_block_idx
+                        && let Some(cache) = &self.tabs[self.active_tab].reading_layout_cache
+                    {
+                        let col_pos = cache
+                            .columns
+                            .iter()
+                            .position(|c| c.slices.iter().any(|s| s.block_idx() >= t_bi))
+                            .unwrap_or(0);
+                        let max_sp = cache.columns.len().div_ceil(2).saturating_sub(1);
+                        self.tabs[self.active_tab].reading_spread_idx = (col_pos / 2).min(max_sp);
+                    }
+
+                    let total_cols = self.tabs[self.active_tab]
+                        .reading_layout_cache
+                        .as_ref()
+                        .map_or(1, |c| c.columns.len().max(1));
+                    let total_spreads = total_cols.div_ceil(2).max(1);
+                    let cur_spread = self.tabs[self.active_tab]
+                        .reading_spread_idx
+                        .min(total_spreads - 1);
+
+                    let mut turn_delta: isize = 0;
+                    let typing = ctx.egui_wants_keyboard_input();
+                    let is_dragging_sel = self
+                        .reading_selection
+                        .as_ref()
+                        .is_some_and(|s| s.dragging);
+                    let overlay_blocking = self.has_blocking_overlay()
+                        || self.toolbar_dropdown.is_some()
+                        || self.reading_inspect_anno.is_some()
+                        || self.reading_footnote_preview.is_some()
+                        || is_dragging_sel;
+                    if !typing && !overlay_blocking {
+                        ctx.input(|i| {
+                            if i.key_pressed(Key::ArrowRight)
+                                || i.key_pressed(Key::PageDown)
+                                || (i.key_pressed(Key::Space) && !i.modifiers.shift)
+                            {
+                                turn_delta = 1;
+                            } else if i.key_pressed(Key::ArrowLeft)
+                                || i.key_pressed(Key::PageUp)
+                                || (i.key_pressed(Key::Space) && i.modifiers.shift)
+                            {
+                                turn_delta = -1;
+                            }
+                        });
+                        let hover_in_book = ctx
+                            .input(|i| i.pointer.hover_pos())
+                            .is_some_and(|p| book_rect.contains(p));
+                        if hover_in_book && turn_delta == 0 {
+                            let wheel_y = ctx.input(|i| {
+                                if i.modifiers.ctrl || i.modifiers.command {
+                                    0.0
+                                } else {
+                                    i.smooth_scroll_delta.y
+                                }
+                            });
+                            if wheel_y.abs() > 0.1 {
+                                let tab = &mut self.tabs[self.active_tab];
+                                tab.reading_wheel_accum += wheel_y;
+                                if tab.reading_wheel_accum <= -42.0 {
+                                    turn_delta = 1;
+                                    tab.reading_wheel_accum = 0.0;
+                                } else if tab.reading_wheel_accum >= 42.0 {
+                                    turn_delta = -1;
+                                    tab.reading_wheel_accum = 0.0;
+                                }
+                            } else {
+                                self.tabs[self.active_tab].reading_wheel_accum *= 0.82;
+                            }
+                        }
+                    }
+
+                    let left_edge_r = Rect::from_min_max(
+                        Pos2::new(book_rect.left(), col_top),
+                        Pos2::new((spread_left - 8.0).max(book_rect.left() + 36.0), col_top + col_h),
+                    );
+                    let right_edge_r = Rect::from_min_max(
+                        Pos2::new(
+                            (spread_left + spread_total_w + 8.0).min(book_rect.right() - 36.0),
+                            col_top,
+                        ),
+                        Pos2::new(book_rect.right(), col_top + col_h),
+                    );
+                    if cur_spread > 0 && !is_dragging_sel {
+                        let lresp = ui.interact(
+                            left_edge_r,
+                            Id::new(("rm_turn_prev", doc_id)),
+                            Sense::click(),
+                        );
+                        let lhov = ctx.animate_bool_with_time(
+                            Id::new("rm_turn_prev_hov"),
+                            lresp.hovered(),
+                            motion_duration(&ctx, 0.14),
+                        );
+                        if lhov > 0.02 {
+                            let btn_c = Pos2::new(left_edge_r.center().x, col_top + col_h * 0.5);
+                            let br = Rect::from_center_size(btn_c, Vec2::splat(34.0));
+                            ui.painter().circle_filled(
+                                btn_c,
+                                17.0,
+                                with_alpha_factor(rc.divider, lhov * 1.4),
+                            );
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(br.center(), Vec2::splat(16.0)),
+                                Icon::Prev,
+                                with_alpha_factor(rc.ink_secondary, lhov * 0.9),
+                            );
+                        }
+                        if lresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            turn_delta = -1;
+                        }
+                    }
+                    if cur_spread + 1 < total_spreads && !is_dragging_sel {
+                        let rresp = ui.interact(
+                            right_edge_r,
+                            Id::new(("rm_turn_next", doc_id)),
+                            Sense::click(),
+                        );
+                        let rhov = ctx.animate_bool_with_time(
+                            Id::new("rm_turn_next_hov"),
+                            rresp.hovered(),
+                            motion_duration(&ctx, 0.14),
+                        );
+                        if rhov > 0.02 {
+                            let btn_c = Pos2::new(right_edge_r.center().x, col_top + col_h * 0.5);
+                            let br = Rect::from_center_size(btn_c, Vec2::splat(34.0));
+                            ui.painter().circle_filled(
+                                btn_c,
+                                17.0,
+                                with_alpha_factor(rc.divider, rhov * 1.4),
+                            );
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(br.center(), Vec2::splat(16.0)),
+                                Icon::Next,
+                                with_alpha_factor(rc.ink_secondary, rhov * 0.9),
+                            );
+                        }
+                        if rresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            turn_delta = 1;
+                        }
+                    }
+
+                    let mut active_spread = cur_spread;
+                    if turn_delta != 0 {
+                        let next = (cur_spread as isize + turn_delta)
+                            .clamp(0, (total_spreads - 1) as isize) as usize;
+                        if next != cur_spread {
+                            active_spread = next;
+                            let tab = &mut self.tabs[self.active_tab];
+                            tab.reading_spread_idx = next;
+                            tab.reading_spread_anim = (turn_delta as f32, now_t);
+                            self.reading_selection = None;
+                            self.reading_drag_origin = None;
+                            self.reading_inspect_anno = None;
+                            self.reading_footnote_preview = None;
+                            trigger_immersive = true;
+                            ctx.request_repaint();
+                        }
+                    }
+
+                    let (dir, anim_t0) = self.tabs[self.active_tab].reading_spread_anim;
+                    let turn_dur = motion_duration(&ctx, 0.16);
+                    let (slide_dx, spread_alpha) = if turn_dur > 0.0 && anim_t0 > 0.0 {
+                        let prog = ((now_t - anim_t0).max(0.0) as f32 / turn_dur).clamp(0.0, 1.0);
+                        if prog < 1.0 {
+                            ctx.request_repaint();
+                        }
+                        let e = ease_out_cubic(prog);
+                        (dir * (1.0 - e) * 18.0, 0.65 + 0.35 * e)
+                    } else {
+                        (0.0, 1.0)
+                    };
+
+                    let left_col_idx = active_spread * 2;
+                    let right_col_idx = left_col_idx + 1;
+                    let (left_col, right_col) = {
+                        let cache = self.tabs[self.active_tab]
+                            .reading_layout_cache
+                            .as_ref()
+                            .unwrap();
+                        (
+                            cache.columns.get(left_col_idx).cloned().unwrap_or_default(),
+                            cache.columns.get(right_col_idx).cloned(),
+                        )
+                    };
+
+                    let spread_first_pg = left_col.first_page;
+                    let spread_last_pg = right_col
+                        .as_ref()
+                        .map_or(left_col.last_page, |rc_col| rc_col.last_page);
+                    visible_pages_range = (spread_first_pg, spread_last_pg);
+                    first_visible_anchor = Some((left_col.first_page, left_col.first_y_norm));
+
+                    if is_pdf {
+                        let prefetch_end = (spread_last_pg + 4).min(flow.page_count.saturating_sub(1));
+                        for pg in spread_first_pg..=prefetch_end {
+                            if !self.tabs[self.active_tab].pdf_reflow_pages.contains_key(&pg)
+                                && self.tabs[self.active_tab].pdf_reflow_requested.insert(pg)
+                            {
+                                req_reflow_pages.push(pg);
+                            }
+                        }
+                    }
+
+                    // 1) Delicate center book-spine crease
+                    let spine_x = (spread_left + col_w + spine_gap * 0.5).round() + 0.5;
+                    let p = ui.painter();
+                    for step in 0..5 {
+                        let dist = step as f32 * 2.2;
+                        let a = (1.0 - step as f32 / 5.0) * 0.55;
+                        let col = with_alpha_factor(rc.spine_shadow, a);
+                        p.rect_filled(
+                            Rect::from_min_max(
+                                Pos2::new(spine_x - dist - 2.2, col_top - 4.0),
+                                Pos2::new(spine_x - dist, col_top + col_h + 4.0),
+                            ),
+                            CornerRadius::ZERO,
+                            col,
+                        );
+                        p.rect_filled(
+                            Rect::from_min_max(
+                                Pos2::new(spine_x + dist, col_top - 4.0),
+                                Pos2::new(spine_x + dist + 2.2, col_top + col_h + 4.0),
+                            ),
+                            CornerRadius::ZERO,
+                            col,
+                        );
+                    }
+                    p.line_segment(
+                        [
+                            Pos2::new(spine_x, col_top - 4.0),
+                            Pos2::new(spine_x, col_top + col_h + 4.0),
+                        ],
+                        Stroke::new(crate::theme::HAIRLINE_WIDTH, rc.spine_line),
+                    );
+
+                    // 2) Quiet Book Running Header
+                    let hdr_y = book_rect.top() + top_pad + header_h * 0.36;
+                    let book_title = flow
+                        .title
+                        .as_deref()
+                        .unwrap_or_else(|| self.tabs[self.active_tab].display_name());
+                    let title_clipped =
+                        truncate_to_width(p, book_title, &caption(), col_w * 0.85);
+                    p.text(
+                        Pos2::new(spread_left, hdr_y),
+                        Align2::LEFT_CENTER,
+                        title_clipped,
+                        caption(),
+                        with_alpha_factor(rc.ink_muted, 0.72),
+                    );
+                    let chap_lbl = find_chapter_title_for_page(&flow, spread_first_pg)
+                        .unwrap_or_else(|| {
+                            if is_en {
+                                format!("Page {}", spread_first_pg + 1)
+                            } else {
+                                format!("第 {} 页", spread_first_pg + 1)
+                            }
+                        });
+                    let chap_clipped =
+                        truncate_to_width(p, &chap_lbl, &caption(), col_w * 0.82);
+                    let right_edge_x = spread_left + spread_total_w;
+                    let is_bookmarked = self.tabs[self.active_tab]
+                        .annotations
+                        .has_bookmark_on_page(spread_first_pg);
+                    let bm_offset = if is_bookmarked { 20.0 } else { 0.0 };
+                    p.text(
+                        Pos2::new(right_edge_x - bm_offset, hdr_y),
+                        Align2::RIGHT_CENTER,
+                        chap_clipped,
+                        caption(),
+                        with_alpha_factor(rc.ink_muted, 0.72),
+                    );
+                    if is_bookmarked {
+                        paint_icon_solid(
+                            p,
+                            Rect::from_center_size(
+                                Pos2::new(right_edge_x - 7.0, hdr_y),
+                                Vec2::splat(13.0),
+                            ),
+                            Icon::Bookmark,
+                            pal.accent_ink,
+                        );
+                    }
+
+                    // 3) Render Left Column & Right Column inside the spread
+                    let left_col_r = Rect::from_min_size(
+                        Pos2::new(spread_left + slide_dx, col_top),
+                        Vec2::new(col_w, col_h),
+                    );
+                    let right_col_r = Rect::from_min_size(
+                        Pos2::new(spread_left + col_w + spine_gap + slide_dx, col_top),
+                        Vec2::new(col_w, col_h),
+                    );
+
+                    for (col_slot, (col_data, col_rect)) in [
+                        (Some(&left_col), left_col_r),
+                        (right_col.as_ref(), right_col_r),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let Some(col_data) = col_data else { continue };
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .id_salt(("rm_col", doc_id, active_spread, col_slot))
+                                .max_rect(col_rect)
+                                .layout(Layout::top_down(Align::Min)),
+                            |ui| {
+                                ui.set_clip_rect(col_rect.expand2(Vec2::new(14.0, 4.0)));
+                                ui.multiply_opacity(spread_alpha);
+                                self.render_book_column(
+                                    ui,
+                                    pal,
+                                    &rc,
+                                    &typo,
+                                    &flow,
+                                    &annos_snapshot,
+                                    col_data,
+                                    col_rect,
+                                    is_pdf,
+                                    is_en,
+                                    ppp,
+                                    &search_q,
+                                    hovered_anno_id,
+                                    &mut rendered_slices,
+                                    &mut anno_screen_y,
+                                    &mut req_slices,
+                                    &mut decode_flow_images,
+                                    &mut jump_to_original,
+                                );
+                            },
+                        );
+                    }
+
+                    // 4) Whisper-Quiet Bottom Folio + Hover-Revealed Interactive Progress Scrubber
+                    let foot_y = book_rect.bottom() - bot_pad - footer_h * 0.36;
+                    let progress = ((active_spread + 1) as f32 / total_spreads as f32).clamp(0.0, 1.0);
+                    let foot_zone = Rect::from_min_max(
+                        Pos2::new(spread_left, book_rect.bottom() - bot_pad - footer_h),
+                        Pos2::new(spread_left + spread_total_w, book_rect.bottom()),
+                    );
+                    let scrub_bar_y = book_rect.bottom() - bot_pad - footer_h + 12.0;
+                    let scrub_hit = Rect::from_min_max(
+                        Pos2::new(spread_left, scrub_bar_y - 9.0),
+                        Pos2::new(spread_left + spread_total_w, scrub_bar_y + 9.0),
+                    );
+                    let scrub_resp = ui.interact(
+                        scrub_hit,
+                        Id::new(("rm_progress_scrub", doc_id)),
+                        Sense::click_and_drag(),
+                    );
+                    let hover_footer = scrub_resp.hovered()
+                        || scrub_resp.dragged()
+                        || ui
+                            .ctx()
+                            .input(|i| i.pointer.hover_pos())
+                            .is_some_and(|p| foot_zone.contains(p));
+                    let scrub_t = ctx.animate_bool_with_time(
+                        Id::new("rm_scrub_reveal_t"),
+                        hover_footer && total_spreads > 1,
+                        motion_duration(&ctx, 0.14),
+                    );
+                    if scrub_t > 0.02 {
+                        let track_h = 2.5;
+                        let prog_track = Rect::from_min_size(
+                            Pos2::new(spread_left, scrub_bar_y - track_h * 0.5),
+                            Vec2::new(spread_total_w, track_h),
+                        );
+                        ui.painter().rect_filled(
+                            prog_track,
+                            1.5,
+                            with_alpha_factor(rc.divider, 1.1 * scrub_t),
+                        );
+                        let fill_w = (spread_total_w * progress).clamp(2.0, spread_total_w);
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(prog_track.min, Vec2::new(fill_w, track_h)),
+                            1.5,
+                            with_alpha_factor(rc.ink_secondary, 0.65 * scrub_t),
+                        );
+                        let thumb_c = Pos2::new(spread_left + fill_w, scrub_bar_y);
+                        ui.painter().circle_filled(
+                            thumb_c,
+                            if scrub_resp.dragged() { 5.2 } else { 4.2 },
+                            with_alpha_factor(rc.ink_primary, 0.85 * scrub_t),
+                        );
+                        if (scrub_resp.clicked() || scrub_resp.dragged())
+                            && let Some(ptr) = scrub_resp.interact_pointer_pos()
+                        {
+                            let frac = ((ptr.x - spread_left) / spread_total_w.max(1.0)).clamp(0.0, 1.0);
+                            let target_sp = ((frac * (total_spreads - 1) as f32).round() as usize)
+                                .min(total_spreads - 1);
+                            if target_sp != active_spread {
+                                let tab = &mut self.tabs[self.active_tab];
+                                tab.reading_spread_idx = target_sp;
+                                tab.reading_spread_anim = (0.0, 0.0);
+                                self.reading_selection = None;
+                                self.reading_inspect_anno = None;
+                                self.reading_footnote_preview = None;
+                                ctx.request_repaint();
+                            }
+                        }
+                        let _ = scrub_resp.on_hover_cursor(CursorIcon::PointingHand);
+                    }
+
+                    let left_p = left_col_idx + 1;
+                    let right_p = (right_col_idx + 1).min(total_cols);
+                    let folio = if right_col.is_some() && right_p > left_p {
+                        format!(
+                            "{left_p}–{right_p} / {total_cols}  ·  {}%",
+                            (progress * 100.0).round() as i32
+                        )
+                    } else {
+                        format!(
+                            "{left_p} / {total_cols}  ·  {}%",
+                            (progress * 100.0).round() as i32
+                        )
+                    };
+                    ui.painter().text(
+                        Pos2::new(book_rect.center().x, foot_y),
+                        Align2::CENTER_CENTER,
+                        folio,
+                        tabular_caption(),
+                        with_alpha_factor(rc.ink_muted, if hover_footer { 0.92 } else { 0.62 }),
+                    );
+
+                    if is_pdf {
+                        let pdf_lbl = if is_en {
+                            format!("Original P.{}", spread_first_pg + 1)
+                        } else {
+                            format!("原版 P.{}", spread_first_pg + 1)
+                        };
+                        let tw = ui
+                            .painter()
+                            .layout_no_wrap(pdf_lbl.clone(), tabular_caption(), rc.ink_muted)
+                            .size()
+                            .x;
+                        let pr = Rect::from_min_size(
+                            Pos2::new(right_edge_x - tw - 12.0, foot_y - 11.0),
+                            Vec2::new(tw + 12.0, 22.0),
+                        );
+                        let presp = ui
+                            .interact(pr, Id::new(("rm_orig_jump", doc_id)), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        if presp.hovered() {
+                            ui.painter().rect_filled(pr, MICRO_RADIUS, rc.divider);
+                        }
+                        ui.painter().text(
+                            pr.center(),
+                            Align2::CENTER_CENTER,
+                            pdf_lbl,
+                            tabular_caption(),
+                            if presp.hovered() {
+                                pal.accent_ink
+                            } else {
+                                with_alpha_factor(rc.ink_muted, 0.82)
+                            },
+                        );
+                        if presp.clicked() {
+                            jump_to_original = Some((spread_first_pg, left_col.first_y_norm));
+                        }
+                    }
+                } else {
+                    // =============================================================
+                    // SINGLE-COLUMN CONTINUOUS BOOK FLOW (Full-Bleed Paper)
+                    // =============================================================
+                    let min_side = (36.0 * typo.page_margin.clamp(0.6, 1.45)).round();
+                    let col_w = typo
+                        .column_width
+                        .clamp(440.0, (book_rect.width() - min_side * 2.0).max(280.0));
+                    // When RightMargin is active on a moderate window, gently offset the column slightly
+                    // left so there is room for per-paragraph right-margin notes without layout jitter!
+                    let natural_pad = ((book_rect.width() - col_w) * 0.5).max(min_side);
+                    let side_pad = if want_margin
+                        && natural_pad < 228.0
+                        && book_rect.width() - col_w >= 260.0
+                    {
+                        ((book_rect.width() - col_w - 236.0) * 0.5).max(28.0)
+                    } else {
+                        natural_pad
+                    };
+                    single_col_right_edge = book_rect.left() + side_pad + col_w;
+
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt(("rm_single_host", doc_id))
+                            .max_rect(book_rect)
+                            .layout(Layout::top_down(Align::Min)),
+                        |ui| {
+                            let scroll_out = ScrollArea::vertical()
+                                .id_salt(("reading_mode_scroll", doc_id))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.add_space(30.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(side_pad);
+                                        ui.vertical(|ui| {
+                                            ui.set_width(col_w);
+                                            let para_gap_s = (typo.font_size
+                                                * 0.68
+                                                * typo.paragraph_spacing.clamp(0.6, 1.6))
+                                            .clamp(6.0, 32.0);
+                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, para_gap_s);
+
+                                            if !is_pdf
+                                                && let Some(ref title) = flow.title
+                                                && !title.trim().is_empty()
+                                            {
+                                                ui.label(
+                                                    RichText::new(title)
+                                                        .font(reading_font_named(
+                                                            (typo.font_size * 1.48).clamp(20.0, 38.0),
+                                                            typo.resolved_font_family(),
+                                                            true,
+                                                        ))
+                                                        .color(rc.ink_primary),
+                                                );
+                                                if let Some(ref author) = flow.author
+                                                    && !author.trim().is_empty()
+                                                {
+                                                    ui.label(
+                                                        RichText::new(author)
+                                                            .font(reading_font_named(
+                                                                (typo.font_size * 0.85).max(12.5),
+                                                                typo.resolved_font_family(),
+                                                                false,
+                                                            ))
+                                                            .color(rc.ink_muted),
+                                                    );
+                                                }
+                                                ui.add_space(6.0);
+                                                let (dr, _) = ui.allocate_exact_size(
+                                                    Vec2::new(col_w, 1.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().line_segment(
+                                                    [dr.left_center(), dr.right_center()],
+                                                    Stroke::new(
+                                                        crate::theme::HAIRLINE_WIDTH,
+                                                        rc.divider,
+                                                    ),
+                                                );
+                                                ui.add_space(10.0);
+                                            }
+
+                                            let clip_r = ui.clip_rect();
+                                            let prefetch_r = clip_r
+                                                .expand2(Vec2::new(0.0, clip_r.height() * 1.2));
+
+                                            for (bi, blk) in flow.blocks.iter().enumerate() {
+                                                let is_sync_target = target_block_idx == Some(bi);
+                                                let anchor = blk.anchor();
+
+                                                if is_pdf
+                                                    && matches!(blk, FlowBlock::PageMarker { .. })
+                                                    && !self.tabs[self.active_tab]
+                                                        .pdf_reflow_pages
+                                                        .contains_key(&anchor.page)
+                                                {
+                                                    let cur_top = ui.cursor().top();
+                                                    if cur_top >= prefetch_r.top() - 400.0
+                                                        && cur_top <= prefetch_r.bottom() + 400.0
+                                                        && self.tabs[self.active_tab]
+                                                            .pdf_reflow_requested
+                                                            .insert(anchor.page)
+                                                    {
+                                                        req_reflow_pages.push(anchor.page);
+                                                    }
+                                                }
+
+                                                let block_resp = self.render_single_col_block(
+                                                    ui,
+                                                    pal,
+                                                    &rc,
+                                                    &typo,
+                                                    &flow,
+                                                    &annos_snapshot,
+                                                    bi,
+                                                    blk,
+                                                    col_w,
+                                                    is_pdf,
+                                                    is_en,
+                                                    ppp,
+                                                    &search_q,
+                                                    clip_r,
+                                                    hovered_anno_id,
+                                                    &mut rendered_slices,
+                                                    &mut anno_screen_y,
+                                                    &mut req_slices,
+                                                    &mut decode_flow_images,
+                                                    &mut jump_to_original,
+                                                );
+
+                                                if is_sync_target {
+                                                    block_resp.scroll_to_me(Some(Align::TOP));
+                                                }
+
+                                                if block_resp.rect.bottom() >= clip_r.top() + 12.0
+                                                    && block_resp.rect.top() <= clip_r.bottom()
+                                                {
+                                                    if first_visible_anchor.is_none() {
+                                                        first_visible_anchor =
+                                                            Some((anchor.page, anchor.norm_rect.y0));
+                                                        visible_pages_range.0 = anchor.page;
+                                                    }
+                                                    visible_pages_range.1 = anchor.page;
+                                                }
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(56.0);
+                                });
+
+                            let sy = scroll_out.state.offset.y;
+                            let prev_sy = self.tabs[self.active_tab].reading_scroll_y;
+                            self.tabs[self.active_tab].reading_scroll_y = sy;
+                            let user_scrolled_down = ui.input(|i| {
+                                !i.modifiers.ctrl
+                                    && !i.modifiers.command
+                                    && i.smooth_scroll_delta.y < -4.0
+                                    && i.pointer.hover_pos().is_some_and(|p| book_rect.contains(p))
+                            });
+                            if user_scrolled_down && sy > prev_sy + 10.0 && sy > 48.0 {
+                                trigger_immersive = true;
+                            }
+                        },
+                    );
+                }
+
+                // =============================================================
+                // UNIFIED NATIVE CHARACTER-LEVEL TEXT SELECTION & INTERACTION
+                // =============================================================
+                self.handle_reading_text_selection(
+                    ui,
+                    pal,
+                    &flow,
+                    book_rect,
+                    &rendered_slices,
+                    &mut jump_to_block,
+                    &mut jump_to_page,
+                    &mut open_uri,
+                    &mut open_local_file,
+                    &mut open_footnote,
+                );
+
+                // Collect any inline footnotes referenced inside currently visible slices
+                // (so RightMargin mode displays both user notes AND text footnotes on the current page!)
+                if want_margin && !flow.footnotes.is_empty() {
+                    let mut seen_fn: HashSet<String> = HashSet::new();
+                    for sl in &rendered_slices {
+                        let Some(runs) = flow.blocks[sl.block_idx].runs() else {
+                            continue;
+                        };
+                        let mut c_cur = 0usize;
+                        for run in runs {
+                            let len = run.text.chars().count();
+                            if let Some(FlowLinkTarget::Footnote(ref key)) = run.link
+                                && seen_fn.insert(key.clone())
+                                && let Some(body) = flow.footnotes.get(key)
+                            {
+                                let r_pos = sl.galley.pos_from_cursor(egui::text::CCursor::new(c_cur));
+                                let sy = sl.galley_origin.y + r_pos.center().y;
+                                if sy >= full_rect.top() - 10.0 && sy <= full_rect.bottom() + 10.0 {
+                                    visible_footnotes.push((key.clone(), body.clone(), sy));
+                                }
+                            }
+                            c_cur += len;
+                        }
+                    }
+                }
+
+                // =============================================================
+                // MODE 2: QUIET PER-PAGE EDITORIAL MARGINALIA (Current Page ONLY!)
+                // - Zero display when the current page/spread has no notes or footnotes
+                // - Strictly aligned to each passage's vertical Y coordinate (both Single & 2-Col)
+                // - Zero colored vertical bars, zero divider lines, hover-only subtle actions
+                // =============================================================
+                let margin_rect = if use_two_col && two_col_margin_w > 120.0 {
+                    Some(Rect::from_min_max(
+                        Pos2::new(book_rect.right(), full_rect.top()),
+                        full_rect.max,
+                    ))
+                } else if !use_two_col && want_margin {
+                    let avail_right = full_rect.right() - single_col_right_edge - 24.0;
+                    if avail_right >= 164.0 {
+                        let mw = avail_right.min(256.0);
+                        Some(Rect::from_min_max(
+                            Pos2::new(single_col_right_edge + 20.0, full_rect.top()),
+                            Pos2::new(single_col_right_edge + 20.0 + mw, full_rect.bottom()),
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if want_margin
+                    && let Some(mrect) = margin_rect
+                    && (!anno_screen_y.is_empty() || !visible_footnotes.is_empty())
+                {
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt(("rm_right_notes", doc_id))
+                            .max_rect(mrect)
+                            .layout(Layout::top_down(Align::Min)),
+                        |ui| {
+                            ui.set_clip_rect(mrect);
+                            self.render_reading_right_notes_panel(
+                                ui,
+                                pal,
+                                &rc,
+                                mrect,
+                                &anno_screen_y,
+                                &visible_footnotes,
+                                is_en,
+                            );
+                        },
+                    );
+                } else {
+                    self.reading_hovered_anno = None;
+                }
+            });
+
+        if trigger_immersive {
+            self.maybe_engage_auto_immersive(&ctx);
+        }
+
+        // Decode newly-visible EPUB/Markdown embedded images into GPU textures (LRU capped at 32)
+        for img_id in decode_flow_images {
+            if self.tabs[self.active_tab].flow_textures.contains_key(&img_id) {
+                continue;
+            }
+            if let Some(bytes) = flow.images.get(&img_id)
+                && let Ok(decoded) = decode_raster_image(bytes, 32 * 1024 * 1024)
+            {
+                let (w, h, rgba, _) =
+                    prepare_page_image_for_canvas(decoded, 1600, PaperTone::PureWhite, true);
+                if w > 0 && h > 0 {
+                    let ci = ColorImage::from_rgba_premultiplied([w, h], &rgba);
+                    let tex = ctx.load_texture(
+                        format!("flow_img_{doc_id}_{img_id}"),
+                        ci,
+                        TextureOptions::LINEAR,
+                    );
+                    let tab = &mut self.tabs[self.active_tab];
+                    if tab.flow_textures.len() >= 32 {
+                        tab.flow_textures.clear();
+                    }
+                    tab.flow_textures.insert(img_id, (tex, self.frame_counter));
+                }
+            }
+        }
+
+        for pg in req_reflow_pages {
+            self.engine.send(EngineCommand::ReflowPdfPage { doc_id, page: pg });
+        }
+        for (slice_id, page, norm_rect, target_w_px) in req_slices {
+            self.engine.send(EngineCommand::RenderFlowSlice {
+                doc_id,
+                slice_id,
+                page,
+                norm_rect,
+                target_w_px,
+                paper_tone: tone,
+            });
+        }
+
+        if clear_sync {
+            self.tabs[self.active_tab].pending_flow_sync = None;
+        }
+        if let Some((vis_pg, vis_y)) = first_visible_anchor {
+            let tab = &mut self.tabs[self.active_tab];
+            tab.last_flow_anchor = (vis_pg, vis_y);
+            if !ctx.egui_wants_keyboard_input() && vis_pg != tab.current_page {
+                tab.current_page = vis_pg;
+                tab.page_input = (vis_pg + 1).to_string();
+            }
+        }
+
+        if let Some((pg, yn)) = jump_to_original {
+            let tab = &mut self.tabs[self.active_tab];
+            tab.reading_mode = false;
+            self.immersive_engaged = false;
+            self.reading_selection = None;
+            tab.jump_to_target(pg, yn);
+        }
+        if let Some(bi) = jump_to_block
+            && let Some(blk) = flow.blocks.get(bi)
+        {
+            let a = blk.anchor();
+            self.tabs[self.active_tab].pending_flow_sync = Some((a.page, a.norm_rect.y0));
+        }
+        if let Some((pg, yn)) = jump_to_page {
+            self.tabs[self.active_tab].pending_flow_sync = Some((pg, yn));
+        }
+        if let Some(url) = open_uri {
+            let _ = crate::sys_integration::open_external_url(&url);
+        }
+        if let Some(path) = open_local_file {
+            if path.exists() {
+                self.open_file_path(path);
+            } else {
+                self.show_toast(
+                    &ctx,
+                    if is_en {
+                        format!("Linked file not found: {}", path.display())
+                    } else {
+                        format!("未找到关联文档：{}", path.display())
+                    },
+                );
+            }
+        }
+        if let Some((fn_text, pos)) = open_footnote {
+            self.reading_footnote_preview = Some((fn_text, pos));
+        }
+
+        self.show_reading_selection_bar(&ctx, pal, &flow, is_pdf);
+        self.show_reading_anno_inspector(&ctx, pal, is_pdf);
+        self.show_reading_footnote_popover(&ctx, pal);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_book_column(
+        &mut self,
+        ui: &mut Ui,
+        pal: &ThemePalette,
+        rc: &ReadingColors,
+        typo: &crate::settings::ReadingTypography,
+        flow: &FlowDocument,
+        annos: &[Annotation],
+        col: &BookColumn,
+        col_rect: Rect,
+        is_pdf: bool,
+        is_en: bool,
+        ppp: f32,
+        search_q: &str,
+        hovered_anno_id: Option<u64>,
+        rendered_slices: &mut Vec<RenderedTextSlice>,
+        anno_screen_y: &mut HashMap<u64, f32>,
+        req_slices: &mut Vec<(String, usize, NormRect, u16)>,
+        decode_flow_images: &mut Vec<String>,
+        jump_to_original: &mut Option<(usize, f32)>,
+    ) {
+        let col_w = col_rect.width();
+        let doc_id = self.tabs[self.active_tab].doc_id;
+
+        for (si, slice) in col.slices.iter().enumerate() {
+            match slice {
+                BookSlice::TextRows {
+                    block_idx,
+                    kind,
+                    galley,
+                    row_start,
+                    row_end,
+                    y_offset,
+                    height,
+                    top_space,
+                    indent,
+                    prefix,
+                } => {
+                    if *top_space > 0.0 {
+                        ui.add_space(*top_space);
+                    }
+                    let (r, _) =
+                        ui.allocate_exact_size(Vec2::new(col_w, *height), Sense::hover());
+                    let p = ui.painter();
+
+                    if *kind == TextSliceKind::Quote {
+                        p.line_segment(
+                            [
+                                Pos2::new(r.left() + 4.0, r.top() + 2.0),
+                                Pos2::new(r.left() + 4.0, r.bottom() - 2.0),
+                            ],
+                            Stroke::new(2.2, rc.quote_bar),
+                        );
+                    }
+                    if let Some(pref) = prefix
+                        && *row_start == 0
+                    {
+                        p.text(
+                            Pos2::new(
+                                r.left() + (*indent - 18.0).max(0.0),
+                                r.top() + typo.font_size * 0.55,
+                            ),
+                            Align2::LEFT_CENTER,
+                            pref,
+                            reading_font_named(typo.font_size, typo.resolved_font_family(), false),
+                            rc.ink_muted,
+                        );
+                    }
+
+                    let galley_origin = Pos2::new(r.left() + *indent, r.top() - *y_offset);
+                    let text_clip = Rect::from_min_max(
+                        Pos2::new(r.left() + *indent - 2.0, r.top() - 1.0),
+                        Pos2::new(r.right() + 2.0, r.bottom() + 2.0),
+                    );
+                    let blk = &flow.blocks[*block_idx];
+                    let live_annos = match_block_annotations_live(*block_idx, blk, annos, !is_pdf);
+
+                    // 1) Paint smooth seam-free highlight fills BEHIND the text galley
+                    paint_live_annotation_fills(
+                        &p.with_clip_rect(text_clip),
+                        galley,
+                        galley_origin,
+                        *row_start,
+                        *row_end,
+                        &live_annos,
+                        hovered_anno_id,
+                        rc.dark_paper,
+                        anno_screen_y,
+                    );
+
+                    // 2) Paint crisp book text galley
+                    p.with_clip_rect(text_clip).galley(
+                        galley_origin,
+                        galley.clone(),
+                        rc.ink_primary,
+                    );
+
+                    // 3) Paint understated dashed underlines (notes) / solid underlines / strikeouts OVER baseline
+                    paint_live_annotation_strokes(
+                        &p.with_clip_rect(text_clip),
+                        galley,
+                        galley_origin,
+                        *row_start,
+                        *row_end,
+                        &live_annos,
+                        hovered_anno_id,
+                        anno_screen_y,
+                    );
+
+                    let has_link = blk
+                        .runs()
+                        .is_some_and(|rs| rs.iter().any(|run| run.link.is_some()));
+                    rendered_slices.push(RenderedTextSlice {
+                        block_idx: *block_idx,
+                        galley: galley.clone(),
+                        galley_origin,
+                        clip_rect: text_clip,
+                        row_start: *row_start,
+                        row_end: *row_end,
+                        annos: live_annos,
+                        has_link,
+                    });
+
+                    let para_gap =
+                        (typo.font_size * 0.42 * typo.paragraph_spacing.clamp(0.6, 1.6))
+                            .clamp(4.0, 22.0);
+                    ui.add_space(para_gap);
+                }
+                BookSlice::Atomic { block_idx, height } => {
+                    let blk = &flow.blocks[*block_idx];
+                    self.render_atomic_block(
+                        ui,
+                        pal,
+                        rc,
+                        typo,
+                        flow,
+                        doc_id,
+                        *block_idx,
+                        si,
+                        blk,
+                        col_w,
+                        *height,
+                        is_pdf,
+                        is_en,
+                        ppp,
+                        search_q,
+                        req_slices,
+                        decode_flow_images,
+                        jump_to_original,
+                    );
+                    ui.add_space((typo.font_size * 0.45).clamp(6.0, 14.0));
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_single_col_block(
+        &mut self,
+        ui: &mut Ui,
+        pal: &ThemePalette,
+        rc: &ReadingColors,
+        typo: &crate::settings::ReadingTypography,
+        flow: &FlowDocument,
+        annos: &[Annotation],
+        bi: usize,
+        blk: &FlowBlock,
+        col_w: f32,
+        is_pdf: bool,
+        is_en: bool,
+        ppp: f32,
+        search_q: &str,
+        viewport_clip: Rect,
+        hovered_anno_id: Option<u64>,
+        rendered_slices: &mut Vec<RenderedTextSlice>,
+        anno_screen_y: &mut HashMap<u64, f32>,
+        req_slices: &mut Vec<(String, usize, NormRect, u16)>,
+        decode_flow_images: &mut Vec<String>,
+        jump_to_original: &mut Option<(usize, f32)>,
+    ) -> egui::Response {
+        let doc_id = self.tabs[self.active_tab].doc_id;
+        let family = typo.resolved_font_family();
+        match blk {
+            FlowBlock::PageMarker { page } => {
+                let loaded = !is_pdf
+                    || self.tabs[self.active_tab]
+                        .pdf_reflow_pages
+                        .contains_key(page);
+                if *page == 0 && loaded {
+                    return ui
+                        .allocate_exact_size(Vec2::new(col_w, 4.0), Sense::hover())
+                        .1;
+                }
+                let (mr, resp) = ui.allocate_exact_size(Vec2::new(col_w, 26.0), Sense::click());
+                let lbl = if !loaded {
+                    if is_en {
+                        format!("Page {} · Loading…", page + 1)
+                    } else {
+                        format!("第 {} 页 · 正在解析…", page + 1)
+                    }
+                } else if is_en {
+                    format!("Page {}", page + 1)
+                } else {
+                    format!("P.{}", page + 1)
+                };
+                ui.painter().text(
+                    Pos2::new(mr.right(), mr.center().y),
+                    Align2::RIGHT_CENTER,
+                    lbl,
+                    tabular_caption(),
+                    if is_pdf && resp.hovered() {
+                        pal.accent_ink
+                    } else {
+                        with_alpha_factor(rc.ink_muted, 0.72)
+                    },
+                );
+                if is_pdf {
+                    let resp = resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(if is_en {
+                            "View original PDF page"
+                        } else {
+                            "切回原版 PDF 查看此页"
+                        });
+                    if resp.clicked() {
+                        *jump_to_original = Some((*page, 0.0));
+                    }
+                    resp
+                } else {
+                    resp
+                }
+            }
+            FlowBlock::Heading { level, runs, .. } => {
+                let mult = match level {
+                    1 => 1.42,
+                    2 => 1.24,
+                    3 => 1.12,
+                    _ => 1.04,
+                };
+                let sz = (typo.font_size * mult).clamp(15.0, 38.0);
+                ui.add_space(if *level <= 2 { 12.0 } else { 6.0 });
+                let job = build_flow_layout_job(
+                    runs,
+                    sz,
+                    family,
+                    true,
+                    typo.line_height * 0.85,
+                    rc.ink_primary,
+                    pal.accent_ink,
+                    rc.code_bg,
+                    rc.search_hl,
+                    search_q,
+                    col_w,
+                );
+                let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+                let (r, resp) =
+                    ui.allocate_exact_size(Vec2::new(col_w, galley.size().y), Sense::hover());
+                if r.intersects(viewport_clip) {
+                    let live_annos = match_block_annotations_live(bi, blk, annos, !is_pdf);
+                    let row_end = galley.rows.len();
+                    let clip_p = ui.painter().with_clip_rect(r.intersect(viewport_clip).expand(2.0));
+                    paint_live_annotation_fills(
+                        &clip_p,
+                        &galley,
+                        r.min,
+                        0,
+                        row_end,
+                        &live_annos,
+                        hovered_anno_id,
+                        rc.dark_paper,
+                        anno_screen_y,
+                    );
+                    clip_p.galley(r.min, galley.clone(), rc.ink_primary);
+                    paint_live_annotation_strokes(
+                        &clip_p,
+                        &galley,
+                        r.min,
+                        0,
+                        row_end,
+                        &live_annos,
+                        hovered_anno_id,
+                        anno_screen_y,
+                    );
+                    rendered_slices.push(RenderedTextSlice {
+                        block_idx: bi,
+                        galley,
+                        galley_origin: r.min,
+                        clip_rect: r.intersect(viewport_clip),
+                        row_start: 0,
+                        row_end,
+                        annos: live_annos,
+                        has_link: runs.iter().any(|run| run.link.is_some()),
+                    });
+                }
+                resp
+            }
+            FlowBlock::Paragraph { runs, .. } => {
+                let job = build_flow_layout_job_indented(
+                    runs,
+                    typo.font_size,
+                    family,
+                    false,
+                    typo.line_height,
+                    rc.ink_primary,
+                    pal.accent_ink,
+                    rc.code_bg,
+                    rc.search_hl,
+                    search_q,
+                    col_w,
+                    if typo.first_line_indent { typo.font_size * 2.0 } else { 0.0 },
+                );
+                let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+                let (r, resp) =
+                    ui.allocate_exact_size(Vec2::new(col_w, galley.size().y), Sense::hover());
+                if r.intersects(viewport_clip) {
+                    let live_annos = match_block_annotations_live(bi, blk, annos, !is_pdf);
+                    let row_end = galley.rows.len();
+                    let clip_p = ui.painter().with_clip_rect(r.intersect(viewport_clip).expand(2.0));
+                    paint_live_annotation_fills(
+                        &clip_p,
+                        &galley,
+                        r.min,
+                        0,
+                        row_end,
+                        &live_annos,
+                        hovered_anno_id,
+                        rc.dark_paper,
+                        anno_screen_y,
+                    );
+                    clip_p.galley(r.min, galley.clone(), rc.ink_primary);
+                    paint_live_annotation_strokes(
+                        &clip_p,
+                        &galley,
+                        r.min,
+                        0,
+                        row_end,
+                        &live_annos,
+                        hovered_anno_id,
+                        anno_screen_y,
+                    );
+                    rendered_slices.push(RenderedTextSlice {
+                        block_idx: bi,
+                        galley,
+                        galley_origin: r.min,
+                        clip_rect: r.intersect(viewport_clip),
+                        row_start: 0,
+                        row_end,
+                        annos: live_annos,
+                        has_link: runs.iter().any(|run| run.link.is_some()),
+                    });
+                }
+                resp
+            }
+            FlowBlock::Quote { runs, .. } => {
+                let indent = 16.0;
+                let job = build_flow_layout_job(
+                    runs,
+                    (typo.font_size * 0.96).max(13.0),
+                    family,
+                    false,
+                    typo.line_height,
+                    rc.ink_secondary,
+                    pal.accent_ink,
+                    rc.code_bg,
+                    rc.search_hl,
+                    search_q,
+                    (col_w - indent - 4.0).max(160.0),
+                );
+                let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+                let (r, resp) =
+                    ui.allocate_exact_size(Vec2::new(col_w, galley.size().y + 4.0), Sense::hover());
+                if r.intersects(viewport_clip) {
+                    let live_annos = match_block_annotations_live(bi, blk, annos, !is_pdf);
+                    let row_end = galley.rows.len();
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(r.left() + 4.0, r.top() + 2.0),
+                            Pos2::new(r.left() + 4.0, r.bottom() - 2.0),
+                        ],
+                        Stroke::new(2.2, rc.quote_bar),
+                    );
+                    let origin = Pos2::new(r.left() + indent, r.top() + 2.0);
+                    let clip_p = ui.painter().with_clip_rect(r.intersect(viewport_clip).expand(2.0));
+                    paint_live_annotation_fills(
+                        &clip_p,
+                        &galley,
+                        origin,
+                        0,
+                        row_end,
+                        &live_annos,
+                        hovered_anno_id,
+                        rc.dark_paper,
+                        anno_screen_y,
+                    );
+                    clip_p.galley(origin, galley.clone(), rc.ink_secondary);
+                    paint_live_annotation_strokes(
+                        &clip_p,
+                        &galley,
+                        origin,
+                        0,
+                        row_end,
+                        &live_annos,
+                        hovered_anno_id,
+                        anno_screen_y,
+                    );
+                    rendered_slices.push(RenderedTextSlice {
+                        block_idx: bi,
+                        galley,
+                        galley_origin: origin,
+                        clip_rect: r.intersect(viewport_clip),
+                        row_start: 0,
+                        row_end,
+                        annos: live_annos,
+                        has_link: runs.iter().any(|run| run.link.is_some()),
+                    });
+                }
+                resp
+            }
+            FlowBlock::ListItem {
+                depth,
+                ordered,
+                checked,
+                runs,
+                ..
+            } => {
+                let indent = 22.0 + (*depth as f32) * 18.0;
+                let marker = if let Some(chk) = checked {
+                    if *chk { "☑" } else { "☐" }.to_owned()
+                } else if let Some(n) = ordered {
+                    format!("{n}.")
+                } else {
+                    "•".to_owned()
+                };
+                let job = build_flow_layout_job(
+                    runs,
+                    typo.font_size,
+                    family,
+                    false,
+                    typo.line_height,
+                    rc.ink_primary,
+                    pal.accent_ink,
+                    rc.code_bg,
+                    rc.search_hl,
+                    search_q,
+                    (col_w - indent).max(140.0),
+                );
+                let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+                let (r, resp) =
+                    ui.allocate_exact_size(Vec2::new(col_w, galley.size().y), Sense::hover());
+                if r.intersects(viewport_clip) {
+                    let live_annos = match_block_annotations_live(bi, blk, annos, !is_pdf);
+                    let row_end = galley.rows.len();
+                    ui.painter().text(
+                        Pos2::new(r.left() + (indent - 18.0).max(0.0), r.top() + typo.font_size * 0.55),
+                        Align2::LEFT_CENTER,
+                        marker,
+                        reading_font_named(typo.font_size, family, false),
+                        rc.ink_muted,
+                    );
+                    let origin = Pos2::new(r.left() + indent, r.top());
+                    let clip_p = ui.painter().with_clip_rect(r.intersect(viewport_clip).expand(2.0));
+                    paint_live_annotation_fills(
+                        &clip_p,
+                        &galley,
+                        origin,
+                        0,
+                        row_end,
+                        &live_annos,
+                        hovered_anno_id,
+                        rc.dark_paper,
+                        anno_screen_y,
+                    );
+                    clip_p.galley(origin, galley.clone(), rc.ink_primary);
+                    paint_live_annotation_strokes(
+                        &clip_p,
+                        &galley,
+                        origin,
+                        0,
+                        row_end,
+                        &live_annos,
+                        hovered_anno_id,
+                        anno_screen_y,
+                    );
+                    rendered_slices.push(RenderedTextSlice {
+                        block_idx: bi,
+                        galley,
+                        galley_origin: origin,
+                        clip_rect: r.intersect(viewport_clip),
+                        row_start: 0,
+                        row_end,
+                        annos: live_annos,
+                        has_link: runs.iter().any(|run| run.link.is_some()),
+                    });
+                }
+                resp
+            }
+            _ => {
+                let est_h = match blk {
+                    FlowBlock::Figure { aspect_ratio, .. } => {
+                        (col_w.min(680.0) / aspect_ratio.max(0.2)).clamp(56.0, 520.0)
+                    }
+                    _ => 0.0,
+                };
+                self.render_atomic_block(
+                    ui,
+                    pal,
+                    rc,
+                    typo,
+                    flow,
+                    doc_id,
+                    bi,
+                    0,
+                    blk,
+                    col_w,
+                    est_h,
+                    is_pdf,
+                    is_en,
+                    ppp,
+                    search_q,
+                    req_slices,
+                    decode_flow_images,
+                    jump_to_original,
+                )
+            }
+        }
+    }
+
+    /// Unified native character-level drag selection, double-click word select, link/footnote click,
+    /// existing-annotation click-to-inspect, and crisp translucent selection rectangle rendering.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_reading_text_selection(
+        &mut self,
+        ui: &mut Ui,
+        pal: &ThemePalette,
+        flow: &FlowDocument,
+        book_rect: Rect,
+        slices: &[RenderedTextSlice],
+        jump_to_block: &mut Option<usize>,
+        jump_to_page: &mut Option<(usize, f32)>,
+        open_uri: &mut Option<String>,
+        open_local_file: &mut Option<PathBuf>,
+        open_footnote: &mut Option<(String, Pos2)>,
+    ) {
+        let ctx = ui.ctx();
+        let (hover_pos, primary_pressed, primary_down, primary_released, double_clicked) =
+            ctx.input(|i| {
+                (
+                    i.pointer.hover_pos(),
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_down(),
+                    i.pointer.primary_released(),
+                    i.pointer.button_double_clicked(PointerButton::Primary),
+                )
+            });
+
+        let pointer_on_overlay = hover_pos.is_some_and(|p| {
+            ctx.layer_id_at(p)
+                .is_some_and(|l| matches!(l.order, Order::Foreground | Order::Tooltip | Order::Middle))
+        });
+
+        let blocking = self.has_blocking_overlay() || self.toolbar_dropdown.is_some();
+
+        // 1) Cursor feedback
+        if !blocking
+            && !pointer_on_overlay
+            && let Some(hp) = hover_pos
+            && book_rect.contains(hp)
+            && let Some(slice) = find_slice_containing(slices, hp)
+        {
+            let hit_char: usize = slice
+                .galley
+                .cursor_from_pos(hp - slice.galley_origin)
+                .index
+                .into();
+            let over_anno = find_anno_at_char(slice, hit_char).is_some();
+            if slice.has_link || over_anno {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            } else {
+                ctx.set_cursor_icon(CursorIcon::Text);
+            }
+        }
+
+        // 2) Pointer down
+        if !blocking
+            && !pointer_on_overlay
+            && primary_pressed
+            && let Some(hp) = hover_pos
+            && book_rect.contains(hp)
+        {
+            self.reading_footnote_preview = None;
+            if let Some(slice) = find_slice_containing(slices, hp) {
+                let char_idx: usize = slice
+                    .galley
+                    .cursor_from_pos(hp - slice.galley_origin)
+                    .index
+                    .into();
+                if double_clicked {
+                    let (w0, w1) = expand_word_bounds(slice.galley.text(), char_idx);
+                    if w0 < w1 {
+                        self.reading_inspect_anno = None;
+                        self.reading_drag_origin = None;
+                        self.reading_selection = Some(ReadingSelection {
+                            anchor: FlowTextPos {
+                                block_idx: slice.block_idx,
+                                char_idx: w0,
+                            },
+                            head: FlowTextPos {
+                                block_idx: slice.block_idx,
+                                char_idx: w1,
+                            },
+                            dragging: false,
+                            toolbar_anchor: None,
+                        });
+                    }
+                } else {
+                    self.reading_inspect_anno = None;
+                    self.reading_drag_origin = Some(hp);
+                    let pos = FlowTextPos {
+                        block_idx: slice.block_idx,
+                        char_idx,
+                    };
+                    self.reading_selection = Some(ReadingSelection {
+                        anchor: pos,
+                        head: pos,
+                        dragging: true,
+                        toolbar_anchor: None,
+                    });
+                }
+            } else {
+                self.reading_selection = None;
+                self.reading_drag_origin = None;
+            }
+        }
+
+        // 3) Active drag update
+        if primary_down
+            && self.reading_selection.as_ref().is_some_and(|s| s.dragging)
+            && let Some(hp) = hover_pos
+        {
+            let moved_enough = self
+                .reading_drag_origin
+                .is_none_or(|orig| (hp - orig).length() > 3.0);
+            if moved_enough && let Some(slice) = find_closest_slice(slices, hp) {
+                let char_idx: usize = slice
+                    .galley
+                    .cursor_from_pos(hp - slice.galley_origin)
+                    .index
+                    .into();
+                if let Some(sel) = &mut self.reading_selection {
+                    sel.head = FlowTextPos {
+                        block_idx: slice.block_idx,
+                        char_idx,
+                    };
+                }
+                ctx.set_cursor_icon(CursorIcon::Text);
+            }
+        }
+
+        // 4) Pointer release: finalize real drag OR handle link / footnote / existing annotation click
+        if primary_released
+            && self.reading_selection.as_ref().is_some_and(|s| s.dragging)
+        {
+            let sel = self.reading_selection.take().unwrap();
+            self.reading_drag_origin = None;
+            if !sel.is_empty() {
+                self.reading_selection = Some(ReadingSelection {
+                    dragging: false,
+                    ..sel
+                });
+            } else if let Some(hp) = hover_pos
+                && !pointer_on_overlay
+                && let Some(slice) = find_slice_containing(slices, hp)
+            {
+                let hit_char: usize = slice
+                    .galley
+                    .cursor_from_pos(hp - slice.galley_origin)
+                    .index
+                    .into();
+                let blk = &flow.blocks[slice.block_idx];
+                if let Some(link) = find_link_at_char(blk, hit_char) {
+                    match link {
+                        FlowLinkTarget::Footnote(key) => {
+                            if let Some(body) = flow.footnotes.get(key) {
+                                *open_footnote = Some((body.clone(), hp));
+                            }
+                        }
+                        FlowLinkTarget::Block(bi) => {
+                            // If target block is a short footnote/endnote, preview it in place!
+                            if let Some(tb) = flow.blocks.get(*bi) {
+                                let txt = tb.plain_text();
+                                let cur_pg = blk.anchor().page;
+                                if tb.anchor().page != cur_pg && txt.chars().count() <= 320 && !txt.trim().is_empty() {
+                                    *open_footnote = Some((txt, hp));
+                                } else {
+                                    *jump_to_block = Some(*bi);
+                                }
+                            }
+                        }
+                        FlowLinkTarget::Page { page, y_norm } => *jump_to_page = Some((*page, *y_norm)),
+                        FlowLinkTarget::Uri(u) => *open_uri = Some(u.clone()),
+                        FlowLinkTarget::LocalFile(p) => *open_local_file = Some(p.clone()),
+                    }
+                } else if let Some(aid) = find_anno_at_char(slice, hit_char) {
+                    self.on_click_reading_annotation(aid, hp);
+                }
+            }
+        }
+
+        // 5) Paint crisp selection rectangles and compute exact floating selection toolbar anchor
+        if let Some(sel) = &mut self.reading_selection
+            && !sel.is_empty()
+        {
+            let (lo, hi) = sel.ordered();
+            let p = ui.painter();
+            let mut first_rect: Option<Rect> = None;
+
+            for slice in slices {
+                if slice.block_idx < lo.block_idx || slice.block_idx > hi.block_idx {
+                    continue;
+                }
+                let total_chars = slice.galley.text().chars().count();
+                let c0 = if slice.block_idx == lo.block_idx {
+                    lo.char_idx.min(total_chars)
+                } else {
+                    0
+                };
+                let c1 = if slice.block_idx == hi.block_idx {
+                    hi.char_idx.min(total_chars)
+                } else {
+                    total_chars
+                };
+                if c0 >= c1 {
+                    continue;
+                }
+                let clip_p = p.with_clip_rect(slice.clip_rect);
+                for sel_r in galley_span_rects(
+                    &slice.galley,
+                    slice.galley_origin,
+                    slice.row_start,
+                    slice.row_end,
+                    c0,
+                    c1,
+                ) {
+                    clip_p.rect_filled(sel_r, 2.0, pal.selection_fill);
+                    if first_rect.is_none() {
+                        first_rect = Some(sel_r.intersect(slice.clip_rect));
+                    }
+                }
+            }
+            if let Some(fr) = first_rect {
+                sel.toolbar_anchor = Some(Pos2::new(fr.center().x, fr.top()));
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_atomic_block(
+        &mut self,
+        ui: &mut Ui,
+        pal: &ThemePalette,
+        rc: &ReadingColors,
+        typo: &crate::settings::ReadingTypography,
+        flow: &FlowDocument,
+        doc_id: u64,
+        bi: usize,
+        slot: usize,
+        blk: &FlowBlock,
+        col_w: f32,
+        target_h: f32,
+        is_pdf: bool,
+        is_en: bool,
+        ppp: f32,
+        search_q: &str,
+        req_slices: &mut Vec<(String, usize, NormRect, u16)>,
+        decode_flow_images: &mut Vec<String>,
+        jump_to_original: &mut Option<(usize, f32)>,
+    ) -> egui::Response {
+        let family = typo.resolved_font_family();
+        match blk {
+            FlowBlock::Divider { .. } => {
+                let (dr, resp) = ui.allocate_exact_size(Vec2::new(col_w, 16.0), Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(dr.center().x - col_w * 0.22, dr.center().y),
+                        Pos2::new(dr.center().x + col_w * 0.22, dr.center().y),
+                    ],
+                    Stroke::new(crate::theme::HAIRLINE_WIDTH, rc.divider),
+                );
+                resp
+            }
+            FlowBlock::Callout {
+                kind, title, runs, ..
+            } => {
+                let accent = match kind.to_ascii_lowercase().as_str() {
+                    "warning" | "caution" | "danger" | "important" => AnnoColor::Rose.swatch(),
+                    "tip" | "hint" | "success" => AnnoColor::Sage.swatch(),
+                    "question" | "faq" | "quote" => AnnoColor::Lavender.swatch(),
+                    _ => pal.brand_accent,
+                };
+                Frame::NONE
+                    .fill(with_alpha_factor(accent, if rc.dark_paper { 0.12 } else { 0.07 }))
+                    .corner_radius(CONTROL_RADIUS)
+                    .stroke(Stroke::new(
+                        crate::theme::HAIRLINE_WIDTH,
+                        with_alpha_factor(accent, 0.35),
+                    ))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width((col_w - 28.0).max(140.0));
+                        let hdr = if title.trim().is_empty() {
+                            kind.to_ascii_uppercase()
+                        } else {
+                            title.clone()
+                        };
+                        ui.label(
+                            RichText::new(hdr)
+                                .font(reading_font_named(
+                                    (typo.font_size * 0.88).clamp(12.5, 20.0),
+                                    family,
+                                    true,
+                                ))
+                                .color(accent),
+                        );
+                        let job = build_flow_layout_job(
+                            runs,
+                            (typo.font_size * 0.94).clamp(12.5, 24.0),
+                            family,
+                            false,
+                            typo.line_height * 0.94,
+                            rc.ink_primary,
+                            pal.accent_ink,
+                            rc.code_bg,
+                            rc.search_hl,
+                            search_q,
+                            (col_w - 30.0).max(120.0),
+                        );
+                        ui.add(egui::Label::new(job).selectable(true));
+                    })
+                    .response
+            }
+            FlowBlock::MathBlock { display_text, .. } => Frame::NONE
+                .fill(with_alpha_factor(rc.code_bg, 0.72))
+                .corner_radius(CONTROL_RADIUS)
+                .inner_margin(Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.set_width((col_w - 32.0).max(140.0));
+                    ui.vertical_centered(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(display_text)
+                                    .font(reading_font_named(
+                                        (typo.font_size * 1.04).clamp(14.0, 26.0),
+                                        "serif",
+                                        false,
+                                    ))
+                                    .color(rc.ink_primary),
+                            )
+                            .selectable(true),
+                        );
+                    });
+                })
+                .response,
+            FlowBlock::CodeBlock { language, code, .. } => Frame::NONE
+                .fill(rc.code_bg)
+                .corner_radius(CONTROL_RADIUS)
+                .stroke(Stroke::new(crate::theme::HAIRLINE_WIDTH, rc.divider))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width((col_w - 24.0).max(140.0));
+                    if !language.is_empty() {
+                        ui.label(RichText::new(language).font(caption()).color(rc.ink_muted));
+                    }
+                    let code_sz = (typo.font_size * 0.82).clamp(11.0, 18.0);
+                    let job = build_syntax_code_job(code, language, code_sz, rc);
+                    ui.add(egui::Label::new(job).selectable(true));
+                })
+                .response,
+            FlowBlock::Table { headers, rows, .. } => Frame::NONE
+                .corner_radius(CONTROL_RADIUS)
+                .stroke(Stroke::new(crate::theme::HAIRLINE_WIDTH, rc.divider))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    let cols = headers
+                        .len()
+                        .max(rows.iter().map(Vec::len).max().unwrap_or(1))
+                        .max(1);
+                    let cell_w = ((col_w - 24.0) / cols as f32).max(52.0);
+                    let cell_sz = (typo.font_size * 0.85).clamp(11.5, 20.0);
+                    egui::Grid::new(("flow_tbl", doc_id, bi, slot))
+                        .striped(true)
+                        .spacing(Vec2::new(8.0, 5.0))
+                        .show(ui, |ui| {
+                            if !headers.is_empty() {
+                                for cell in headers {
+                                    let job = build_flow_layout_job(
+                                        cell,
+                                        cell_sz,
+                                        family,
+                                        true,
+                                        1.4,
+                                        rc.ink_primary,
+                                        pal.accent_ink,
+                                        rc.code_bg,
+                                        rc.search_hl,
+                                        search_q,
+                                        cell_w,
+                                    );
+                                    Frame::NONE
+                                        .fill(rc.table_header_bg)
+                                        .corner_radius(MICRO_RADIUS)
+                                        .inner_margin(Margin::symmetric(6, 3))
+                                        .show(ui, |ui| {
+                                            ui.add(egui::Label::new(job).selectable(true));
+                                        });
+                                }
+                                ui.end_row();
+                            }
+                            for row in rows {
+                                for cell in row {
+                                    let job = build_flow_layout_job(
+                                        cell,
+                                        cell_sz,
+                                        family,
+                                        false,
+                                        1.45,
+                                        rc.ink_primary,
+                                        pal.accent_ink,
+                                        rc.code_bg,
+                                        rc.search_hl,
+                                        search_q,
+                                        cell_w,
+                                    );
+                                    ui.add(egui::Label::new(job).selectable(true));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                })
+                .response,
+            FlowBlock::Figure {
+                image_id,
+                caption,
+                aspect_ratio,
+                pdf_slice,
+                ..
+            } => {
+                let cap_h = if caption.as_ref().is_some_and(|c| !c.trim().is_empty()) {
+                    24.0
+                } else {
+                    0.0
+                };
+                let max_img_h = if target_h > 40.0 {
+                    (target_h - cap_h).max(48.0)
+                } else {
+                    (col_w / aspect_ratio.max(0.2)).clamp(56.0, 480.0)
+                };
+                let est_w = (max_img_h * aspect_ratio.max(0.2)).min(col_w);
+                let est_h = (est_w / aspect_ratio.max(0.2)).min(max_img_h);
+                let (slot_r, resp) =
+                    ui.allocate_exact_size(Vec2::new(col_w, est_h), Sense::click());
+                let img_r = Rect::from_center_size(slot_r.center(), Vec2::new(est_w, est_h));
+
+                if let Some((tex, _)) = self.tabs[self.active_tab].flow_textures.get(image_id) {
+                    let tsz = tex.size_vec2();
+                    let sc = (col_w / tsz.x.max(1.0)).min(est_h / tsz.y.max(1.0));
+                    let draw_r = Rect::from_center_size(slot_r.center(), tsz * sc);
+                    ui.painter().image(
+                        tex.id(),
+                        draw_r,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    ui.painter().rect_stroke(
+                        draw_r,
+                        MICRO_RADIUS,
+                        Stroke::new(crate::theme::HAIRLINE_WIDTH, rc.divider),
+                        StrokeKind::Inside,
+                    );
+                } else {
+                    ui.painter().rect_filled(img_r, CONTROL_RADIUS, rc.code_bg);
+                    if ui.is_rect_visible(slot_r) {
+                        if let Some((spg, srect)) = pdf_slice {
+                            if self.tabs[self.active_tab]
+                                .flow_slice_requested
+                                .insert(image_id.clone())
+                            {
+                                let target_w =
+                                    (col_w * ppp).round().clamp(480.0, 1800.0) as u16;
+                                req_slices.push((image_id.clone(), *spg, *srect, target_w));
+                            }
+                        } else if flow.images.contains_key(image_id) {
+                            decode_flow_images.push(image_id.clone());
+                        }
+                    }
+                }
+                if let Some(cap) = caption
+                    && !cap.trim().is_empty()
+                {
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(cap)
+                                .font(reading_font_named(
+                                    (typo.font_size * 0.78).clamp(11.5, 15.0),
+                                    family,
+                                    false,
+                                ))
+                                .color(rc.ink_muted),
+                        );
+                    });
+                }
+                if let Some((spg, srect)) = pdf_slice {
+                    let resp = resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(if is_en {
+                            "Click to inspect in original PDF"
+                        } else {
+                            "点击切回原版 PDF 查看原图"
+                        });
+                    if resp.clicked() {
+                        *jump_to_original = Some((*spg, srect.y0));
+                    }
+                    resp
+                } else {
+                    let _ = is_pdf;
+                    resp
+                }
+            }
+            _ => ui.allocate_exact_size(Vec2::new(col_w, 4.0), Sense::hover()).1,
+        }
+    }
+
+    fn on_click_reading_annotation(&mut self, anno_id: u64, pos: Pos2) {
+        self.reading_selection = None;
+        self.reading_drag_origin = None;
+        if self.settings.reading_typography.note_display == ReadingNoteDisplay::RightMargin {
+            self.reading_margin_editing_id = Some(anno_id);
+        } else {
+            self.reading_inspect_anno = Some((anno_id, pos));
+        }
+    }
+
+    fn apply_reading_markup(&mut self, ctx: &egui::Context, act: SelectionMarkupAction) {
+        let auto_save = self.settings.auto_save_annotations;
+        let is_en = self.lang() == ResolvedLang::EnUs;
+
+        // If user clicked "笔记" on a span that ALREADY has an underline/highlight/strikeout,
+        // DO NOT overwrite or duplicate its style — attach/edit the note directly on the existing mark!
+        if act.open_note_editor {
+            let existing_id = self.tabs[self.active_tab]
+                .annotations
+                .items
+                .iter()
+                .find(|a| {
+                    if let Some(sp) = a.flow_span {
+                        let a_lo = (sp.start_block, sp.start_char);
+                        let a_hi = (sp.end_block, sp.end_char);
+                        let b_lo = (act.flow_span.start_block, act.flow_span.start_char);
+                        let b_hi = (act.flow_span.end_block, act.flow_span.end_char);
+                        a_lo < b_hi && b_lo < a_hi
+                    } else {
+                        a.page == act.page
+                            && match &a.kind {
+                                AnnotationKind::Highlight { text, .. }
+                                | AnnotationKind::Underline { text, .. }
+                                | AnnotationKind::Strikeout { text, .. } => {
+                                    let t = text.trim();
+                                    !t.is_empty() && t == act.text.trim()
+                                }
+                                _ => false,
+                            }
+                    }
+                })
+                .map(|a| a.id);
+            if let Some(eid) = existing_id {
+                if self.settings.reading_typography.note_display == ReadingNoteDisplay::RightMargin {
+                    self.reading_margin_editing_id = Some(eid);
+                } else {
+                    self.reading_inspect_anno = Some((eid, act.anchor_pos));
+                }
+                return;
+            }
+        }
+
+        let tab = &mut self.tabs[self.active_tab];
+        let rects = if let Some((g0, g1)) = act.glyph_range
+            && let Some(pt) = tab.page_texts.get(&act.page)
+            && !pt.glyphs.is_empty()
+        {
+            let (_, r) = pt.slice_text_and_rects(g0, g1);
+            if r.is_empty() {
+                vec![act.anchor_rect]
+            } else {
+                r
+            }
+        } else {
+            vec![act.anchor_rect]
+        };
+        let kind = match act.style {
+            ReadingMarkupStyle::Highlight => AnnotationKind::Highlight {
+                rects,
+                text: act.text,
+            },
+            // Explicit Underline (`width = 2.0`) NEVER degrades into dashed even when a note is added!
+            ReadingMarkupStyle::Underline => AnnotationKind::Underline {
+                rects,
+                text: act.text,
+                width: 2.0,
+            },
+            // Fresh Note on plain text (`width = 1.0`) renders as an understated dashed underline.
+            ReadingMarkupStyle::DashedNote => AnnotationKind::Underline {
+                rects,
+                text: act.text,
+                width: 1.0,
+            },
+            ReadingMarkupStyle::Strikeout => AnnotationKind::Strikeout {
+                rects,
+                text: act.text,
+                width: 2.0,
+            },
+        };
+        let id = tab.annotations.add(act.page, act.color, kind);
+        tab.annotations.set_flow_span(id, act.flow_span);
+        tab.auto_save(auto_save);
+        if act.open_note_editor {
+            if self.settings.reading_typography.note_display == ReadingNoteDisplay::RightMargin {
+                self.reading_margin_editing_id = Some(id);
+            } else {
+                self.reading_inspect_anno = Some((id, act.anchor_pos));
+            }
+        } else {
+            let msg = match act.style {
+                ReadingMarkupStyle::Highlight => if is_en { "Highlighted" } else { "已高亮" },
+                ReadingMarkupStyle::Underline | ReadingMarkupStyle::DashedNote => {
+                    if is_en { "Underlined" } else { "已添加下划线" }
+                }
+                ReadingMarkupStyle::Strikeout => if is_en { "Struck out" } else { "已添加删除线" },
+            };
+            self.show_toast(ctx, msg);
+        }
+    }
+
+    /// Horizontal morphing Selection Capsule (icon + concise text label, 1 active color dot + expandable
+    /// horizontal color & style tray — zero rainbow clutter, zero tall vertical dropdown!).
+    fn show_reading_selection_bar(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+        flow: &FlowDocument,
+        is_pdf: bool,
+    ) {
+        let Some(sel) = self.reading_selection.clone() else {
+            self.sel_bar_palette_open = false;
+            reset_entrance(ctx, Id::new("rm_sel_bar_enter"));
+            return;
+        };
+        if sel.dragging || sel.is_empty() || !self.settings.show_selection_popover {
+            self.sel_bar_palette_open = false;
+            reset_entrance(ctx, Id::new("rm_sel_bar_enter"));
+            return;
+        }
+        let Some(anchor_pos) = sel.toolbar_anchor else {
+            return;
+        };
+        let (lo, hi) = sel.ordered();
+        let selected_text = extract_selection_text(flow, lo, hi);
+        if selected_text.trim().is_empty() {
+            return;
+        }
+        let first_blk = &flow.blocks[lo.block_idx];
+        let anchor = first_blk.anchor();
+        let flow_span = FlowSpan {
+            start_block: lo.block_idx,
+            start_char: lo.char_idx,
+            end_block: hi.block_idx,
+            end_char: hi.char_idx,
+        };
+        let glyph_range = if lo.block_idx == hi.block_idx {
+            first_blk.pdf_glyph_range_for_chars(lo.char_idx, hi.char_idx)
+        } else {
+            let full_c = first_blk.plain_text().chars().count();
+            first_blk.pdf_glyph_range_for_chars(lo.char_idx, full_c)
+        };
+
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let has_lookup = !self.settings.selection_lookup_url.trim().is_empty();
+        let screen = ctx.content_rect();
+        let enter = entrance_progress(ctx, Id::new("rm_sel_bar_enter"), 0.11);
+        let tray_open = self.sel_bar_palette_open;
+        let tray_t = ctx.animate_bool_with_time(
+            Id::new("rm_sel_tray_anim"),
+            tray_open,
+            motion_duration(ctx, 0.12),
+        );
+        if tray_t > 0.002 && tray_t < 0.998 {
+            ctx.request_repaint();
+        }
+        let est_w = if is_en { 430.0 } else { 378.0 }
+            + if is_pdf { 58.0 } else { 0.0 }
+            + if has_lookup { 56.0 } else { 0.0 };
+        let est_h = 42.0 + if tray_open { 38.0 } else { 0.0 };
+        let px = (anchor_pos.x - est_w * 0.5)
+            .clamp(12.0, (screen.right() - est_w - 12.0).max(12.0));
+        let py = if anchor_pos.y - est_h - 10.0 >= screen.top() + 12.0 {
+            anchor_pos.y - est_h - 10.0 + (1.0 - enter) * 4.0
+        } else {
+            (anchor_pos.y + 28.0 - (1.0 - enter) * 4.0).min(screen.bottom() - est_h - 12.0)
+        };
+
+        let mut close_sel = false;
+        let mut do_markup: Option<SelectionMarkupAction> = None;
+        let mut do_copy = false;
+        let mut do_card = false;
+        let mut do_lookup = false;
+        let mut do_orig = false;
+        let active_col = self.anno_color;
+
+        egui::Area::new(Id::new("rm_selection_toolbar"))
+            .order(Order::Foreground)
+            .fixed_pos(Pos2::new(px, py))
+            .show(ctx, |ui| {
+                ui.multiply_opacity(enter);
+                Frame::NONE
+                    .fill(pal.bg_dropdown)
+                    .corner_radius(POPOVER_RADIUS)
+                    .stroke(Stroke::new(1.0, pal.dropdown_border))
+                    .shadow(pal.popover_shadow)
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(2.0, 5.0);
+
+                        // Row 1: Crisp Horizontal Action Strip (Icon + Text, 1 default color + 1 default underline)
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+
+                            // 1) Split Primary Highlight button: `[● 高亮]` + `[▾]`
+                            if sel_color_pill(
+                                ui,
+                                pal,
+                                active_col.swatch(),
+                                if is_en { "Highlight" } else { "高亮" },
+                            ) {
+                                do_markup = Some(SelectionMarkupAction {
+                                    page: anchor.page,
+                                    text: selected_text.clone(),
+                                    anchor_rect: anchor.norm_rect,
+                                    glyph_range,
+                                    flow_span,
+                                    color: active_col,
+                                    style: ReadingMarkupStyle::Highlight,
+                                    open_note_editor: false,
+                                    anchor_pos,
+                                });
+                                close_sel = true;
+                            }
+                            let (chev_r, chev_resp) =
+                                ui.allocate_exact_size(Vec2::new(20.0, 28.0), Sense::click());
+                            if tray_open || chev_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    chev_r,
+                                    CONTROL_RADIUS,
+                                    if tray_open { pal.active_gray } else { pal.hover_gray },
+                                );
+                            }
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(chev_r.center(), Vec2::splat(11.0)),
+                                if tray_open { Icon::ChevronUp } else { Icon::ChevronDown },
+                                if tray_open || chev_resp.hovered() {
+                                    pal.ink_primary
+                                } else {
+                                    pal.ink_muted
+                                },
+                            );
+                            if chev_resp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(if is_en {
+                                    "Colors & styles"
+                                } else {
+                                    "展开更多颜色与样式"
+                                })
+                                .clicked()
+                            {
+                                self.sel_bar_palette_open = !self.sel_bar_palette_open;
+                            }
+
+                            subtle_v_sep(ui, pal);
+
+                            // 2) Default Underline (`U 划线`)
+                            if sel_action_pill(
+                                ui,
+                                pal,
+                                Icon::Underline,
+                                if is_en { "Underline" } else { "划线" },
+                            ) {
+                                do_markup = Some(SelectionMarkupAction {
+                                    page: anchor.page,
+                                    text: selected_text.clone(),
+                                    anchor_rect: anchor.norm_rect,
+                                    glyph_range,
+                                    flow_span,
+                                    color: active_col,
+                                    style: ReadingMarkupStyle::Underline,
+                                    open_note_editor: false,
+                                    anchor_pos,
+                                });
+                                close_sel = true;
+                            }
+
+                            // 3) Note (`✎ 笔记` -> preserves existing underline/highlight, or creates calm dashed underline)
+                            if sel_action_pill(
+                                ui,
+                                pal,
+                                Icon::Comment,
+                                if is_en { "Note" } else { "笔记" },
+                            ) {
+                                do_markup = Some(SelectionMarkupAction {
+                                    page: anchor.page,
+                                    text: selected_text.clone(),
+                                    anchor_rect: anchor.norm_rect,
+                                    glyph_range,
+                                    flow_span,
+                                    color: active_col,
+                                    style: ReadingMarkupStyle::DashedNote,
+                                    open_note_editor: true,
+                                    anchor_pos,
+                                });
+                                close_sel = true;
+                            }
+
+                            // 4) Copy (`❐ 复制`)
+                            if sel_action_pill(
+                                ui,
+                                pal,
+                                Icon::Copy,
+                                if is_en { "Copy" } else { "复制" },
+                            ) {
+                                do_copy = true;
+                                close_sel = true;
+                            }
+
+                            // 5) Excerpt Card (`▤ 卡片`)
+                            if sel_action_pill(
+                                ui,
+                                pal,
+                                Icon::SaveCard,
+                                if is_en { "Card" } else { "卡片" },
+                            ) {
+                                do_card = true;
+                                close_sel = true;
+                            }
+
+                            if has_lookup
+                                && sel_action_pill(
+                                    ui,
+                                    pal,
+                                    Icon::ColGlobe,
+                                    if is_en { "Lookup" } else { "查词" },
+                                )
+                            {
+                                do_lookup = true;
+                                close_sel = true;
+                            }
+
+                            if is_pdf
+                                && sel_action_pill(
+                                    ui,
+                                    pal,
+                                    Icon::Document,
+                                    if is_en { "Original" } else { "原版" },
+                                )
+                            {
+                                do_orig = true;
+                                close_sel = true;
+                            }
+                        });
+
+                        // Row 2 (Expandable Horizontal Color & Style Tray — sleek horizontal layout!)
+                        if tray_t > 0.04 {
+                            ui.scope(|ui| {
+                                ui.multiply_opacity(tray_t);
+                                hairline_h(ui, pal);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for c in AnnoColor::ALL {
+                                        let (cr, cresp) = ui.allocate_exact_size(
+                                            Vec2::splat(24.0),
+                                            Sense::click(),
+                                        );
+                                        if c == active_col || cresp.hovered() {
+                                            ui.painter().circle_stroke(
+                                                cr.center(),
+                                                9.2,
+                                                Stroke::new(
+                                                    if c == active_col { 1.6 } else { 1.2 },
+                                                    c.stroke(),
+                                                ),
+                                            );
+                                        }
+                                        ui.painter().circle_filled(cr.center(), 6.2, c.swatch());
+                                        if cresp
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text(c.name_for(self.lang()))
+                                            .clicked()
+                                        {
+                                            self.anno_color = c;
+                                            do_markup = Some(SelectionMarkupAction {
+                                                page: anchor.page,
+                                                text: selected_text.clone(),
+                                                anchor_rect: anchor.norm_rect,
+                                                glyph_range,
+                                                flow_span,
+                                                color: c,
+                                                style: ReadingMarkupStyle::Highlight,
+                                                open_note_editor: false,
+                                                anchor_pos,
+                                            });
+                                            close_sel = true;
+                                        }
+                                    }
+                                    subtle_v_sep(ui, pal);
+                                    for (st, ico, zh, en) in [
+                                        (ReadingMarkupStyle::Highlight, Icon::Highlight, "高亮", "Highlight"),
+                                        (ReadingMarkupStyle::Underline, Icon::Underline, "下划线", "Underline"),
+                                        (ReadingMarkupStyle::Strikeout, Icon::Strikeout, "删除线", "Strike"),
+                                    ] {
+                                        if sel_action_pill(
+                                            ui,
+                                            pal,
+                                            ico,
+                                            if is_en { en } else { zh },
+                                        ) {
+                                            do_markup = Some(SelectionMarkupAction {
+                                                page: anchor.page,
+                                                text: selected_text.clone(),
+                                                anchor_rect: anchor.norm_rect,
+                                                glyph_range,
+                                                flow_span,
+                                                color: active_col,
+                                                style: st,
+                                                open_note_editor: false,
+                                                anchor_pos,
+                                            });
+                                            close_sel = true;
+                                        }
+                                    }
+                                });
+                            });
+                        }
+                    });
+            });
+
+        if let Some(act) = do_markup {
+            self.apply_reading_markup(ctx, act);
+        }
+        if do_copy {
+            ctx.copy_text(selected_text.clone());
+            let msg = self.tr().toast_copied;
+            self.show_toast(ctx, msg);
+        }
+        if do_card {
+            let doc_title = self.tabs[self.active_tab].display_name().to_owned();
+            let draft = card_studio::CardDraft::new(
+                selected_text.clone(),
+                String::new(),
+                Vec::new(),
+                doc_title,
+                anchor.page,
+                self.lang(),
+            );
+            self.open_card_studio(draft);
+        }
+        if do_lookup {
+            let enc = percent_encode_url_param(selected_text.trim());
+            let tmpl = self.settings.selection_lookup_url.trim();
+            let url = if tmpl.contains("{text}") {
+                tmpl.replace("{text}", &enc)
+            } else {
+                format!("{tmpl}{enc}")
+            };
+            if let Err(e) = open_external_url(&url) {
+                self.show_toast(ctx, e);
+            }
+        }
+        if do_orig {
+            let tab = &mut self.tabs[self.active_tab];
+            tab.reading_mode = false;
+            self.immersive_engaged = false;
+            tab.jump_to_target(anchor.page, anchor.norm_rect.y0);
+        }
+        if close_sel {
+            self.reading_selection = None;
+            self.reading_drag_origin = None;
+            self.sel_bar_palette_open = false;
+        }
+    }
+
+    /// Floating Footnote Speech-Bubble Card (large rounded card + triangular pointer beak `"小啾啾"`).
+    fn show_reading_footnote_popover(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        let Some((text, pos)) = self.reading_footnote_preview.clone() else {
+            reset_entrance(ctx, Id::new("rm_fn_pop_enter"));
+            return;
+        };
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let screen = ctx.content_rect();
+        let enter = entrance_progress(ctx, Id::new("rm_fn_pop_enter"), 0.11);
+        let w = 328.0f32.min((screen.width() - 24.0).max(220.0));
+        let est_h = 128.0;
+        let px = (pos.x - w * 0.5).clamp(12.0, (screen.right() - w - 12.0).max(12.0));
+        let place_below = pos.y + 18.0 + est_h <= screen.bottom() - 12.0;
+        let py = if place_below {
+            pos.y + 16.0 - (1.0 - enter) * 4.0
+        } else {
+            (pos.y - est_h - 16.0 + (1.0 - enter) * 4.0).max(screen.top() + 12.0)
+        };
+        let resp = egui::Area::new(Id::new("rm_footnote_popover"))
+            .order(Order::Foreground)
+            .fixed_pos(Pos2::new(px, py))
+            .show(ctx, |ui| {
+                ui.multiply_opacity(enter);
+                let inner = Frame::NONE
+                    .fill(pal.bg_dropdown)
+                    .corner_radius(POPOVER_RADIUS)
+                    .stroke(Stroke::new(1.0, pal.dropdown_border))
+                    .shadow(pal.popover_shadow)
+                    .inner_margin(Margin::symmetric(16, 13))
+                    .show(ui, |ui| {
+                        ui.set_width(w - 32.0);
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        ui.label(
+                            RichText::new(if is_en { "Footnote" } else { "注释" })
+                                .font(caption())
+                                .color(pal.ink_muted),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&text).font(body()).color(pal.ink_primary),
+                            )
+                            .selectable(true),
+                        );
+                    });
+                paint_speech_bubble_beak(
+                    ui.painter(),
+                    inner.response.rect,
+                    pos.x,
+                    place_below,
+                    pal.bg_dropdown,
+                    pal.dropdown_border,
+                );
+            });
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            let ptr = ctx.input(|i| i.pointer.interact_pos()).unwrap_or(Pos2::ZERO);
+            if !resp.response.rect.contains(ptr) {
+                self.reading_footnote_preview = None;
+            }
+        }
+    }
+
+    /// Mode 1 (`ClickPopup` — default): Clean large-rounded Speech-Bubble Annotation Card with
+    /// triangular pointer beak `"小啾啾"` pointing directly at the clicked passage. Zero colored vertical lines.
+    fn show_reading_anno_inspector(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+        is_pdf: bool,
+    ) {
+        let Some((anno_id, anchor_pos)) = self.reading_inspect_anno else {
+            reset_entrance(ctx, Id::new("rm_anno_pop_enter"));
+            return;
+        };
+        let Some(anno_snap) = self.tabs[self.active_tab]
+            .annotations
+            .items
+            .iter()
+            .find(|a| a.id == anno_id)
+            .cloned()
+        else {
+            self.reading_inspect_anno = None;
+            return;
+        };
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let auto_save = self.settings.auto_save_annotations;
+        let screen = ctx.content_rect();
+        let enter = entrance_progress(ctx, Id::new("rm_anno_pop_enter"), 0.11);
+        let card_w = 328.0f32.min((screen.width() - 24.0).max(240.0));
+        let est_h = 196.0;
+        let px = (anchor_pos.x - card_w * 0.5)
+            .clamp(12.0, (screen.right() - card_w - 12.0).max(12.0));
+        let place_below = anchor_pos.y + 18.0 + est_h <= screen.bottom() - 12.0;
+        let py = if place_below {
+            anchor_pos.y + 16.0 - (1.0 - enter) * 4.0
+        } else {
+            (anchor_pos.y - est_h - 16.0 + (1.0 - enter) * 4.0).max(screen.top() + 12.0)
+        };
+
+        let mut comment = anno_snap.comment.clone();
+        let quote = anno_snap.summary_for(self.lang());
+        let mut close_pop = false;
+        let mut delete_anno = false;
+        let mut open_card = false;
+        let mut jump_orig = false;
+
+        let resp = egui::Area::new(Id::new(("rm_anno_inspector", anno_id)))
+            .order(Order::Foreground)
+            .fixed_pos(Pos2::new(px, py))
+            .show(ctx, |ui| {
+                ui.multiply_opacity(enter);
+                let inner = Frame::NONE
+                    .fill(pal.bg_dropdown)
+                    .corner_radius(POPOVER_RADIUS)
+                    .stroke(Stroke::new(1.0, pal.dropdown_border))
+                    .shadow(pal.popover_shadow)
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(card_w - 28.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
+
+                        // Top quiet utility strip: 5 color dots + minimal icon actions
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            for c in AnnoColor::ALL {
+                                let (cr, cresp) =
+                                    ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                                if c == anno_snap.color {
+                                    ui.painter().circle_stroke(
+                                        cr.center(),
+                                        8.0,
+                                        Stroke::new(1.4, c.stroke()),
+                                    );
+                                }
+                                ui.painter().circle_filled(cr.center(), 5.0, c.swatch());
+                                if cresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    let tab = &mut self.tabs[self.active_tab];
+                                    tab.annotations.set_color(anno_id, c);
+                                    tab.auto_save(auto_save);
+                                }
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon_button_sized(
+                                    ui,
+                                    pal,
+                                    Icon::Close,
+                                    Vec2::splat(24.0),
+                                    12.0,
+                                    false,
+                                    true,
+                                    if is_en { "Close" } else { "关闭" },
+                                )
+                                .clicked()
+                                {
+                                    close_pop = true;
+                                }
+                                if icon_button_sized(
+                                    ui,
+                                    pal,
+                                    Icon::Trash,
+                                    Vec2::splat(24.0),
+                                    12.5,
+                                    false,
+                                    true,
+                                    if is_en { "Delete" } else { "删除" },
+                                )
+                                .clicked()
+                                {
+                                    delete_anno = true;
+                                    close_pop = true;
+                                }
+                                if icon_button_sized(
+                                    ui,
+                                    pal,
+                                    Icon::SaveCard,
+                                    Vec2::splat(24.0),
+                                    13.0,
+                                    false,
+                                    true,
+                                    if is_en { "Excerpt Card" } else { "制作摘录卡片" },
+                                )
+                                .clicked()
+                                {
+                                    open_card = true;
+                                    close_pop = true;
+                                }
+                                if is_pdf
+                                    && icon_button_sized(
+                                        ui,
+                                        pal,
+                                        Icon::Document,
+                                        Vec2::splat(24.0),
+                                        13.0,
+                                        false,
+                                        true,
+                                        if is_en { "Original PDF" } else { "查看原版" },
+                                    )
+                                    .clicked()
+                                {
+                                    jump_orig = true;
+                                    close_pop = true;
+                                }
+                            });
+                        });
+
+                        // Clean muted excerpt reference (ZERO colored vertical bar!)
+                        if !quote.trim().is_empty() {
+                            let q_trunc =
+                                truncate_to_width(ui.painter(), &quote, &caption(), card_w - 32.0);
+                            ui.label(
+                                RichText::new(q_trunc)
+                                    .font(caption())
+                                    .color(pal.ink_muted),
+                            );
+                        }
+
+                        // Clean rounded note input inside the speech bubble
+                        let edit_resp = Frame::NONE
+                            .fill(pal.bg_input)
+                            .corner_radius(CONTROL_RADIUS)
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.add_sized(
+                                    Vec2::new(card_w - 48.0, 74.0),
+                                    TextEdit::multiline(&mut comment)
+                                        .id_salt(("rm_anno_note_edit", anno_id))
+                                        .frame(Frame::NONE)
+                                        .font(body())
+                                        .text_color(pal.ink_primary)
+                                        .hint_text(
+                                            RichText::new(if is_en {
+                                                "Write a note or thought…"
+                                            } else {
+                                                "写下批注或想法…"
+                                            })
+                                            .color(pal.ink_muted),
+                                        ),
+                                )
+                            })
+                            .inner;
+                        if edit_resp.changed() {
+                            let tab = &mut self.tabs[self.active_tab];
+                            tab.annotations.update_comment(anno_id, comment.clone());
+                            tab.auto_save(auto_save);
+                        }
+                    });
+                paint_speech_bubble_beak(
+                    ui.painter(),
+                    inner.response.rect,
+                    anchor_pos.x,
+                    place_below,
+                    pal.bg_dropdown,
+                    pal.dropdown_border,
+                );
+            });
+
+        if delete_anno {
+            let tab = &mut self.tabs[self.active_tab];
+            tab.annotations.remove_by_id(anno_id);
+            tab.auto_save(auto_save);
+        }
+        if open_card {
+            let doc_title = self.tabs[self.active_tab].display_name().to_owned();
+            let draft = card_studio::CardDraft::new(
+                quote,
+                comment,
+                anno_snap.tags.clone(),
+                doc_title,
+                anno_snap.page,
+                self.lang(),
+            );
+            self.open_card_studio(draft);
+        }
+        if jump_orig {
+            let y0 = anno_snap.anchor_norm()[1];
+            let tab = &mut self.tabs[self.active_tab];
+            tab.reading_mode = false;
+            self.immersive_engaged = false;
+            tab.jump_to_target(anno_snap.page, y0);
+        }
+
+        if close_pop {
+            self.reading_inspect_anno = None;
+        } else if ctx.input(|i| i.pointer.any_pressed()) {
+            let ptr = ctx.input(|i| i.pointer.interact_pos()).unwrap_or(Pos2::ZERO);
+            if !resp.response.rect.contains(ptr) {
+                self.reading_inspect_anno = None;
+            }
+        }
+    }
+
+    /// Mode 2 (`RightMargin`): Ultra-quiet per-page editorial marginalia.
+    /// - Strictly shows ONLY annotations & inline footnotes visible on the CURRENT page/spread
+    /// - Positioned directly at each passage's vertical Y coordinate (both Single-Column and Two-Column!)
+    /// - Zero header clutter, zero divider lines, zero colored vertical bars; controls fade in only on hover.
+    #[allow(clippy::too_many_arguments)]
+    fn render_reading_right_notes_panel(
+        &mut self,
+        ui: &mut Ui,
+        pal: &ThemePalette,
+        rc: &ReadingColors,
+        margin_rect: Rect,
+        anno_screen_y: &HashMap<u64, f32>,
+        visible_footnotes: &[(String, String, f32)],
+        is_en: bool,
+    ) {
+        let auto_save = self.settings.auto_save_annotations;
+        let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+        let mut next_hovered_anno: Option<u64> = None;
+
+        enum MarginEntry {
+            Anno { item: Annotation, target_y: f32 },
+            Footnote { key: String, body: String, target_y: f32 },
+        }
+        impl MarginEntry {
+            fn target_y(&self) -> f32 {
+                match self {
+                    Self::Anno { target_y, .. } | Self::Footnote { target_y, .. } => *target_y,
+                }
+            }
+        }
+
+        let mut entries: Vec<MarginEntry> = self.tabs[self.active_tab]
+            .annotations
+            .items
+            .iter()
+            .filter_map(|a| {
+                let &sy = anno_screen_y.get(&a.id)?;
+                Some(MarginEntry::Anno {
+                    item: a.clone(),
+                    target_y: sy,
+                })
+            })
+            .collect();
+
+        for (k, body, sy) in visible_footnotes {
+            entries.push(MarginEntry::Footnote {
+                key: k.clone(),
+                body: body.clone(),
+                target_y: *sy,
+            });
+        }
+        if entries.is_empty() {
+            self.reading_hovered_anno = None;
+            return;
+        }
+        entries.sort_by(|a, b| a.target_y().total_cmp(&b.target_y()));
+
+        let mut delete_id: Option<u64> = None;
+        let mut open_card: Option<Annotation> = None;
+        let mut set_color: Option<(u64, AnnoColor)> = None;
+        let mut update_comment: Option<(u64, String)> = None;
+
+        let inner_w = (margin_rect.width() - 22.0).max(130.0);
+        let mut next_min_y = margin_rect.top() + 24.0;
+
+        for (ei, entry) in entries.into_iter().enumerate() {
+            let y_pos = (entry.target_y() - 10.0)
+                .max(next_min_y)
+                .min((margin_rect.bottom() - 48.0).max(next_min_y));
+            let slot_rect = Rect::from_min_max(
+                Pos2::new(margin_rect.left() + 8.0, y_pos),
+                Pos2::new(margin_rect.left() + 8.0 + inner_w, margin_rect.bottom() - 12.0),
+            );
+            if slot_rect.height() < 24.0 {
+                break;
+            }
+
+            let used_bottom = ui
+                .scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt(("rm_marg_slot", ei))
+                        .max_rect(slot_rect)
+                        .layout(Layout::top_down(Align::Min)),
+                    |ui| match entry {
+                        MarginEntry::Footnote { key, body, .. } => {
+                            ui.set_width(inner_w);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            let tag_lbl = if is_en {
+                                format!("Note · {key}")
+                            } else {
+                                format!("注 · {key}")
+                            };
+                            ui.label(
+                                RichText::new(tag_lbl)
+                                    .font(caption())
+                                    .color(with_alpha_factor(rc.ink_muted, 0.72)),
+                            );
+                            let resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new(body)
+                                        .font(caption())
+                                        .color(with_alpha_factor(rc.ink_secondary, 0.88)),
+                                )
+                                .selectable(true),
+                            );
+                            resp.rect.bottom()
+                        }
+                        MarginEntry::Anno { item, .. } => {
+                            let is_editing = self.reading_margin_editing_id == Some(item.id);
+                            let quote = item.summary_for(self.lang());
+                            let probe_rect = Rect::from_min_size(
+                                Pos2::new(slot_rect.left() - 6.0, slot_rect.top() - 4.0),
+                                Vec2::new(inner_w + 12.0, 90.0),
+                            );
+                            let item_hov = hover_pos.is_some_and(|p| probe_rect.contains(p));
+                            let ctrl_t = ui.ctx().animate_bool_with_time(
+                                Id::new(("rm_marg_ctrl", item.id)),
+                                item_hov || is_editing,
+                                motion_duration(ui.ctx(), 0.11),
+                            );
+
+                            let card_resp = Frame::NONE
+                                .fill(if item_hov || is_editing {
+                                    with_alpha_factor(rc.divider, 0.55)
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .corner_radius(CONTROL_RADIUS)
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width((inner_w - 16.0).max(110.0));
+                                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+
+                                    // Quiet excerpt anchor (ZERO vertical colored bars!)
+                                    if !quote.is_empty() {
+                                        let q_shown = truncate_to_width(
+                                            ui.painter(),
+                                            &quote,
+                                            &caption(),
+                                            (inner_w - 18.0).max(80.0),
+                                        );
+                                        let qresp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(q_shown)
+                                                        .font(caption())
+                                                        .color(with_alpha_factor(
+                                                            rc.ink_muted,
+                                                            if item_hov { 0.88 } else { 0.56 },
+                                                        )),
+                                                )
+                                                .sense(Sense::click()),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand);
+                                        if qresp.clicked() {
+                                            self.reading_margin_editing_id = Some(item.id);
+                                        }
+                                    }
+
+                                    // Note text (monochrome editorial ink, inline click-to-edit)
+                                    if is_editing {
+                                        let mut buf = item.comment.clone();
+                                        let ed = ui.add(
+                                            TextEdit::multiline(&mut buf)
+                                                .id_salt(("rm_margin_ed", item.id))
+                                                .desired_rows(2)
+                                                .desired_width((inner_w - 18.0).max(100.0))
+                                                .frame(Frame::NONE)
+                                                .font(caption())
+                                                .text_color(rc.ink_primary)
+                                                .hint_text(
+                                                    RichText::new(if is_en {
+                                                        "Write a note…"
+                                                    } else {
+                                                        "写下批注…"
+                                                    })
+                                                    .color(with_alpha_factor(rc.ink_muted, 0.65)),
+                                                ),
+                                        );
+                                        if ed.changed() {
+                                            update_comment = Some((item.id, buf));
+                                        }
+                                    } else if !item.comment.trim().is_empty() {
+                                        let nresp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(item.comment.trim())
+                                                        .font(caption())
+                                                        .color(rc.ink_secondary),
+                                                )
+                                                .sense(Sense::click()),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand);
+                                        if nresp.clicked() {
+                                            self.reading_margin_editing_id = Some(item.id);
+                                        }
+                                    } else if ctrl_t > 0.05 {
+                                        let nresp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(if is_en {
+                                                        "Add note…"
+                                                    } else {
+                                                        "添加批注…"
+                                                    })
+                                                    .font(caption())
+                                                    .color(with_alpha_factor(
+                                                        rc.ink_muted,
+                                                        0.68 * ctrl_t,
+                                                    )),
+                                                )
+                                                .sense(Sense::click()),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand);
+                                        if nresp.clicked() {
+                                            self.reading_margin_editing_id = Some(item.id);
+                                        }
+                                    }
+
+                                    // Hover-only quiet action strip
+                                    if ctrl_t > 0.05 {
+                                        ui.scope(|ui| {
+                                            ui.multiply_opacity(ctrl_t);
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 3.0;
+                                                for c in AnnoColor::ALL {
+                                                    let (cr, cresp) = ui.allocate_exact_size(
+                                                        Vec2::splat(15.0),
+                                                        Sense::click(),
+                                                    );
+                                                    let rad = if c == item.color { 4.2 } else { 3.2 };
+                                                    ui.painter().circle_filled(
+                                                        cr.center(),
+                                                        rad,
+                                                        with_alpha_factor(
+                                                            c.swatch(),
+                                                            if c == item.color { 0.95 } else { 0.55 },
+                                                        ),
+                                                    );
+                                                    if cresp
+                                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                                        .clicked()
+                                                    {
+                                                        set_color = Some((item.id, c));
+                                                    }
+                                                }
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if icon_button_sized(
+                                                            ui,
+                                                            pal,
+                                                            Icon::Trash,
+                                                            Vec2::splat(19.0),
+                                                            10.5,
+                                                            false,
+                                                            true,
+                                                            if is_en { "Delete" } else { "删除" },
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            delete_id = Some(item.id);
+                                                        }
+                                                        if icon_button_sized(
+                                                            ui,
+                                                            pal,
+                                                            Icon::SaveCard,
+                                                            Vec2::splat(19.0),
+                                                            11.0,
+                                                            false,
+                                                            true,
+                                                            if is_en {
+                                                                "Excerpt Card"
+                                                            } else {
+                                                                "制作摘录卡片"
+                                                            },
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            open_card = Some(item.clone());
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    }
+                                })
+                                .response;
+
+                            if card_resp.hovered()
+                                || hover_pos.is_some_and(|p| card_resp.rect.expand(4.0).contains(p))
+                            {
+                                next_hovered_anno = Some(item.id);
+                            }
+                            card_resp.rect.bottom()
+                        }
+                    },
+                )
+                .inner;
+
+            next_min_y = used_bottom + 10.0;
+        }
+
+        if self.reading_margin_editing_id.is_some()
+            && ui.ctx().input(|i| i.pointer.primary_pressed())
+            && hover_pos.is_some_and(|p| !margin_rect.contains(p))
+        {
+            self.reading_margin_editing_id = None;
+        }
+
+        if let Some((id, c)) = set_color {
+            let tab = &mut self.tabs[self.active_tab];
+            tab.annotations.set_color(id, c);
+            tab.auto_save(auto_save);
+        }
+        if let Some((id, txt)) = update_comment {
+            let tab = &mut self.tabs[self.active_tab];
+            tab.annotations.update_comment(id, txt);
+            tab.auto_save(auto_save);
+        }
+        if let Some(id) = delete_id {
+            let tab = &mut self.tabs[self.active_tab];
+            tab.annotations.remove_by_id(id);
+            tab.auto_save(auto_save);
+            if self.reading_margin_editing_id == Some(id) {
+                self.reading_margin_editing_id = None;
+            }
+        }
+        if let Some(item) = open_card {
+            let doc_title = self.tabs[self.active_tab].display_name().to_owned();
+            let draft = card_studio::CardDraft::new(
+                item.summary_for(self.lang()),
+                item.comment,
+                item.tags,
+                doc_title,
+                item.page,
+                self.lang(),
+            );
+            self.open_card_studio(draft);
+        }
+
+        self.reading_hovered_anno = next_hovered_anno;
+    }
+
+    /// High-craft Reading Appearance & Personalization Popover (`Aa`):
+    /// Generous spacing, unified segmented tracks, tactile paper tiles, and full personalization
+    /// (Font Picker, Text Size, Line Spacing, Paragraph Spacing, Margins/Width, Columns, Notes Mode,
+    /// First-Line Indent, Auto-Immersive, and Paper Tone).
+    pub(super) fn reading_typography_popover(&mut self, ui: &mut Ui, pal: &ThemePalette) -> bool {
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let mut dirty = false;
+        let mut tone_changed = false;
+        let w = ui.available_width();
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 10.0);
+
+        // 1) Font Family Cards (spacious 2-column grid, never crowded into corners)
+        ui.label(
+            RichText::new(if is_en { "Typeface" } else { "阅读字体" })
+                .font(caption())
+                .color(pal.ink_muted),
+        );
+        let choices = available_reading_fonts();
+        let cur_fam = self
+            .settings
+            .reading_typography
+            .resolved_font_family()
+            .to_owned();
+        let font_items: Vec<(String, String)> = if choices.len() <= 2 {
+            vec![
+                ("sans".into(), if is_en { "Noto Sans".into() } else { "默认黑体".into() }),
+                ("serif".into(), if is_en { "System Serif".into() } else { "系统宋体".into() }),
+            ]
+        } else {
+            choices
+                .iter()
+                .map(|c| {
+                    (
+                        c.id.clone(),
+                        if is_en { c.label_en.clone() } else { c.label_zh.clone() },
+                    )
+                })
+                .collect()
+        };
+        let card_gap = 6.0;
+        let card_w = ((w - card_gap) * 0.5).floor();
+        for pair in font_items.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = card_gap;
+                for (id, lbl) in pair {
+                    let active = cur_fam == *id;
+                    let (r, resp) =
+                        ui.allocate_exact_size(Vec2::new(card_w, 34.0), Sense::click());
+                    let bg = if active {
+                        pal.brand_accent_soft
+                    } else if resp.hovered() {
+                        pal.hover_gray
+                    } else {
+                        pal.bg_subtle
+                    };
+                    ui.painter().rect_filled(r, CONTROL_RADIUS, bg);
+                    if active {
+                        ui.painter().rect_stroke(
+                            r,
+                            CONTROL_RADIUS,
+                            Stroke::new(1.1, pal.brand_accent),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    ui.painter().text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        lbl,
+                        reading_font_named(13.0, id, active),
+                        if active { pal.accent_ink } else { pal.ink_primary },
+                    );
+                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !active {
+                        self.settings.reading_typography.font_family = id.clone();
+                        self.settings.reading_typography.serif = id == "serif";
+                        dirty = true;
+                    }
+                }
+            });
+        }
+
+        // 2) Full-Width Segmented Text Size Stepper (`[ A-  |  18 pt · 100%  |  A+ ]`)
+        {
+            let cur_fs = self.settings.reading_typography.font_size;
+            let cur_step = ((cur_fs / 18.0) * 10.0).round();
+            let pct = ((cur_fs / 18.0) * 100.0).round() as i32;
+            let (track_r, _) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::hover());
+            ui.painter().rect_filled(track_r, CONTROL_RADIUS, pal.bg_subtle);
+            let btn_w = 56.0;
+            let minus_r = Rect::from_min_size(track_r.min, Vec2::new(btn_w, 32.0));
+            let plus_r = Rect::from_min_size(
+                Pos2::new(track_r.right() - btn_w, track_r.top()),
+                Vec2::new(btn_w, 32.0),
+            );
+            let mid_r = Rect::from_min_max(
+                Pos2::new(minus_r.right(), track_r.top()),
+                Pos2::new(plus_r.left(), track_r.bottom()),
+            );
+            let can_dec = cur_fs > 12.8;
+            let can_inc = cur_fs < 33.8;
+            let mresp = ui.interact(
+                minus_r,
+                Id::new("aa_fs_dec"),
+                if can_dec { Sense::click() } else { Sense::hover() },
+            );
+            let presp = ui.interact(
+                plus_r,
+                Id::new("aa_fs_inc"),
+                if can_inc { Sense::click() } else { Sense::hover() },
+            );
+            let cresp = ui
+                .interact(mid_r, Id::new("aa_fs_reset"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(if is_en { "Reset to 100%" } else { "点击还原默认字号" });
+            if can_dec && mresp.hovered() {
+                ui.painter().rect_filled(minus_r.shrink(2.0), CONTROL_RADIUS, pal.hover_gray);
+            }
+            if can_inc && presp.hovered() {
+                ui.painter().rect_filled(plus_r.shrink(2.0), CONTROL_RADIUS, pal.hover_gray);
+            }
+            ui.painter().text(
+                minus_r.center(),
+                Align2::CENTER_CENTER,
+                "A-",
+                body(),
+                if can_dec { pal.ink_primary } else { pal.ink_muted },
+            );
+            ui.painter().text(
+                plus_r.center(),
+                Align2::CENTER_CENTER,
+                "A+",
+                body(),
+                if can_inc { pal.ink_primary } else { pal.ink_muted },
+            );
+            ui.painter().text(
+                mid_r.center(),
+                Align2::CENTER_CENTER,
+                format!("{:.0} pt  ·  {pct}%", cur_fs),
+                tabular_caption(),
+                if cresp.hovered() { pal.ink_primary } else { pal.ink_secondary },
+            );
+            if can_dec && mresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                let next = (cur_step - 1.0).clamp(7.0, 19.0);
+                self.settings.reading_typography.font_size = (next * 1.8).clamp(12.6, 34.2);
+                dirty = true;
+            }
+            if can_inc && presp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                let next = (cur_step + 1.0).clamp(7.0, 19.0);
+                self.settings.reading_typography.font_size = (next * 1.8).clamp(12.6, 34.2);
+                dirty = true;
+            }
+            if cresp.clicked() && (cur_fs - 18.0).abs() > 0.1 {
+                self.settings.reading_typography.font_size = 18.0;
+                dirty = true;
+            }
+        }
+
+        // 3) Unified Segmented Control Rows (Line Spacing, Paragraph Spacing, Margins/Width, Layout, Notes)
+        let seg_w = 186.0f32.min(w - 72.0);
+        // Line Spacing
+        if let Some(v) = typo_segmented_row(
+            ui,
+            pal,
+            if is_en { "Line Space" } else { "行距" },
+            seg_w,
+            &[
+                (1.48f32, if is_en { "Tight" } else { "紧凑" }),
+                (1.78f32, if is_en { "Normal" } else { "适中" }),
+                (2.04f32, if is_en { "Wide" } else { "宽松" }),
+            ],
+            |v| (self.settings.reading_typography.line_height - *v).abs() < 0.12,
+        ) {
+            self.settings.reading_typography.line_height = v;
+            dirty = true;
+        }
+        // Paragraph Spacing
+        if let Some(v) = typo_segmented_row(
+            ui,
+            pal,
+            if is_en { "Paragraph" } else { "段距" },
+            seg_w,
+            &[
+                (0.65f32, if is_en { "Tight" } else { "紧凑" }),
+                (1.0f32, if is_en { "Normal" } else { "适中" }),
+                (1.45f32, if is_en { "Wide" } else { "宽松" }),
+            ],
+            |v| (self.settings.reading_typography.paragraph_spacing - *v).abs() < 0.18,
+        ) {
+            self.settings.reading_typography.paragraph_spacing = v;
+            dirty = true;
+        }
+        // Page Margins & Column Width
+        if let Some((cw, pm)) = typo_segmented_row(
+            ui,
+            pal,
+            if is_en { "Margins" } else { "页边距" },
+            seg_w,
+            &[
+                ((820.0f32, 0.72f32), if is_en { "Narrow" } else { "窄" }),
+                ((680.0f32, 1.0f32), if is_en { "Medium" } else { "适中" }),
+                ((560.0f32, 1.32f32), if is_en { "Wide" } else { "宽" }),
+            ],
+            |(cw, _)| (self.settings.reading_typography.column_width - *cw).abs() < 55.0,
+        ) {
+            self.settings.reading_typography.column_width = cw;
+            self.settings.reading_typography.page_margin = pm;
+            dirty = true;
+        }
+        // Columns / Spread Layout
+        if let Some(lay) = typo_segmented_row(
+            ui,
+            pal,
+            if is_en { "Layout" } else { "排版" },
+            seg_w,
+            &[
+                (ReadingLayout::Auto, if is_en { "Auto" } else { "自适应" }),
+                (ReadingLayout::Single, if is_en { "1-Col" } else { "单栏" }),
+                (ReadingLayout::TwoColumn, if is_en { "2-Col" } else { "双栏" }),
+            ],
+            |l| self.settings.reading_typography.layout == *l,
+        ) {
+            self.settings.reading_typography.layout = lay;
+            dirty = true;
+        }
+        // Annotation Display Mode (Default Speech Bubble vs Right Margin)
+        if let Some(mode) = typo_segmented_row(
+            ui,
+            pal,
+            if is_en { "Notes" } else { "批注" },
+            seg_w,
+            &[
+                (ReadingNoteDisplay::ClickPopup, if is_en { "Bubble" } else { "气泡显示" }),
+                (ReadingNoteDisplay::RightMargin, if is_en { "Margin" } else { "右侧伴读" }),
+            ],
+            |m| self.settings.reading_typography.note_display == *m,
+        ) {
+            self.settings.reading_typography.note_display = mode;
+            self.reading_inspect_anno = None;
+            dirty = true;
+        }
+
+        hairline_h(ui, pal);
+
+        // 4) Personalization Toggle Switches (First-Line Indent + Auto-Immersive)
+        if typo_switch_row(
+            ui,
+            pal,
+            "aa_sw_indent",
+            if is_en { "First-Line Indent" } else { "段落首行缩进" },
+            self.settings.reading_typography.first_line_indent,
+        ) {
+            self.settings.reading_typography.first_line_indent =
+                !self.settings.reading_typography.first_line_indent;
+            dirty = true;
+        }
+        if typo_switch_row(
+            ui,
+            pal,
+            "aa_sw_imm",
+            if is_en { "Auto-Immersive Bar" } else { "自动隐藏顶栏" },
+            self.settings.auto_immersive,
+        ) {
+            self.settings.auto_immersive = !self.settings.auto_immersive;
+            if !self.settings.auto_immersive {
+                self.immersive_engaged = false;
+                self.immersive_peek = false;
+            }
+            dirty = true;
+        }
+
+        hairline_h(ui, pal);
+
+        // 5) Paper Tone Tactile Tiles (4 full-width tiles with crisp labels)
+        let is_flow_book = self
+            .current_tab()
+            .and_then(|t| t.meta.as_ref())
+            .is_some_and(|m| m.kind.is_flow_native());
+        let cur_tone = self
+            .current_tab()
+            .map(|t| self.effective_paper_tone_for_tab(t))
+            .unwrap_or(self.settings.paper_tone);
+        ui.horizontal(|ui| {
+            let tgap = 6.0;
+            let tw = ((w - tgap * 3.0) / 4.0).floor();
+            ui.spacing_mut().item_spacing.x = tgap;
+            for tone in PaperTone::ALL {
+                let active = cur_tone == tone;
+                let (bg, fg, lbl) = match tone {
+                    PaperTone::PureWhite => (
+                        Color32::from_rgb(252, 252, 250),
+                        Color32::from_rgb(36, 36, 40),
+                        if is_en { "White" } else { "纯白" },
+                    ),
+                    PaperTone::WarmPaper => (
+                        Color32::from_rgb(245, 236, 215),
+                        Color32::from_rgb(56, 44, 28),
+                        if is_en { "Warm" } else { "暖纸" },
+                    ),
+                    PaperTone::SoftGray => (
+                        Color32::from_rgb(228, 230, 233),
+                        Color32::from_rgb(42, 44, 48),
+                        if is_en { "Gray" } else { "柔灰" },
+                    ),
+                    PaperTone::NightInvert => (
+                        Color32::from_rgb(26, 28, 32),
+                        Color32::from_rgb(218, 220, 226),
+                        if is_en { "Night" } else { "夜间" },
+                    ),
+                };
+                let (tr, resp) = ui.allocate_exact_size(Vec2::new(tw, 32.0), Sense::click());
+                ui.painter().rect_filled(tr, CONTROL_RADIUS, bg);
+                ui.painter().rect_stroke(
+                    tr,
+                    CONTROL_RADIUS,
+                    Stroke::new(
+                        if active { 1.6 } else { 0.8 },
+                        if active { pal.brand_accent } else { pal.line_strong },
+                    ),
+                    StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    tr.center(),
+                    Align2::CENTER_CENTER,
+                    lbl,
+                    caption(),
+                    fg,
+                );
+                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !active {
+                    if is_flow_book {
+                        self.settings.book_paper_tone = Some(tone);
+                        if let Some(tab) = self.current_tab_mut() {
+                            tab.paper_tone_override = Some(tone);
+                        }
+                    } else {
+                        self.settings.paper_tone = tone;
+                        if let Some(tab) = self.current_tab_mut() {
+                            tab.paper_tone_override = None;
+                        }
+                    }
+                    dirty = true;
+                    tone_changed = true;
+                }
+            }
+        });
+
+        if dirty {
+            self.settings.save();
+        }
+        if tone_changed {
+            if is_flow_book {
+                for tab in &mut self.tabs {
+                    if tab.meta.as_ref().is_some_and(|m| m.kind.is_flow_native()) {
+                        tab.invalidate_flow_slices();
+                        tab.reading_layout_cache = None;
+                    }
+                }
+            } else {
+                for tab in &mut self.tabs {
+                    tab.invalidate_page_textures();
+                    tab.invalidate_flow_slices();
+                }
+                if let Some(sp) = &mut self.split_pane {
+                    sp.invalidate_regions();
+                }
+                self.invalidate_all_link_previews();
+            }
+        }
+        false
+    }
+}
+
+/// Compute screen-space per-row rectangles for character span `[c0, c1)` inside a galley slice.
+fn galley_span_rects(
+    galley: &egui::Galley,
+    galley_origin: Pos2,
+    row_start: usize,
+    row_end: usize,
+    c0: usize,
+    c1: usize,
+) -> Vec<Rect> {
+    let mut out = Vec::new();
+    let total_chars = galley.text().chars().count();
+    let lo = c0.min(total_chars);
+    let hi = c1.min(total_chars);
+    if lo >= hi {
+        return out;
+    }
+    let r0 = galley.pos_from_cursor(egui::text::CCursor::new(lo));
+    let r1 = galley.pos_from_cursor(egui::text::CCursor::new(hi));
+
+    for r_idx in row_start..row_end.min(galley.rows.len()) {
+        let rr = galley.rows[r_idx].rect();
+        if rr.bottom() <= r0.top() + 1.0 || rr.top() >= r1.bottom() - 1.0 {
+            continue;
+        }
+        let on_start = r0.center().y >= rr.top() - 1.0 && r0.center().y <= rr.bottom() + 1.0;
+        let on_end = r1.center().y >= rr.top() - 1.0 && r1.center().y <= rr.bottom() + 1.0;
+        let x0 = if on_start { r0.left() } else { rr.left() };
+        let x1 = if on_end { r1.left() } else { rr.right() };
+        if x1 > x0 + 0.5 {
+            out.push(Rect::from_min_max(
+                galley_origin + Vec2::new(x0, rr.top()),
+                galley_origin + Vec2::new(x1, rr.bottom()),
+            ));
+        }
+    }
+    out
+}
+
+/// Paint smooth, seam-free per-row highlight rectangles behind text (never splits across CJK/ASCII fonts!).
+#[allow(clippy::too_many_arguments)]
+fn paint_live_annotation_fills(
+    painter: &egui::Painter,
+    galley: &egui::Galley,
+    galley_origin: Pos2,
+    row_start: usize,
+    row_end: usize,
+    annos: &[LiveAnnoSpan],
+    hovered_anno_id: Option<u64>,
+    dark_paper: bool,
+    anno_screen_y: &mut HashMap<u64, f32>,
+) {
+    for a in annos {
+        let is_hov = hovered_anno_id == Some(a.anno_id);
+        let rects = galley_span_rects(galley, galley_origin, row_start, row_end, a.char_start, a.char_end);
+        if let Some(first) = rects.first() {
+            anno_screen_y.entry(a.anno_id).or_insert(first.center().y);
+        }
+        if a.is_highlight {
+            let base = if dark_paper {
+                let rgb = a.color.highlight_dark_paper_rgb();
+                Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], if is_hov { 215 } else { 170 })
+            } else {
+                let mut f = a.color.highlight_fill();
+                if is_hov {
+                    f = with_alpha_factor(f, 1.45);
+                }
+                f
+            };
+            for r in rects {
+                // Tighten vertically slightly for refined editorial highlighter look
+                let tight = Rect::from_min_max(
+                    Pos2::new(r.left() - 1.0, r.top() + 1.5),
+                    Pos2::new(r.right() + 1.0, r.bottom() - 1.5),
+                );
+                painter.rect_filled(tight, 3.0, base);
+            }
+        } else if is_hov {
+            // Soft hover tint on dashed-underlined note passages when hovering the corresponding note in margin
+            let tint = with_alpha_factor(a.color.swatch(), if dark_paper { 0.22 } else { 0.14 });
+            for r in rects {
+                painter.rect_filled(r.shrink2(Vec2::new(0.0, 1.5)), 3.0, tint);
+            }
+        }
+    }
+}
+
+/// Paint understated dashed underlines (notes), solid underlines, and strikeouts over text baselines.
+#[allow(clippy::too_many_arguments)]
+fn paint_live_annotation_strokes(
+    painter: &egui::Painter,
+    galley: &egui::Galley,
+    galley_origin: Pos2,
+    row_start: usize,
+    row_end: usize,
+    annos: &[LiveAnnoSpan],
+    hovered_anno_id: Option<u64>,
+    anno_screen_y: &mut HashMap<u64, f32>,
+) {
+    for a in annos {
+        if !a.is_dashed_note && !a.is_underline && !a.is_strike {
+            continue;
+        }
+        let is_hov = hovered_anno_id == Some(a.anno_id);
+        let rects = galley_span_rects(galley, galley_origin, row_start, row_end, a.char_start, a.char_end);
+        if let Some(first) = rects.first() {
+            anno_screen_y.entry(a.anno_id).or_insert(first.center().y);
+        }
+        let col = with_alpha_factor(a.color.swatch(), if is_hov { 0.95 } else { 0.72 });
+        let width = if is_hov { 1.7 } else { 1.3 };
+        for r in rects {
+            if a.is_strike {
+                let y = r.center().y;
+                painter.line_segment(
+                    [Pos2::new(r.left(), y), Pos2::new(r.right(), y)],
+                    Stroke::new(width, col),
+                );
+            } else if a.is_dashed_note {
+                let y = (r.bottom() - 1.5).round() + 0.5;
+                paint_dashed_hline(painter, r.left(), r.right(), y, Stroke::new(width, col));
+            } else if a.is_underline {
+                let y = (r.bottom() - 1.5).round() + 0.5;
+                painter.line_segment(
+                    [Pos2::new(r.left(), y), Pos2::new(r.right(), y)],
+                    Stroke::new(width, col),
+                );
+            }
+        }
+    }
+}
+
+fn paint_dashed_hline(painter: &egui::Painter, x0: f32, x1: f32, y: f32, stroke: Stroke) {
+    const DASH: f32 = 4.0;
+    const GAP: f32 = 3.0;
+    let mut x = x0;
+    while x < x1 {
+        let end = (x + DASH).min(x1);
+        painter.line_segment([Pos2::new(x, y), Pos2::new(end, y)], stroke);
+        x += DASH + GAP;
+    }
+}
+
+/// Match annotations to a specific `FlowBlock` with 100% precision:
+/// 1. Exact `flow_span` when created in Reading Mode (zero bleeding into adjacent paragraphs!).
+/// 2. Exact substring match when imported from PDF canvas / older sidecar.
+/// 3. Strict containment fallback ONLY for text-less PDF highlights (never on flow-native docs!).
+fn match_block_annotations_live(
+    bi: usize,
+    blk: &FlowBlock,
+    annos: &[Annotation],
+    is_flow_native: bool,
+) -> Vec<LiveAnnoSpan> {
+    let anchor = blk.anchor();
+    let plain = blk.plain_text();
+    let total_chars = plain.chars().count();
+    if total_chars == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+
+    for a in annos {
+        let (text, rects, is_hl, is_ul, ul_w, is_st) = match &a.kind {
+            AnnotationKind::Highlight { text, rects } => {
+                (text.as_str(), rects.as_slice(), true, false, 0.0, false)
+            }
+            AnnotationKind::Underline { text, rects, width } => {
+                (text.as_str(), rects.as_slice(), false, true, *width, false)
+            }
+            AnnotationKind::Strikeout { text, rects, .. } => {
+                (text.as_str(), rects.as_slice(), false, false, 0.0, true)
+            }
+            _ => continue,
+        };
+        // Explicit Underline (`width = 2.0`) NEVER degrades into dashed even after adding a note!
+        // Only fresh notes created on plain text (`width <= 1.25`) render as subtle dashed underlines.
+        let is_dashed_note = is_ul && ul_w <= 1.25;
+
+        // 1) Authoritative exact `FlowSpan` match (immune to duplicate words or adjacent block y-overlap)
+        if let Some(span) = a.flow_span {
+            if bi >= span.start_block && bi <= span.end_block {
+                let c0 = if bi == span.start_block {
+                    span.start_char.min(total_chars)
+                } else {
+                    0
+                };
+                let c1 = if bi == span.end_block {
+                    span.end_char.min(total_chars)
+                } else {
+                    total_chars
+                };
+                if c0 < c1 {
+                    out.push(LiveAnnoSpan {
+                        anno_id: a.id,
+                        color: a.color,
+                        char_start: c0,
+                        char_end: c1,
+                        is_highlight: is_hl,
+                        is_dashed_note,
+                        is_underline: is_ul && !is_dashed_note,
+                        is_strike: is_st,
+                    });
+                }
+            }
+            continue;
+        }
+
+        // 2) Legacy / PDF-canvas annotation: must be on same page
+        if a.page != anchor.page {
+            continue;
+        }
+        let needle = text.trim();
+        if !needle.is_empty() {
+            if let Some(b0) = plain.find(needle) {
+                let c0 = plain[..b0].chars().count();
+                let c1 = c0 + needle.chars().count();
+                if c0 < c1 {
+                    out.push(LiveAnnoSpan {
+                        anno_id: a.id,
+                        color: a.color,
+                        char_start: c0,
+                        char_end: c1,
+                        is_highlight: is_hl,
+                        is_dashed_note,
+                        is_underline: is_ul && !is_dashed_note,
+                        is_strike: is_st,
+                    });
+                }
+                continue;
+            }
+            if needle.contains('\n')
+                && let Some((b0, len)) = needle
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| l.len() >= 3)
+                    .find_map(|l| plain.find(l).map(|p| (p, l.len())))
+            {
+                let c0 = plain[..b0].chars().count();
+                let c1 = c0 + plain[b0..b0 + len].chars().count();
+                if c0 < c1 {
+                    out.push(LiveAnnoSpan {
+                        anno_id: a.id,
+                        color: a.color,
+                        char_start: c0,
+                        char_end: c1,
+                        is_highlight: is_hl,
+                        is_dashed_note,
+                        is_underline: is_ul && !is_dashed_note,
+                        is_strike: is_st,
+                    });
+                }
+            }
+            // NEVER fall back to loose vertical y-overlap when `needle` is non-empty!
+            continue;
+        }
+
+        // 3) Text-less area highlight on PDF only: strict containment without bleeding tolerance
+        if !is_flow_native
+            && let Some(first_r) = rects.first()
+        {
+            let cy = (first_r.y0 + first_r.y1) * 0.5;
+            if anchor.norm_rect.height() > 0.001
+                && cy >= anchor.norm_rect.y0
+                && cy <= anchor.norm_rect.y1
+            {
+                out.push(LiveAnnoSpan {
+                    anno_id: a.id,
+                    color: a.color,
+                    char_start: 0,
+                    char_end: total_chars,
+                    is_highlight: is_hl,
+                    is_dashed_note,
+                    is_underline: is_ul && !is_dashed_note,
+                    is_strike: is_st,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn find_link_at_char(blk: &FlowBlock, char_idx: usize) -> Option<&FlowLinkTarget> {
+    let runs = blk.runs()?;
+    let mut cur = 0usize;
+    for run in runs {
+        let len = run.text.chars().count();
+        if char_idx >= cur && char_idx < cur + len {
+            return run.link.as_ref();
+        }
+        cur += len;
+    }
+    None
+}
+
+fn find_slice_containing(slices: &[RenderedTextSlice], pos: Pos2) -> Option<&RenderedTextSlice> {
+    slices.iter().find(|s| s.clip_rect.contains(pos))
+}
+
+fn find_closest_slice(slices: &[RenderedTextSlice], pos: Pos2) -> Option<&RenderedTextSlice> {
+    if let Some(exact) = find_slice_containing(slices, pos) {
+        return Some(exact);
+    }
+    slices.iter().min_by(|a, b| {
+        let da = rect_point_dist_sq(a.clip_rect, pos);
+        let db = rect_point_dist_sq(b.clip_rect, pos);
+        da.total_cmp(&db)
+    })
+}
+
+fn rect_point_dist_sq(r: Rect, p: Pos2) -> f32 {
+    let dx = (p.x - r.right()).max(r.left() - p.x).max(0.0);
+    let dy = (p.y - r.bottom()).max(r.top() - p.y).max(0.0);
+    dx * dx * 4.0 + dy * dy
+}
+
+fn find_anno_at_char(slice: &RenderedTextSlice, char_idx: usize) -> Option<u64> {
+    slice.annos.iter().find_map(|a| {
+        (char_idx >= a.char_start && char_idx <= a.char_end).then_some(a.anno_id)
+    })
+}
+
+fn expand_word_bounds(text: &str, char_idx: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let idx = char_idx.min(chars.len() - 1);
+    let ch = chars[idx];
+    let is_ascii_word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if is_ascii_word(ch) {
+        let mut lo = idx;
+        while lo > 0 && is_ascii_word(chars[lo - 1]) {
+            lo -= 1;
+        }
+        let mut hi = idx + 1;
+        while hi < chars.len() && is_ascii_word(chars[hi]) {
+            hi += 1;
+        }
+        return (lo, hi);
+    }
+    let is_sep = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '，' | '。' | '、' | '！' | '？' | '；' | '：' | '（' | '）' | '《' | '》' | '“'
+                    | '”' | '‘' | '’' | ',' | '.' | '!' | '?' | ';' | ':' | '(' | ')' | '"' | '\''
+            )
+    };
+    if is_sep(ch) {
+        return (idx, (idx + 1).min(chars.len()));
+    }
+    let mut lo = idx;
+    while lo > 0 && !is_sep(chars[lo - 1]) && idx - lo < 10 {
+        lo -= 1;
+    }
+    let mut hi = idx + 1;
+    while hi < chars.len() && !is_sep(chars[hi]) && hi - lo < 18 {
+        hi += 1;
+    }
+    (lo, hi)
+}
+
+fn extract_selection_text(flow: &FlowDocument, lo: FlowTextPos, hi: FlowTextPos) -> String {
+    if lo >= hi || flow.blocks.is_empty() {
+        return String::new();
+    }
+    let b0 = lo.block_idx.min(flow.blocks.len() - 1);
+    let b1 = hi.block_idx.min(flow.blocks.len() - 1);
+    let mut out = String::new();
+    for bi in b0..=b1 {
+        let plain = flow.blocks[bi].plain_text();
+        if plain.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = plain.chars().collect();
+        let c0 = if bi == b0 { lo.char_idx.min(chars.len()) } else { 0 };
+        let c1 = if bi == b1 { hi.char_idx.min(chars.len()) } else { chars.len() };
+        if c0 < c1 {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            for &ch in &chars[c0..c1] {
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
+/// Paginate a `FlowDocument` into exact visual columns using real `egui::Galley` row metrics.
+#[allow(clippy::too_many_arguments)]
+fn paginate_flow_document(
+    ctx: &egui::Context,
+    flow: &FlowDocument,
+    col_w: f32,
+    col_h: f32,
+    typo: &crate::settings::ReadingTypography,
+    rc: &ReadingColors,
+    link_color: Color32,
+    search_q: &str,
+) -> Vec<BookColumn> {
+    let family = typo.resolved_font_family();
+    let mut columns: Vec<BookColumn> = Vec::new();
+    let mut cur = BookColumn::default();
+    let mut cur_y = 0.0f32;
+    let para_gap =
+        (typo.font_size * 0.42 * typo.paragraph_spacing.clamp(0.6, 1.6)).clamp(4.0, 22.0);
+
+    let push_col = |columns: &mut Vec<BookColumn>, cur: &mut BookColumn, cur_y: &mut f32| {
+        if !cur.slices.is_empty() {
+            columns.push(std::mem::take(cur));
+        }
+        *cur_y = 0.0;
+    };
+
+    let record_anchor = |cur: &mut BookColumn, bi: usize, pg: usize, yn: f32| {
+        if cur.slices.is_empty() {
+            cur.first_page = pg;
+            cur.first_y_norm = yn;
+            cur.first_block = bi;
+        }
+        cur.last_page = pg;
+    };
+
+    for (bi, blk) in flow.blocks.iter().enumerate() {
+        let anchor = blk.anchor();
+        match blk {
+            FlowBlock::PageMarker { .. } => continue,
+            FlowBlock::Heading { level, runs, .. } => {
+                let mult = match level {
+                    1 => 1.42,
+                    2 => 1.24,
+                    3 => 1.12,
+                    _ => 1.04,
+                };
+                let sz = (typo.font_size * mult).clamp(15.0, 38.0);
+                let top_space = if cur.slices.is_empty() {
+                    0.0
+                } else if *level <= 2 {
+                    14.0
+                } else {
+                    8.0
+                };
+                let job = build_flow_layout_job(
+                    runs,
+                    sz,
+                    family,
+                    true,
+                    typo.line_height * 0.86,
+                    rc.ink_primary,
+                    link_color,
+                    rc.code_bg,
+                    rc.search_hl,
+                    search_q,
+                    col_w,
+                );
+                let galley = ctx.fonts_mut(|f| f.layout_job(job));
+                let h = galley.size().y;
+                if !cur.slices.is_empty() && cur_y + top_space + h + typo.font_size * 2.2 > col_h {
+                    push_col(&mut columns, &mut cur, &mut cur_y);
+                }
+                let eff_top = if cur.slices.is_empty() { 0.0 } else { top_space };
+                let row_end = galley.rows.len().max(1);
+                record_anchor(&mut cur, bi, anchor.page, anchor.norm_rect.y0);
+                cur.slices.push(BookSlice::TextRows {
+                    block_idx: bi,
+                    kind: TextSliceKind::Heading,
+                    galley,
+                    row_start: 0,
+                    row_end,
+                    y_offset: 0.0,
+                    height: h,
+                    top_space: eff_top,
+                    indent: 0.0,
+                    prefix: None,
+                });
+                cur_y += eff_top + h + para_gap;
+            }
+            FlowBlock::Paragraph { runs, .. }
+            | FlowBlock::Quote { runs, .. }
+            | FlowBlock::ListItem { runs, .. } => {
+                let (kind, indent, prefix, sz, ink) = match blk {
+                    FlowBlock::Quote { .. } => (
+                        TextSliceKind::Quote,
+                        16.0,
+                        None,
+                        (typo.font_size * 0.96).max(13.0),
+                        rc.ink_secondary,
+                    ),
+                    FlowBlock::ListItem {
+                        depth,
+                        ordered,
+                        checked,
+                        ..
+                    } => {
+                        let ind = 22.0 + (*depth as f32) * 16.0;
+                        let pref = if let Some(chk) = checked {
+                            if *chk { "☑" } else { "☐" }.to_owned()
+                        } else if let Some(n) = ordered {
+                            format!("{n}.")
+                        } else {
+                            "•".to_owned()
+                        };
+                        (
+                            TextSliceKind::ListItem,
+                            ind,
+                            Some(pref),
+                            typo.font_size,
+                            rc.ink_primary,
+                        )
+                    }
+                    _ => (
+                        TextSliceKind::Paragraph,
+                        0.0,
+                        None,
+                        typo.font_size,
+                        rc.ink_primary,
+                    ),
+                };
+                let first_indent = if kind == TextSliceKind::Paragraph && typo.first_line_indent {
+                    typo.font_size * 2.0
+                } else {
+                    0.0
+                };
+                let job = build_flow_layout_job_indented(
+                    runs,
+                    sz,
+                    family,
+                    false,
+                    typo.line_height,
+                    ink,
+                    link_color,
+                    rc.code_bg,
+                    rc.search_hl,
+                    search_q,
+                    (col_w - indent).max(120.0),
+                    first_indent,
+                );
+                let galley = ctx.fonts_mut(|f| f.layout_job(job));
+                let total_rows = galley.rows.len();
+                if total_rows == 0 {
+                    continue;
+                }
+
+                let mut r_start = 0usize;
+                while r_start < total_rows {
+                    let y0 = galley.rows[r_start].rect().top();
+                    let avail_h = (col_h - cur_y).max(0.0);
+                    let mut r_end = r_start;
+                    while r_end < total_rows {
+                        let slice_h = galley.rows[r_end].rect().bottom() - y0;
+                        if slice_h <= avail_h + 0.5 || (cur.slices.is_empty() && r_end == r_start) {
+                            r_end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if r_end == r_start {
+                        push_col(&mut columns, &mut cur, &mut cur_y);
+                        continue;
+                    }
+                    let slice_h = (galley.rows[r_end - 1].rect().bottom() - y0).max(sz);
+                    record_anchor(&mut cur, bi, anchor.page, anchor.norm_rect.y0);
+                    cur.slices.push(BookSlice::TextRows {
+                        block_idx: bi,
+                        kind,
+                        galley: galley.clone(),
+                        row_start: r_start,
+                        row_end: r_end,
+                        y_offset: y0,
+                        height: slice_h,
+                        top_space: 0.0,
+                        indent,
+                        prefix: if r_start == 0 { prefix.clone() } else { None },
+                    });
+                    cur_y += slice_h + if r_end == total_rows { para_gap } else { 0.0 };
+                    r_start = r_end;
+                    if r_start < total_rows {
+                        push_col(&mut columns, &mut cur, &mut cur_y);
+                    }
+                }
+            }
+            FlowBlock::Figure {
+                aspect_ratio,
+                caption,
+                ..
+            } => {
+                let cap_h = if caption.as_ref().is_some_and(|c| !c.trim().is_empty()) {
+                    24.0
+                } else {
+                    0.0
+                };
+                let max_h = (col_h * 0.78 - cap_h).max(72.0);
+                let img_h = (col_w / aspect_ratio.max(0.2)).clamp(56.0, max_h);
+                let total_h = img_h + cap_h;
+                if !cur.slices.is_empty() && cur_y + total_h > col_h {
+                    push_col(&mut columns, &mut cur, &mut cur_y);
+                }
+                record_anchor(&mut cur, bi, anchor.page, anchor.norm_rect.y0);
+                cur.slices.push(BookSlice::Atomic {
+                    block_idx: bi,
+                    height: total_h,
+                });
+                cur_y += total_h + para_gap;
+            }
+            FlowBlock::Callout { runs, .. } => {
+                let est_lines = (crate::flow_doc::runs_plain_text(runs).chars().count() as f32
+                    / (col_w / typo.font_size).max(12.0))
+                .ceil()
+                .max(1.0);
+                let total_h = (est_lines * typo.font_size * 1.65 + 46.0).min(col_h * 0.85);
+                if !cur.slices.is_empty() && cur_y + total_h > col_h {
+                    push_col(&mut columns, &mut cur, &mut cur_y);
+                }
+                record_anchor(&mut cur, bi, anchor.page, anchor.norm_rect.y0);
+                cur.slices.push(BookSlice::Atomic {
+                    block_idx: bi,
+                    height: total_h,
+                });
+                cur_y += total_h + para_gap;
+            }
+            FlowBlock::MathBlock { display_text, .. } => {
+                let lines = display_text.lines().count().max(1) as f32;
+                let total_h = (lines * typo.font_size * 1.6 + 28.0).min(col_h * 0.6);
+                if !cur.slices.is_empty() && cur_y + total_h > col_h {
+                    push_col(&mut columns, &mut cur, &mut cur_y);
+                }
+                record_anchor(&mut cur, bi, anchor.page, anchor.norm_rect.y0);
+                cur.slices.push(BookSlice::Atomic {
+                    block_idx: bi,
+                    height: total_h,
+                });
+                cur_y += total_h + para_gap;
+            }
+            FlowBlock::CodeBlock { code, language, .. } => {
+                let lines = code.lines().count().max(1) as f32;
+                let code_sz = (typo.font_size * 0.82).clamp(11.0, 18.0);
+                let total_h = (lines * code_sz * 1.38
+                    + 28.0
+                    + if language.is_empty() { 0.0 } else { 18.0 })
+                .min(col_h * 0.85);
+                if !cur.slices.is_empty() && cur_y + total_h > col_h {
+                    push_col(&mut columns, &mut cur, &mut cur_y);
+                }
+                record_anchor(&mut cur, bi, anchor.page, anchor.norm_rect.y0);
+                cur.slices.push(BookSlice::Atomic {
+                    block_idx: bi,
+                    height: total_h,
+                });
+                cur_y += total_h + para_gap;
+            }
+            FlowBlock::Table { headers, rows, .. } => {
+                let row_cnt = rows.len() + usize::from(!headers.is_empty());
+                let total_h = ((row_cnt as f32) * (typo.font_size * 1.85) + 20.0).min(col_h * 0.85);
+                if !cur.slices.is_empty() && cur_y + total_h > col_h {
+                    push_col(&mut columns, &mut cur, &mut cur_y);
+                }
+                record_anchor(&mut cur, bi, anchor.page, anchor.norm_rect.y0);
+                cur.slices.push(BookSlice::Atomic {
+                    block_idx: bi,
+                    height: total_h,
+                });
+                cur_y += total_h + para_gap;
+            }
+            FlowBlock::Divider { .. } => {
+                let total_h = 20.0;
+                if !cur.slices.is_empty() && cur_y + total_h > col_h {
+                    push_col(&mut columns, &mut cur, &mut cur_y);
+                }
+                record_anchor(&mut cur, bi, anchor.page, anchor.norm_rect.y0);
+                cur.slices.push(BookSlice::Atomic {
+                    block_idx: bi,
+                    height: total_h,
+                });
+                cur_y += total_h + para_gap;
+            }
+        }
+    }
+
+    push_col(&mut columns, &mut cur, &mut cur_y);
+    if columns.is_empty() {
+        columns.push(BookColumn::default());
+    }
+    columns
+}
+
+fn find_chapter_title_for_page(flow: &FlowDocument, page: usize) -> Option<String> {
+    let mut best: Option<String> = None;
+    for item in &flow.outlines {
+        if let Some(p) = item.page
+            && p <= page
+            && !item.title.trim().is_empty()
+        {
+            best = Some(item.title.trim().to_owned());
+        }
+    }
+    best
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+/// Paint a crisp seamless triangular speech-bubble pointer beak ("小啾啾") on the top or bottom edge of a card.
+fn paint_speech_bubble_beak(
+    painter: &egui::Painter,
+    card_rect: Rect,
+    anchor_x: f32,
+    points_up: bool,
+    fill: Color32,
+    border: Color32,
+) {
+    let half_w = 7.5f32;
+    let beak_h = 7.5f32;
+    let cx = anchor_x.clamp(
+        card_rect.left() + 26.0,
+        (card_rect.right() - 26.0).max(card_rect.left() + 26.0),
+    );
+    let (base_y, tip_y, seam_y) = if points_up {
+        (card_rect.top() + 1.0, card_rect.top() - beak_h, card_rect.top() + 0.5)
+    } else {
+        (card_rect.bottom() - 1.0, card_rect.bottom() + beak_h, card_rect.bottom() - 0.5)
+    };
+    let left_pt = Pos2::new(cx - half_w, base_y);
+    let right_pt = Pos2::new(cx + half_w, base_y);
+    let tip_pt = Pos2::new(cx, tip_y);
+    painter.add(egui::Shape::convex_polygon(
+        vec![left_pt, tip_pt, right_pt],
+        fill,
+        Stroke::NONE,
+    ));
+    // Mask the 1px card border across the beak base so the beak merges organically into the bubble
+    painter.line_segment(
+        [Pos2::new(cx - half_w + 1.0, seam_y), Pos2::new(cx + half_w - 1.0, seam_y)],
+        Stroke::new(2.0, fill),
+    );
+    painter.line_segment([left_pt, tip_pt], Stroke::new(1.0, border));
+    painter.line_segment([tip_pt, right_pt], Stroke::new(1.0, border));
+}
+
+fn typo_segmented_row<T: Copy>(
+    ui: &mut Ui,
+    pal: &ThemePalette,
+    label: &str,
+    track_w: f32,
+    options: &[(T, &str)],
+    is_active: impl Fn(&T) -> bool,
+) -> Option<T> {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).font(caption()).color(pal.ink_secondary));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (track_r, _) = ui.allocate_exact_size(Vec2::new(track_w, 28.0), Sense::hover());
+            ui.painter().rect_filled(track_r, CONTROL_RADIUS, pal.bg_subtle);
+            let n = options.len().max(1) as f32;
+            let cell_w = (track_r.width() - 4.0) / n;
+            for (i, (val, txt)) in options.iter().enumerate() {
+                let cr = Rect::from_min_size(
+                    Pos2::new(track_r.left() + 2.0 + i as f32 * cell_w, track_r.top() + 2.0),
+                    Vec2::new(cell_w, track_r.height() - 4.0),
+                );
+                let active = is_active(val);
+                let resp = ui
+                    .interact(cr, Id::new(("aa_seg", label, i)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                if active {
+                    ui.painter().rect_filled(cr, MICRO_RADIUS, pal.brand_accent_soft);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(cr, MICRO_RADIUS, pal.hover_gray);
+                }
+                ui.painter().text(
+                    cr.center(),
+                    Align2::CENTER_CENTER,
+                    *txt,
+                    caption(),
+                    if active {
+                        pal.accent_ink
+                    } else if resp.hovered() {
+                        pal.ink_primary
+                    } else {
+                        pal.ink_secondary
+                    },
+                );
+                if resp.clicked() && !active {
+                    picked = Some(*val);
+                }
+            }
+        });
+    });
+    picked
+}
+
+fn typo_switch_row(
+    ui: &mut Ui,
+    pal: &ThemePalette,
+    id_salt: &str,
+    label: &str,
+    on: bool,
+) -> bool {
+    let mut toggled = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).font(caption()).color(pal.ink_secondary));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), Sense::click());
+            let t = ui.ctx().animate_bool_with_time(Id::new(id_salt), on, 0.14);
+            let track_col = lerp_color(pal.line_strong, pal.brand_accent, t);
+            ui.painter().rect_filled(r, CornerRadius::same(10), track_col);
+            let knob_x = egui::lerp((r.left() + 10.0)..=(r.right() - 10.0), t);
+            ui.painter()
+                .circle_filled(Pos2::new(knob_x, r.center().y), 7.5, Color32::WHITE);
+            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                toggled = true;
+            }
+        });
+    });
+    toggled
+}
+
+pub(super) fn sel_color_pill(ui: &mut Ui, pal: &ThemePalette, dot: Color32, lbl: &str) -> bool {
+    let tw = ui
+        .painter()
+        .layout_no_wrap(lbl.to_owned(), caption(), pal.ink_primary)
+        .size()
+        .x;
+    let w = (tw + 30.0).ceil();
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(r, CONTROL_RADIUS, pal.hover_gray);
+    }
+    let dot_c = Pos2::new(r.left() + 12.0, r.center().y);
+    ui.painter().circle_filled(dot_c, 5.2, dot);
+    ui.painter().text(
+        Pos2::new(r.left() + 22.0, r.center().y),
+        Align2::LEFT_CENTER,
+        lbl,
+        caption(),
+        if resp.hovered() { pal.ink_primary } else { pal.ink_secondary },
+    );
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+pub(super) fn sel_action_pill(ui: &mut Ui, pal: &ThemePalette, icon: Icon, lbl: &str) -> bool {
+    let tw = ui
+        .painter()
+        .layout_no_wrap(lbl.to_owned(), caption(), pal.ink_primary)
+        .size()
+        .x;
+    let w = (tw + 32.0).ceil();
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(r, CONTROL_RADIUS, pal.hover_gray);
+    }
+    let ink = if resp.hovered() { pal.ink_primary } else { pal.ink_secondary };
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(Pos2::new(r.left() + 13.0, r.center().y), Vec2::splat(13.5)),
+        icon,
+        ink,
+    );
+    ui.painter().text(
+        Pos2::new(r.left() + 24.0, r.center().y),
+        Align2::LEFT_CENTER,
+        lbl,
+        caption(),
+        ink,
+    );
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+/// Build clean base `LayoutJob` for typography + inline search highlights (annotations paint separately!).
+#[allow(clippy::too_many_arguments)]
+fn build_flow_layout_job(
+    runs: &[FlowRun],
+    font_size: f32,
+    family_id: &str,
+    force_bold: bool,
+    line_height_mult: f32,
+    ink_color: Color32,
+    link_color: Color32,
+    code_bg: Color32,
+    search_hl: Color32,
+    search_q: &str,
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    build_flow_layout_job_indented(
+        runs,
+        font_size,
+        family_id,
+        force_bold,
+        line_height_mult,
+        ink_color,
+        link_color,
+        code_bg,
+        search_hl,
+        search_q,
+        wrap_width,
+        0.0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_flow_layout_job_indented(
+    runs: &[FlowRun],
+    font_size: f32,
+    family_id: &str,
+    force_bold: bool,
+    line_height_mult: f32,
+    ink_color: Color32,
+    link_color: Color32,
+    code_bg: Color32,
+    search_hl: Color32,
+    search_q: &str,
+    wrap_width: f32,
+    first_line_indent: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob {
+        wrap: egui::text::TextWrapping {
+            max_width: wrap_width,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let lh = Some(font_size * line_height_mult);
+    let mut pending_indent = first_line_indent;
+
+    for run in runs {
+        let is_bold = force_bold || run.bold;
+        let font_id = if run.code {
+            FontId::monospace((font_size * 0.88).clamp(11.5, 22.0))
+        } else {
+            reading_font_named(font_size, family_id, is_bold)
+        };
+        let base_fmt = egui::TextFormat {
+            font_id,
+            color: if run.link.is_some() {
+                link_color
+            } else {
+                ink_color
+            },
+            background: if run.code {
+                code_bg
+            } else {
+                Color32::TRANSPARENT
+            },
+            italics: run.italic,
+            strikethrough: if run.strike {
+                Stroke::new(1.0, ink_color)
+            } else {
+                Stroke::NONE
+            },
+            underline: if run.link.is_some() {
+                Stroke::new(1.0, with_alpha_factor(link_color, 0.55))
+            } else {
+                Stroke::NONE
+            },
+            line_height: lh,
+            ..Default::default()
+        };
+
+        let lead = std::mem::take(&mut pending_indent);
+        if search_q.is_empty() {
+            job.append(&run.text, lead, base_fmt);
+        } else {
+            let lower = run.text.to_lowercase();
+            let mut cur = 0usize;
+            let mut first_piece = lead;
+            while cur < lower.len() {
+                if let Some(rel) = lower[cur..].find(search_q) {
+                    let s = cur + rel;
+                    let e = s + search_q.len();
+                    if s > cur && run.text.is_char_boundary(cur) && run.text.is_char_boundary(s) {
+                        job.append(&run.text[cur..s], std::mem::take(&mut first_piece), base_fmt.clone());
+                    }
+                    if run.text.is_char_boundary(s) && run.text.is_char_boundary(e) {
+                        let mut hl_fmt = base_fmt.clone();
+                        hl_fmt.background = search_hl;
+                        job.append(&run.text[s..e], std::mem::take(&mut first_piece), hl_fmt);
+                    }
+                    cur = e.max(cur + 1);
+                } else {
+                    if run.text.is_char_boundary(cur) {
+                        job.append(&run.text[cur..], std::mem::take(&mut first_piece), base_fmt.clone());
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    job
+}
+
+/// Lightweight, restrained syntax highlighting for Markdown/EPUB code blocks (zero external deps).
+fn build_syntax_code_job(
+    code: &str,
+    _language: &str,
+    size: f32,
+    rc: &ReadingColors,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let font = FontId::monospace(size);
+    let col_plain = rc.ink_primary;
+    let col_kw = if rc.dark_paper {
+        Color32::from_rgb(138, 180, 248)
+    } else {
+        Color32::from_rgb(28, 92, 184)
+    };
+    let col_str = if rc.dark_paper {
+        Color32::from_rgb(129, 201, 149)
+    } else {
+        Color32::from_rgb(32, 128, 72)
+    };
+    let col_comment = rc.ink_muted;
+    let col_num = if rc.dark_paper {
+        Color32::from_rgb(232, 184, 114)
+    } else {
+        Color32::from_rgb(168, 96, 20)
+    };
+
+    let fmt = |c: Color32| egui::TextFormat {
+        font_id: font.clone(),
+        color: c,
+        line_height: Some(size * 1.42),
+        ..Default::default()
+    };
+
+    for (li, line) in code.lines().enumerate() {
+        if li > 0 {
+            job.append("\n", 0.0, fmt(col_plain));
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("--") {
+            job.append(line, 0.0, fmt(col_comment));
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            // Inline comment `//`
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                job.append(&line[i..], 0.0, fmt(col_comment));
+                break;
+            }
+            // Quoted string literal
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let q = bytes[i];
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                job.append(&line[start..i], 0.0, fmt(col_str));
+                continue;
+            }
+            // Number token
+            if bytes[i].is_ascii_digit() {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
+                {
+                    i += 1;
+                }
+                job.append(&line[start..i], 0.0, fmt(col_num));
+                continue;
+            }
+            // Identifier / keyword
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let tok = &line[start..i];
+                let is_kw = matches!(
+                    tok,
+                    "fn" | "let" | "mut" | "pub" | "struct" | "enum" | "impl" | "trait" | "use"
+                        | "mod" | "if" | "else" | "match" | "for" | "while" | "loop" | "return"
+                        | "async" | "await" | "const" | "static" | "type" | "where" | "def"
+                        | "class" | "import" | "from" | "function" | "var" | "true" | "false"
+                        | "None" | "Some" | "Ok" | "Err" | "self" | "Self" | "in" | "as"
+                );
+                job.append(tok, 0.0, fmt(if is_kw { col_kw } else { col_plain }));
+                continue;
+            }
+            // Any other char (safe UTF-8 step)
+            let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+            job.append(&line[i..i + ch_len], 0.0, fmt(col_plain));
+            i += ch_len;
+        }
+    }
+    job
+}

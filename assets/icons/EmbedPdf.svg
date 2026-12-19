@@ -1,3 +1,3 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.84" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M9.25 20.99H7.5C4.61 20.99 3.35 19.73 3.35 16.84V7.04C3.35 4.25 4.61 2.95 7.5 2.95H12.21C13.4 2.95 14.19 3.23 15.05 4.09L18.21 7.25Q19.25 8.29 18.12 8.29H15.1C13.37 8.29 12.57 7.53 12.57 5.76V3.19M13.37 17.68L15.98 20.29Q16.49 20.8 16.99 20.27L21.81 14.61"/>
+  <path d="M9.25 20.99H7.5C4.61 20.99 3.35 19.73 3.35 16.84V7.04C3.35 4.25 4.61 2.95 7.5 2.95H12.21C13.4 2.95 14.19 3.23 15.05 4.09L18.21 7.25Q19.25 8.29 18.12 8.29H15.1C13.37 8.29 12.57 7.53 12.57 5.76V3.19" data-layer="body" data-part="1" style="color:var(--icon-body,currentColor)"/><path d="M13.37 17.68L15.98 20.29Q16.49 20.8 16.99 20.27L21.81 14.61" data-layer="accent" data-part="2" style="color:var(--icon-accent,currentColor)"/>
 </svg>

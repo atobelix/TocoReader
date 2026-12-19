@@ -5,16 +5,181 @@ impl TocoReaderApp {
     /// Window title bar with curved active tab (shifts right smoothly with the Notion-style sidebar!),
     /// always-on-top Pin button, ☰ common actions menu (containing Settings), and native Win 3 buttons.
     pub(super) fn show_titlebar_and_tabs(&mut self, ui: &mut Ui, pal: &ThemePalette, sidebar_w: f32) {
-        let t = self.tr();
-        let is_maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
         let bar_frame = Frame::NONE.fill(pal.bg_titlebar).inner_margin(Margin::ZERO);
-
         egui::Panel::top("tocoreader_titlebar")
             .exact_size(TITLEBAR_HEIGHT)
             .frame(bar_frame)
             .show_separator_line(false)
             .show(ui, |ui| {
                 let full_rect = ui.max_rect();
+                self.paint_titlebar_in_rect(ui, pal, sidebar_w, full_rect);
+            });
+    }
+
+    /// Unified auto-immersive floating top chrome (Titlebar + Top-Left Controls + Tabs + Reader Bar)
+    /// rendered inside ONE single `.constrain(false)` Area clipped strictly to `screen`:
+    /// - Document stays permanently at 100% window height (zero layout jump)
+    /// - Smooth 160ms glide in/out from `y = -total_h` to `y = 0` with zero clipping glitches
+    /// - Top-left `[Logo | Sidebar | ← | → | Search]` and tabs live in the exact same coordinate space.
+    pub(super) fn show_auto_immersive_top_chrome(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+        sidebar_w: f32,
+    ) {
+        let screen = ctx.content_rect();
+        let reader_h = self.reader_bar_height();
+        let total_h = TITLEBAR_HEIGHT + reader_h;
+        let keep_open = self.toolbar_dropdown.is_some()
+            || self.context_menu.is_some()
+            || self.doc_find_open
+            || self.global_search_open
+            || self.settings_open
+            || self.sidebar_open
+            || self.doc_nav_panel.is_some()
+            || self.has_blocking_overlay()
+            || ctx.input(|i| i.modifiers.alt);
+        let pointer_y = ctx
+            .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()))
+            .map(|p| p.y);
+        let now = ctx.input(|i| i.time);
+        let in_grace = now < self.immersive_peek_until;
+
+        if in_grace {
+            ctx.request_repaint_after(std::time::Duration::from_millis(32));
+            self.immersive_peek = true;
+        } else if keep_open || pointer_y.is_some_and(|y| y <= 20.0) {
+            self.immersive_peek = true;
+        } else if self.immersive_peek && pointer_y.is_some_and(|y| y > total_h + 36.0) {
+            self.immersive_peek = false;
+        }
+
+        let anim_dur = motion_duration(ctx, 0.16);
+        let reveal_t = ctx.animate_bool_with_time(
+            Id::new("auto_immersive_chrome_t"),
+            self.immersive_peek,
+            anim_dur,
+        );
+        if reveal_t > 0.002 && reveal_t < 0.998 {
+            ctx.request_repaint();
+        }
+        let ease = ease_out_cubic(reveal_t);
+
+        if ease <= 0.01 {
+            // Whisper-quiet top-center handle pill + 18px hover reveal strip
+            egui::Area::new(Id::new("auto_immersive_top_grip"))
+                .constrain(false)
+                .order(Order::Foreground)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let (strip, sresp) = ui.allocate_exact_size(
+                        Vec2::new(screen.width(), 18.0),
+                        Sense::hover(),
+                    );
+                    if sresp.hovered() {
+                        self.immersive_peek = true;
+                        ctx.request_repaint();
+                    }
+                    let grip = Rect::from_center_size(
+                        Pos2::new(strip.center().x.round(), 5.5),
+                        Vec2::new(42.0, 3.0),
+                    );
+                    ui.painter().rect_filled(
+                        grip,
+                        MICRO_RADIUS,
+                        with_alpha_factor(pal.ink_muted, 0.22),
+                    );
+                });
+            return;
+        }
+
+        let slide_y = (screen.top() - total_h * (1.0 - ease)).round();
+        let full_w = screen.width().max(240.0);
+        let right_w = (full_w - sidebar_w).max(200.0);
+
+        egui::Area::new(Id::new("auto_immersive_top_chrome"))
+            .constrain(false)
+            .order(Order::Foreground)
+            .fixed_pos(Pos2::new(screen.left(), slide_y))
+            .show(ctx, |ui| {
+                ui.set_clip_rect(screen);
+                ui.multiply_opacity(ease.clamp(0.05, 1.0));
+                Frame::NONE
+                    .fill(pal.bg_titlebar)
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 8],
+                        blur: 22,
+                        spread: 0,
+                        color: Color32::from_black_alpha(if pal.dark { 96 } else { 28 }),
+                    })
+                    .inner_margin(Margin::ZERO)
+                    .show(ui, |ui| {
+                        ui.set_width(full_w);
+                        ui.set_min_height(total_h);
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                        // Allocate the entire header block ONCE up front so child `scope_builder`
+                        // layouts can NEVER mutate `ui.cursor()` and pull Row 2 upward over Row 1!
+                        let (full_bar, _) = ui.allocate_exact_size(
+                            Vec2::new(full_w, total_h),
+                            Sense::hover(),
+                        );
+                        let tb_full = Rect::from_min_size(
+                            full_bar.min,
+                            Vec2::new(full_w, TITLEBAR_HEIGHT),
+                        );
+                        let tb_right = Rect::from_min_max(
+                            Pos2::new(tb_full.left() + sidebar_w, tb_full.top()),
+                            tb_full.max,
+                        );
+                        ui.painter()
+                            .rect_filled(tb_full, CornerRadius::ZERO, pal.bg_titlebar);
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .id_salt("immersive_tb_inner")
+                                .max_rect(tb_right)
+                                .layout(Layout::left_to_right(Align::Center)),
+                            |ui| self.paint_titlebar_in_rect(ui, pal, sidebar_w, tb_right),
+                        );
+                        // Paint top-left [BrandMark | Sidebar | ← | → | Search] in the exact same Area
+                        self.show_top_left_chrome(ui, pal, sidebar_w, tb_full.top());
+
+                        // Row 2: Reader bar strictly below the 40px titlebar (`y = tb_full.bottom()..`)
+                        if reader_h > 0.5 {
+                            let rb_right = Rect::from_min_size(
+                                Pos2::new(full_bar.left() + sidebar_w, tb_full.bottom()),
+                                Vec2::new(right_w, reader_h),
+                            );
+                            ui.painter()
+                                .rect_filled(rb_right, CornerRadius::ZERO, pal.bg_surface);
+                            ui.scope_builder(
+                                egui::UiBuilder::new()
+                                    .id_salt("immersive_rb_inner")
+                                    .max_rect(rb_right)
+                                    .layout(Layout::top_down(Align::Min)),
+                                |ui| self.paint_reader_bar_in_rect(ui, pal, rb_right),
+                            );
+                        }
+                        // Crisp bottom hairline separating floating chrome from book paper
+                        let by = full_bar.bottom().round() - 0.5;
+                        ui.painter().line_segment(
+                            [Pos2::new(full_bar.left(), by), Pos2::new(full_bar.right(), by)],
+                            Stroke::new(1.0, pal.line_hair),
+                        );
+                    });
+            });
+    }
+
+    pub(super) fn paint_titlebar_in_rect(
+        &mut self,
+        ui: &mut Ui,
+        pal: &ThemePalette,
+        sidebar_w: f32,
+        full_rect: Rect,
+    ) {
+        let t = self.tr();
+        let is_maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+        {
                 let win_btn_w = 46.0;
                 let win_controls_w = win_btn_w * 3.0;
                 let util_btn_w = 36.0;
@@ -220,26 +385,34 @@ impl TocoReaderApp {
 
                         let cy = draw_rect.center().y + y_off;
                         let text_left = if tab.is_note_wall {
-                            paint_icon(
-                                p,
-                                Rect::from_center_size(
-                                    Pos2::new(draw_rect.left() + 17.0, cy),
-                                    Vec2::splat(15.0),
-                                ),
-                                Icon::NoteWall,
-                                with_alpha_factor(pal.ink_secondary, enter),
+                            let ir = Rect::from_center_size(
+                                Pos2::new(draw_rect.left() + 17.0, cy),
+                                Vec2::splat(15.0),
                             );
+                            let tint = with_alpha_factor(
+                                if is_active { pal.ink_primary } else { pal.ink_secondary },
+                                enter,
+                            );
+                            if is_active {
+                                paint_icon_solid(p, ir, Icon::NoteWall, tint);
+                            } else {
+                                paint_icon(p, ir, Icon::NoteWall, tint);
+                            }
                             draw_rect.left() + 29.0
                         } else if tab.is_recent {
-                            paint_icon(
-                                p,
-                                Rect::from_center_size(
-                                    Pos2::new(draw_rect.left() + 17.0, cy),
-                                    Vec2::splat(15.0),
-                                ),
-                                Icon::Recent,
-                                with_alpha_factor(pal.ink_secondary, enter),
+                            let ir = Rect::from_center_size(
+                                Pos2::new(draw_rect.left() + 17.0, cy),
+                                Vec2::splat(15.0),
                             );
+                            let tint = with_alpha_factor(
+                                if is_active { pal.ink_primary } else { pal.ink_secondary },
+                                enter,
+                            );
+                            if is_active {
+                                paint_icon_solid(p, ir, Icon::Recent, tint);
+                            } else {
+                                paint_icon(p, ir, Icon::Recent, tint);
+                            }
                             draw_rect.left() + 29.0
                         } else if tab.has_session_edits() {
                             p.circle_filled(
@@ -687,7 +860,7 @@ impl TocoReaderApp {
                 } else if let Some(idx) = switch_to {
                     self.switch_to_tab(idx);
                 }
-            });
+        }
     }
 
     pub(super) fn show_toolbar_dropdown(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
@@ -722,12 +895,14 @@ impl TocoReaderApp {
             | ToolbarDropdown::DocMore { pos: p, .. }
             | ToolbarDropdown::MainMenu { pos: p, .. }
             | ToolbarDropdown::View { pos: p, .. }
+            | ToolbarDropdown::ReadingTypography { pos: p, .. }
             | ToolbarDropdown::TabList { pos: p, .. }
             | ToolbarDropdown::MarkupOverflow { pos: p, .. } => {
                 let is_en = self.lang() == ResolvedLang::EnUs;
                 let w = match kind {
                     ToolbarDropdown::TabList { .. } => 316.0,
                     ToolbarDropdown::View { .. } => if is_en { 236.0 } else { 196.0 },
+                    ToolbarDropdown::ReadingTypography { .. } => 320.0,
                     ToolbarDropdown::Categorize { .. } => if is_en { 244.0 } else { 216.0 },
                     ToolbarDropdown::MarkupOverflow { .. } => if is_en { 210.0 } else { 196.0 },
                     _ => if is_en { 304.0 } else { 288.0 },
@@ -775,7 +950,8 @@ impl TocoReaderApp {
             ToolbarDropdown::RecentSort { .. } => 96.0,
             ToolbarDropdown::MarkupOverflow { .. } => 148.0,
             ToolbarDropdown::MainMenu { .. } => 220.0,
-            ToolbarDropdown::View { .. } => 310.0,
+            ToolbarDropdown::View { .. } => 348.0,
+            ToolbarDropdown::ReadingTypography { .. } => 476.0,
             ToolbarDropdown::Categorize { .. } => 260.0,
             ToolbarDropdown::TabList { .. } => 320.0,
             ToolbarDropdown::DocMore { .. } => 420.0,
@@ -797,16 +973,21 @@ impl TocoReaderApp {
             .fixed_pos(final_pos)
             .show(ctx, |ui| {
                 ui.visuals_mut().extreme_bg_color = Color32::TRANSPARENT;
+                let pad = if matches!(kind, ToolbarDropdown::ReadingTypography { .. }) {
+                    14i8
+                } else {
+                    8i8
+                };
                 Frame::NONE
                     .fill(pal.bg_dropdown)
                     .corner_radius(POPOVER_RADIUS)
                     .stroke(Stroke::new(1.0, pal.dropdown_border))
                     .shadow(pal.popover_shadow)
-                    .inner_margin(Margin::same(8))
+                    .inner_margin(Margin::same(pad))
                     .show(ui, |ui| {
-                        ui.set_width(width - 16.0);
+                        ui.set_width(width - pad as f32 * 2.0);
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
-                        let inner_max_h = (max_h - 16.0).max(120.0);
+                        let inner_max_h = (max_h - pad as f32 * 2.0).max(120.0);
                         ScrollArea::vertical()
                             .id_salt(("actions", std::mem::discriminant(&kind)))
                             .min_scrolled_height(inner_max_h)
@@ -814,6 +995,9 @@ impl TocoReaderApp {
                             .auto_shrink([false, true])
                             .show(ui, |ui| match kind {
                             ToolbarDropdown::View { .. } => close_dd = self.view_options(ui, pal),
+                            ToolbarDropdown::ReadingTypography { .. } => {
+                                close_dd = self.reading_typography_popover(ui, pal);
+                            }
                             ToolbarDropdown::TabList { .. } => close_dd = self.tab_list(ui, pal),
                             ToolbarDropdown::LibrarySort { .. } => {
                                 for (mode, ico) in [
@@ -1005,6 +1189,11 @@ impl TocoReaderApp {
                                 }
                             }
                             ToolbarDropdown::DocMore { .. } => {
+                                let doc_kind = self
+                                    .current_tab()
+                                    .and_then(|tb| tb.meta.as_ref().map(|m| m.kind))
+                                    .unwrap_or(DocumentKind::Pdf);
+                                let in_reading = self.current_tab().is_some_and(|tb| tb.reading_mode);
                                 let bookmarked = self.current_tab().is_some_and(|t| {
                                     t.annotations.has_bookmark_on_page(t.current_page)
                                 });
@@ -1032,7 +1221,9 @@ impl TocoReaderApp {
                                         self.show_toast(ctx, t.saved_annotations_toast);
                                         close_dd = true;
                                     }
-                                    if menu_row(ui, pal, Icon::Print, t.print, "Ctrl+P") {
+                                    if doc_kind.supports_pdf_ops()
+                                        && menu_row(ui, pal, Icon::Print, t.print, "Ctrl+P")
+                                    {
                                         self.print_current_doc(ctx);
                                         close_dd = true;
                                     }
@@ -1044,6 +1235,8 @@ impl TocoReaderApp {
                                 let is_split = self.split_pane.is_some();
                                 let is_snap = self.tool == ToolMode::Snapshot;
                                 if has_doc
+                                    && doc_kind.is_fixed_layout()
+                                    && !in_reading
                                     && menu_row(
                                         ui,
                                         pal,
@@ -1065,6 +1258,8 @@ impl TocoReaderApp {
                                     close_dd = true;
                                 }
                                 if has_doc
+                                    && doc_kind.is_fixed_layout()
+                                    && !in_reading
                                     && menu_row(
                                         ui,
                                         pal,
@@ -1085,6 +1280,8 @@ impl TocoReaderApp {
                                     close_dd = true;
                                 }
                                 if has_doc
+                                    && doc_kind.is_fixed_layout()
+                                    && !in_reading
                                     && menu_row(
                                         ui,
                                         pal,
@@ -1102,6 +1299,7 @@ impl TocoReaderApp {
                                 }
                                 hairline_h(ui, pal);
                                 if has_path
+                                    && doc_kind.supports_pdf_ops()
                                     && has_embeddable_changes
                                     && menu_row(ui, pal, Icon::EmbedPdf, t.embed_annotations_in_pdf, "")
                                 {
@@ -1109,6 +1307,7 @@ impl TocoReaderApp {
                                     close_dd = true;
                                 }
                                 if has_path
+                                    && doc_kind.supports_pdf_ops()
                                     && menu_row(ui, pal, Icon::SavePdfAs, t.export_annotated_pdf, "")
                                 {
                                     self.export_current_annotated_pdf(ctx);
@@ -1267,10 +1466,16 @@ impl TocoReaderApp {
     /// all panels (deterministic z-order above both sidebar and titlebar, strictly underneath all
     /// modals/popovers, and NEVER swaps owner panel during open/close animations):
     /// `[BrandMark]` `[Sidebar]` `[Back]` `[Forward]` ... `[Global Search]` (glides to sidebar right edge when expanded).
-    pub(super) fn show_top_left_chrome(&mut self, ui: &mut Ui, pal: &ThemePalette, sidebar_w: f32) {
+    pub(super) fn show_top_left_chrome(
+        &mut self,
+        ui: &mut Ui,
+        pal: &ThemePalette,
+        sidebar_w: f32,
+        y_offset: f32,
+    ) {
         let search_cx = (sidebar_w - 22.0).max(148.0);
         let area_w = (search_cx + 22.0).min(ui.ctx().content_rect().width());
-        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(area_w, TITLEBAR_HEIGHT));
+        let rect = Rect::from_min_size(Pos2::new(0.0, y_offset), Vec2::new(area_w, TITLEBAR_HEIGHT));
 
         ui.scope_builder(
             egui::UiBuilder::new()
@@ -1278,7 +1483,7 @@ impl TocoReaderApp {
                 .max_rect(rect)
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
-                ui.set_clip_rect(rect);
+                ui.set_clip_rect(rect.intersect(ui.clip_rect()));
                 let p = ui.painter();
 
                 // 1) Official brand mark (Black in Light mode, White in Dark mode)
@@ -1387,7 +1592,10 @@ impl TocoReaderApp {
                     self.sidebar_open = !self.sidebar_open;
                     self.sidebar_drag_collapsed = false;
                     if self.sidebar_open {
-                        self.doc_nav_panel = None;
+                        // On desktop wide screens (>= 1240px), Library & Document Outline coexist cleanly!
+                        if ui.ctx().content_rect().width() < 1240.0 {
+                            self.doc_nav_panel = None;
+                        }
                         if !matches!(
                             self.sidebar_tab,
                             SidebarTab::Library | SidebarTab::Recent | SidebarTab::NoteWall
@@ -2308,9 +2516,7 @@ impl TocoReaderApp {
         let ease = ease_out_cubic(anim_t);
         let target_w = self.doc_nav_width.clamp(212.0, 420.0);
         let drawer_w = (target_w * ease).max(1.0);
-        let Some(panel_kind) = active_panel.or(self.doc_nav_panel) else {
-            return None;
-        };
+        let panel_kind = active_panel.or(self.doc_nav_panel)?;
 
         let mut edge_out = None;
         egui::Panel::left("tocoreader_doc_nav")

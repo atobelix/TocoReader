@@ -6,7 +6,7 @@ use eframe::egui::{
     self, Color32, ColorImage, Id, Pos2, Rect, Response, Sense, Stroke,
     TextureHandle, TextureOptions, Ui, Vec2,
 };
-use hayro::kurbo::{Affine, BezPath, Cap, Circle, Join, Rect as KRect, RoundedRect, Shape, Stroke as KStroke};
+use hayro::kurbo::{Affine, BezPath, Cap, Circle, Join, Shape, Stroke as KStroke};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::{Pixmap, RenderContext, Resources};
 use std::collections::HashMap;
@@ -19,6 +19,11 @@ macro_rules! icon_set {
         pub enum Icon { $($name),+ }
 
         impl Icon {
+            pub(crate) fn key(self) -> &'static str {
+                match self { $(Self::$name => stringify!($name),)+ }
+            }
+
+            #[cfg(test)]
             fn svg_source(self) -> &'static str {
                 match self {
                     $(Self::$name => include_str!(concat!("../assets/icons/", stringify!($name), ".svg")),)+
@@ -26,7 +31,7 @@ macro_rules! icon_set {
             }
 
             #[cfg(test)]
-            const ALL: &'static [Icon] = &[$(Self::$name),+];
+            pub(crate) const ALL: &'static [Icon] = &[$(Self::$name),+];
         }
     };
 }
@@ -82,28 +87,16 @@ impl Icon {
         if active { Self::ExitSnapshot } else { Self::Snapshot }
     }
 
-    /// True for icons that carry a solid filled silhouette in their active/selected state.
+    /// Optical compensation applies to filled/solid variants against linear toolbar strokes.
     pub fn is_filled_active(self) -> bool {
-        matches!(
-            self,
-            Self::AnnotationsActive
-                | Self::BookmarkActive
-                | Self::FilterActive
-                | Self::LibraryActive
-                | Self::MarkupActive
-                | Self::NoteWallActive
-                | Self::PagesActive
-                | Self::Pinned
-                | Self::RecentActive
-                | Self::SidebarCollapse
-        )
+        matches!(self, Self::PagesActive | Self::Pinned | Self::SidebarCollapse)
     }
 }
 
 /// Optically balance solid/filled icons so their visual weight matches outline icons:
-/// - In Light mode (dark ink): soften heavy jet-black (~#141414) to calm charcoal (~70% ink weight).
-/// - In Dark mode (light ink): slightly temper brightness (~86% weight) for effortless calm contrast.
-/// - Chromatic accents (e.g. blue/amber) stay crisp and vibrant.
+/// - In Light mode (dark ink): soften heavy jet-black (~#141414) to calm charcoal (~78% ink weight).
+/// - In Dark mode (light ink): subtly temper glare (~88% weight) for effortless calm contrast.
+/// - Chromatic accents (e.g. blue/amber/category colors) stay crisp and vibrant.
 pub(crate) fn optical_filled_tint(color: Color32, fill_weight: f32) -> Color32 {
     let w = fill_weight.clamp(0.0, 1.0);
     if w <= 0.001 {
@@ -118,16 +111,16 @@ pub(crate) fn optical_filled_tint(color: Color32, fill_weight: f32) -> Color32 {
     }
     let luma = (r as u16 * 30 + g as u16 * 59 + b as u16 * 11) / 100;
     let factor = if luma < 128 {
-        1.0 - 0.34 * w
+        1.0 - 0.24 * w
     } else {
-        1.0 - 0.14 * w
+        1.0 - 0.12 * w
     };
     with_alpha_factor(color, factor)
 }
 
 #[derive(Clone, Default)]
 struct IconTextureCache {
-    textures: HashMap<(Icon, u16), TextureHandle>,
+    textures: HashMap<(Icon, bool, u16), TextureHandle>,
 }
 
 /// Snap a logical icon rect to exact integer physical pixels so every texel maps 1:1
@@ -169,8 +162,13 @@ pub(crate) fn downsample_white_mask(pixmap: &Pixmap, dst_size: u16, ss: u16) -> 
     ColorImage::from_rgba_premultiplied([dst, dst], &rgba)
 }
 
-fn get_or_load_icon_texture(ctx: &egui::Context, icon: Icon, phys_px: u16) -> TextureHandle {
-    let key = (icon, phys_px);
+fn get_or_load_icon_texture(
+    ctx: &egui::Context,
+    icon: Icon,
+    solid: bool,
+    phys_px: u16,
+) -> TextureHandle {
+    let key = (icon, solid, phys_px);
     if let Some(tex) = ctx.data_mut(|d| {
         d.get_temp::<IconTextureCache>(Id::new("tocoreader_icon_tex_cache"))
             .and_then(|c| c.textures.get(&key).cloned())
@@ -180,17 +178,22 @@ fn get_or_load_icon_texture(ctx: &egui::Context, icon: Icon, phys_px: u16) -> Te
 
     let image = if icon == Icon::BrandMark {
         rasterize_brand_mark(phys_px)
+    } else if solid {
+        crate::icon_anim::rest_solid(crate::icon_motion_data::ui(icon.key()), phys_px)
     } else {
-        rasterize_svg_icon(icon.svg_source(), phys_px)
+        crate::icon_anim::rest(crate::icon_motion_data::ui(icon.key()), phys_px)
     };
     let tex = ctx.load_texture(
-        format!("tocoreader_icon_{icon:?}_{phys_px}"),
+        format!(
+            "tocoreader_icon_{icon:?}_{}_{phys_px}",
+            if solid { "s" } else { "o" }
+        ),
         image,
         TextureOptions::LINEAR,
     );
     ctx.data_mut(|d| {
         let cache = d.get_temp_mut_or_default::<IconTextureCache>(Id::new("tocoreader_icon_tex_cache"));
-        if cache.textures.len() > 512 {
+        if cache.textures.len() > 768 {
             cache.textures.clear();
         }
         cache.textures.insert(key, tex.clone());
@@ -198,6 +201,7 @@ fn get_or_load_icon_texture(ctx: &egui::Context, icon: Icon, phys_px: u16) -> Te
     tex
 }
 
+#[cfg(test)]
 fn attr_value<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let bytes = tag.as_bytes();
     let needle = name.as_bytes();
@@ -231,144 +235,6 @@ fn attr_value<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
         i += 1;
     }
     None
-}
-
-fn attr_f64(tag: &str, name: &str) -> Option<f64> {
-    attr_value(tag, name)?.trim().parse::<f64>().ok()
-}
-
-fn parse_group_transform(tag: &str) -> Affine {
-    let Some(tf) = attr_value(tag, "transform") else {
-        return Affine::IDENTITY;
-    };
-    let mut out = Affine::IDENTITY;
-    if let Some(pos) = tf.find("translate(") {
-        let rest = &tf[pos + 10..];
-        if let Some(end) = rest.find(')') {
-            let nums: Vec<f64> = rest[..end]
-                .split(|c: char| c.is_ascii_whitespace() || c == ',')
-                .filter_map(|s| s.parse::<f64>().ok())
-                .collect();
-            let tx = nums.first().copied().unwrap_or(0.0);
-            let ty = nums.get(1).copied().unwrap_or(0.0);
-            out *= Affine::translate((tx, ty));
-        }
-    }
-    if let Some(pos) = tf.find("scale(") {
-        let rest = &tf[pos + 6..];
-        if let Some(end) = rest.find(')') {
-            let nums: Vec<f64> = rest[..end]
-                .split(|c: char| c.is_ascii_whitespace() || c == ',')
-                .filter_map(|s| s.parse::<f64>().ok())
-                .collect();
-            let sx = nums.first().copied().unwrap_or(1.0);
-            let sy = nums.get(1).copied().unwrap_or(sx);
-            out *= Affine::scale_non_uniform(sx, sy);
-        }
-    }
-    out
-}
-
-fn rasterize_svg_icon(svg: &str, size_px: u16) -> ColorImage {
-    let ss: u16 = if size_px <= 48 { 4 } else { 2 };
-    let hi = size_px.saturating_mul(ss);
-    let scale = hi as f64 / 24.0;
-    let base_tf = Affine::scale(scale);
-    let mut group_stack: Vec<Affine> = vec![Affine::IDENTITY];
-
-    let mut ctx = RenderContext::new(hi, hi);
-    ctx.set_paint(WHITE);
-    let stroke_width = svg.split_once('>').and_then(|(tag, _)| attr_f64(tag, "stroke-width"));
-    let stroke = KStroke::new(stroke_width.unwrap_or(1.85))
-        .with_caps(Cap::Round)
-        .with_join(Join::Round);
-    ctx.set_stroke(stroke);
-
-    let mut cursor = svg;
-    while let Some(lt) = cursor.find('<') {
-        cursor = &cursor[lt + 1..];
-        let Some(gt) = cursor.find('>') else {
-            break;
-        };
-        let raw_tag = cursor[..gt].trim();
-        cursor = &cursor[gt + 1..];
-
-        if raw_tag.starts_with('/') {
-            if raw_tag.starts_with("/g") && group_stack.len() > 1 {
-                group_stack.pop();
-            }
-            continue;
-        }
-
-        let self_closing = raw_tag.ends_with('/');
-        let tag = raw_tag.trim_end_matches('/').trim();
-        let tag_name = tag.split_whitespace().next().unwrap_or("");
-        let cur_tf = base_tf * *group_stack.last().unwrap_or(&Affine::IDENTITY);
-
-        match tag_name {
-            "g" => {
-                let g_tf = parse_group_transform(tag);
-                let combined = *group_stack.last().unwrap_or(&Affine::IDENTITY) * g_tf;
-                if !self_closing {
-                    group_stack.push(combined);
-                }
-            }
-            "path" => {
-                if let Some(d) = attr_value(tag, "d")
-                    && let Ok(path) = BezPath::from_svg(d)
-                {
-                    ctx.set_transform(cur_tf);
-                    if attr_value(tag, "fill").is_some_and(|f| f != "none") {
-                        ctx.fill_path(&path);
-                    }
-                    if attr_value(tag, "stroke").is_none_or(|s| s != "none") {
-                        ctx.stroke_path(&path);
-                    }
-                }
-            }
-            "rect" => {
-                let x = attr_f64(tag, "x").unwrap_or(0.0);
-                let y = attr_f64(tag, "y").unwrap_or(0.0);
-                let w = attr_f64(tag, "width").unwrap_or(0.0);
-                let h = attr_f64(tag, "height").unwrap_or(0.0);
-                let rx = attr_f64(tag, "rx").unwrap_or(0.0);
-                let path = if rx > 0.0 {
-                    RoundedRect::from_rect(KRect::new(x, y, x + w, y + h), rx).to_path(0.05)
-                } else {
-                    KRect::new(x, y, x + w, y + h).to_path(0.05)
-                };
-                ctx.set_transform(cur_tf);
-                if attr_value(tag, "fill").is_some_and(|f| f != "none") {
-                    ctx.fill_path(&path);
-                }
-                if attr_value(tag, "stroke").is_none_or(|s| s != "none") {
-                    ctx.stroke_path(&path);
-                }
-            }
-            "circle" => {
-                let cx = attr_f64(tag, "cx").unwrap_or(0.0);
-                let cy = attr_f64(tag, "cy").unwrap_or(0.0);
-                let r = attr_f64(tag, "r").unwrap_or(0.0);
-                let path = Circle::new((cx, cy), r).to_path(0.05);
-                ctx.set_transform(cur_tf);
-                let filled = attr_value(tag, "fill").is_some_and(|f| f != "none");
-                let stroked = attr_value(tag, "stroke").is_none_or(|s| s != "none");
-                if filled {
-                    ctx.fill_path(&path);
-                }
-                if stroked {
-                    ctx.stroke_path(&path);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    ctx.flush();
-    let mut pixmap = Pixmap::new(hi, hi);
-    let mut resources = Resources::default();
-    ctx.render(&mut pixmap, &mut resources);
-    downsample_white_mask(&pixmap, size_px, ss)
 }
 
 /// Strip trailing keyboard shortcut hints like `(Ctrl+O)`, `（Ctrl+F）`, or `· Esc` from tooltips
@@ -613,10 +479,25 @@ pub fn build_monochrome_brand_png(size_px: u16) -> Vec<u8> {
 
 /// Paint an icon at exact 1:1 physical pixel resolution & snapped pixel alignment tinted with `color`.
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+    paint_icon_styled(painter, rect, icon, false, color);
+}
+
+/// Paint the native solid (filled) variant of an icon — used for active/selected states!
+pub fn paint_icon_solid(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
+    paint_icon_styled(painter, rect, icon, true, color);
+}
+
+pub(crate) fn paint_icon_styled(
+    painter: &egui::Painter,
+    rect: Rect,
+    icon: Icon,
+    solid: bool,
+    color: Color32,
+) {
     let ctx = painter.ctx();
     let (snapped, phys_px) = snap_icon_rect(rect, ctx.pixels_per_point());
-    let tex = get_or_load_icon_texture(ctx, icon, phys_px);
-    let tint = if icon.is_filled_active() {
+    let tex = get_or_load_icon_texture(ctx, icon, solid, phys_px);
+    let tint = if solid || icon.is_filled_active() {
         optical_filled_tint(color, 1.0)
     } else {
         color
@@ -631,7 +512,7 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
 
 #[derive(Clone, Default)]
 struct SvgPathCache {
-    textures: HashMap<(String, u16, u16), TextureHandle>,
+    textures: HashMap<(String, bool, u16, u16), TextureHandle>,
 }
 
 fn rasterize_path_d(path_d: &str, stroke_w: f64, size_px: u16) -> ColorImage {
@@ -656,49 +537,8 @@ fn rasterize_path_d(path_d: &str, stroke_w: f64, size_px: u16) -> ColorImage {
     downsample_white_mask(&pixmap, size_px, ss)
 }
 
-/// Paint any 24×24 SVG `d` path string (e.g. from `category_catalog`) at exact 1:1 physical pixel resolution.
-pub fn paint_svg_path(
-    painter: &egui::Painter,
-    rect: Rect,
-    cache_key: &str,
-    path_d: &str,
-    stroke_w: f32,
-    color: Color32,
-) {
-    let ctx = painter.ctx();
-    let (snapped, phys_px) = snap_icon_rect(rect, ctx.pixels_per_point());
-    let stroke_bucket = (stroke_w * 20.0).round() as u16;
-    let key = (cache_key.to_owned(), stroke_bucket, phys_px);
-    let existing = ctx.data_mut(|d| {
-        d.get_temp::<SvgPathCache>(Id::new("tocoreader_svg_path_cache"))
-            .and_then(|c| c.textures.get(&key).cloned())
-    });
-    let tex = if let Some(t) = existing {
-        t
-    } else {
-        let img = rasterize_path_d(path_d, stroke_w as f64, phys_px);
-        let t = ctx.load_texture(
-            format!("tocoreader_cat_icon_{cache_key}_{stroke_bucket}_{phys_px}"),
-            img,
-            TextureOptions::LINEAR,
-        );
-        ctx.data_mut(|d| {
-            let cache = d.get_temp_mut_or_default::<SvgPathCache>(Id::new("tocoreader_svg_path_cache"));
-            if cache.textures.len() > 512 {
-                cache.textures.clear();
-            }
-            cache.textures.insert(key, t.clone());
-        });
-        t
-    };
-    painter.image(
-        tex.id(),
-        snapped,
-        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-        color,
-    );
-}
-
+/// Current category keys use the same v7 geometry at rest and during
+/// playback. Only legacy keys stored in older settings use single paths.
 pub fn paint_category_icon(
     painter: &egui::Painter,
     rect: Rect,
@@ -706,8 +546,69 @@ pub fn paint_category_icon(
     stroke_w: f32,
     color: Color32,
 ) {
+    paint_category_icon_styled(painter, rect, icon_key, stroke_w, false, color);
+}
+
+pub(crate) fn paint_category_icon_styled(
+    painter: &egui::Painter,
+    rect: Rect,
+    icon_key: &str,
+    stroke_w: f32,
+    solid: bool,
+    color: Color32,
+) {
     let def = crate::category_catalog::find_icon(icon_key);
-    paint_svg_path(painter, rect, def.key, def.path_d, stroke_w, color);
+    let cache_key = def.key;
+    let ctx = painter.ctx();
+    let (snapped, phys_px) = snap_icon_rect(rect, ctx.pixels_per_point());
+    let stroke_bucket = (stroke_w * 20.0).round() as u16;
+    let key = (cache_key.to_owned(), solid, stroke_bucket, phys_px);
+    let existing = ctx.data_mut(|d| {
+        d.get_temp::<SvgPathCache>(Id::new("tocoreader_svg_path_cache"))
+            .and_then(|c| c.textures.get(&key).cloned())
+    });
+    let tex = if let Some(t) = existing {
+        t
+    } else {
+        let img = match def.legacy_path {
+            Some(d) => rasterize_path_d(d, stroke_w as f64, phys_px),
+            None => {
+                let scene = crate::icon_motion_data::category(cache_key).expect(cache_key);
+                if solid {
+                    crate::icon_anim::rest_solid(scene, phys_px)
+                } else {
+                    crate::icon_anim::rest(scene, phys_px)
+                }
+            }
+        };
+        let t = ctx.load_texture(
+            format!(
+                "tocoreader_cat_icon_{cache_key}_{}_{stroke_bucket}_{phys_px}",
+                if solid { "s" } else { "o" }
+            ),
+            img,
+            TextureOptions::LINEAR,
+        );
+        ctx.data_mut(|d| {
+            let cache = d.get_temp_mut_or_default::<SvgPathCache>(Id::new("tocoreader_svg_path_cache"));
+            if cache.textures.len() > 768 {
+                cache.textures.clear();
+            }
+            cache.textures.insert(key, t.clone());
+        });
+        t
+    };
+    let tint = if solid {
+        optical_filled_tint(color, 0.85)
+    } else {
+        color
+    };
+    painter.image(
+        tex.id(),
+        snapped,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        tint,
+    );
 }
 
 #[cfg(test)]
@@ -718,7 +619,7 @@ mod tests {
         let image = if icon == Icon::BrandMark {
             rasterize_brand_mark(size)
         } else {
-            rasterize_svg_icon(icon.svg_source(), size)
+            crate::icon_anim::rest(crate::icon_motion_data::ui(icon.key()), size)
         };
         image.pixels.iter().map(|p| p.a()).collect()
     }
@@ -768,11 +669,12 @@ mod tests {
     fn category_shapes_are_unique_and_stay_inside_the_grid() {
         let mut seen = std::collections::HashSet::new();
         for item in &crate::category_catalog::ICONS {
-            let path = BezPath::from_svg(item.path_d).expect(item.key);
-            let b = path.bounding_box();
-            assert!(b.x0 >= 1. && b.y0 >= 1. && b.x1 <= 23. && b.y1 <= 23.,
-                "clipped {} {b:?}", item.key);
-            let image = rasterize_path_d(item.path_d, 1.85, 16);
+            let scene = crate::icon_motion_data::category(item.key).expect(item.key);
+            let large = crate::icon_anim::rest(scene, 96);
+            assert!(large.pixels.iter().enumerate().all(|(i, p)| {
+                (i % 96 > 0 && i % 96 < 95 && i / 96 > 0 && i / 96 < 95) || p.a() < 16
+            }), "clipped {}", item.key);
+            let image = crate::icon_anim::rest(scene, 16);
             let alpha: Vec<_> = image.pixels.iter().map(|p| p.a()).collect();
             assert!(alpha.iter().any(|&a| a > 100), "empty {}", item.key);
             assert!(seen.insert(alpha), "duplicate {}", item.key);

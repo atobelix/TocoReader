@@ -161,17 +161,21 @@ impl TocoReaderApp {
                 }
                 None => 1.0,
             };
-            draw_annotation(
-                &painter,
-                anno,
-                page_rect,
-                rotation,
-                zoom,
-                is_linked_hl,
-                anim_t,
-                has_page_tex,
-                page_is_dark,
-            );
+            let is_inline_editing_ft = tab.editing_freetext_id == Some(anno.id)
+                && matches!(anno.kind, AnnotationKind::FreeText { .. });
+            if !is_inline_editing_ft {
+                draw_annotation(
+                    painter,
+                    anno,
+                    page_rect,
+                    rotation,
+                    zoom,
+                    is_linked_hl,
+                    anim_t,
+                    has_page_tex,
+                    page_is_dark,
+                );
+            }
             if let AnnotationKind::Signature {
                 rect,
                 ink_rgb,
@@ -320,7 +324,7 @@ impl TocoReaderApp {
 
         if let Some(drag) = &tab.active_drag {
             draw_active_drag_preview(
-                &painter,
+                painter,
                 drag,
                 page_idx,
                 page_rect,

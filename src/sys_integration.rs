@@ -650,7 +650,7 @@ pub fn register_pdf_association() -> Result<(), String> {
             (
                 r"Software\Classes\TocoReader.Document",
                 None,
-                "TocoReader PDF Document",
+                "TocoReader Document",
             ),
             (
                 r"Software\Classes\TocoReader.Document\DefaultIcon",
@@ -668,6 +668,26 @@ pub fn register_pdf_association() -> Result<(), String> {
                 "",
             ),
             (
+                r"Software\Classes\.epub\OpenWithProgids",
+                Some("TocoReader.Document"),
+                "",
+            ),
+            (
+                r"Software\Classes\.md\OpenWithProgids",
+                Some("TocoReader.Document"),
+                "",
+            ),
+            (
+                r"Software\Classes\.txt\OpenWithProgids",
+                Some("TocoReader.Document"),
+                "",
+            ),
+            (
+                r"Software\Classes\.cbz\OpenWithProgids",
+                Some("TocoReader.Document"),
+                "",
+            ),
+            (
                 r"Software\TocoReader\Capabilities",
                 Some("ApplicationName"),
                 "TocoReader",
@@ -675,11 +695,31 @@ pub fn register_pdf_association() -> Result<(), String> {
             (
                 r"Software\TocoReader\Capabilities",
                 Some("ApplicationDescription"),
-                "Offline desktop PDF reader and annotator",
+                "All-in-one offline desktop reader and annotator",
             ),
             (
                 r"Software\TocoReader\Capabilities\FileAssociations",
                 Some(".pdf"),
+                "TocoReader.Document",
+            ),
+            (
+                r"Software\TocoReader\Capabilities\FileAssociations",
+                Some(".epub"),
+                "TocoReader.Document",
+            ),
+            (
+                r"Software\TocoReader\Capabilities\FileAssociations",
+                Some(".md"),
+                "TocoReader.Document",
+            ),
+            (
+                r"Software\TocoReader\Capabilities\FileAssociations",
+                Some(".txt"),
+                "TocoReader.Document",
+            ),
+            (
+                r"Software\TocoReader\Capabilities\FileAssociations",
+                Some(".cbz"),
                 "TocoReader.Document",
             ),
             (

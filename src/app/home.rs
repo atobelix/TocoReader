@@ -337,7 +337,7 @@ impl TocoReaderApp {
                 Stroke::new(1.5, pal.accent_ink),
                 StrokeKind::Inside,
             );
-            let drop_msg = tr_r(self.lang(), "松开鼠标打开 PDF", "Drop to open PDF");
+            let drop_msg = tr_r(self.lang(), "松开鼠标打开文档", "Drop to open document");
             p.text(
                 viewport.center(),
                 Align2::CENTER_CENTER,

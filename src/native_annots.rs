@@ -211,6 +211,7 @@ pub fn parse_page_native_annotations(page: &Page<'_>, page_idx: usize) -> Vec<An
                     tags: Vec::new(),
                     images: Vec::new(),
                     native_obj: Some(obj_id_pair),
+                    flow_span: None,
                 });
             }
             b"Square" => {
@@ -232,6 +233,7 @@ pub fn parse_page_native_annotations(page: &Page<'_>, page_idx: usize) -> Vec<An
                     tags: Vec::new(),
                     images: Vec::new(),
                     native_obj: Some(obj_id_pair),
+                    flow_span: None,
                 });
             }
             b"Ink" => {
@@ -260,6 +262,7 @@ pub fn parse_page_native_annotations(page: &Page<'_>, page_idx: usize) -> Vec<An
                     tags: Vec::new(),
                     images: Vec::new(),
                     native_obj: Some(obj_id_pair),
+                    flow_span: None,
                 });
             }
             b"Text" => {
@@ -279,6 +282,7 @@ pub fn parse_page_native_annotations(page: &Page<'_>, page_idx: usize) -> Vec<An
                     tags: Vec::new(),
                     images: Vec::new(),
                     native_obj: Some(obj_id_pair),
+                    flow_span: None,
                 });
             }
             b"FreeText" => {
@@ -304,6 +308,7 @@ pub fn parse_page_native_annotations(page: &Page<'_>, page_idx: usize) -> Vec<An
                     tags: Vec::new(),
                     images: Vec::new(),
                     native_obj: Some(obj_id_pair),
+                    flow_span: None,
                 });
             }
             _ => {}

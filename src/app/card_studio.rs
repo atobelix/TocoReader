@@ -126,11 +126,13 @@ fn first_chars(s: &str, max_utf16: usize) -> &str {
 }
 
 fn content(draft: &CardDraft) -> Value {
-    let title = draft.doc_title.trim();
-    let title = title
-        .get(title.len().saturating_sub(4)..)
-        .filter(|ext| ext.eq_ignore_ascii_case(".pdf"))
-        .map_or(title, |_| &title[..title.len() - 4]);
+    let raw_title = draft.doc_title.trim();
+    let title = raw_title
+        .rsplit_once('.')
+        .filter(|(stem, ext)| {
+            !stem.is_empty() && crate::formats::DocumentKind::from_extension(ext).is_some()
+        })
+        .map_or(raw_title, |(stem, _)| stem);
     let page = draft.page_num.saturating_add(1);
     let mut value = json!({
         "body": draft.quote, "note": draft.note, "tags": first_chars(&draft.tags.join(" "), 100),

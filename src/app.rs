@@ -4,10 +4,12 @@ use crate::annotations::{
     UserBookmark,
 };
 use crate::category_catalog;
+use crate::flow_doc::{FlowBlock, FlowDocument};
+use crate::formats::{DocumentKind, SUPPORTED_EXTENSIONS};
 use crate::i18n::{strings, tr_r, AppLanguage, ResolvedLang, Strings};
 use crate::icons::{
     hairline_h, icon_button, icon_button_sized, paint_category_icon, paint_category_icon_animated,
-    paint_icon, paint_icon_animated, paint_svg_path, paint_thin_checkmark, set_reduced_motion,
+    paint_icon, paint_icon_animated, paint_icon_solid, paint_thin_checkmark, set_reduced_motion,
     subtle_v_sep, Icon, IconVisualState,
 };
 use crate::pdf_engine::{
@@ -63,6 +65,7 @@ mod modals;
 mod note_wall;
 mod paint_helpers;
 mod reader;
+mod reading_mode;
 mod search;
 mod signature;
 mod split_pane;
@@ -440,6 +443,8 @@ enum BgFileOpResult {
 struct NoteWallCache {
     /// Per-file cached sidecar notes keyed by PDF path + last observed sidecar mtime.
     disk_by_path: HashMap<PathBuf, (Option<SystemTime>, Vec<note_wall::CrossDocNoteEntry>)>,
+    /// Background non-blocking sidecar scanner receiver (zero disk I/O on the UI thread!).
+    scan_rx: Option<Receiver<Vec<(PathBuf, Option<SystemTime>, Vec<note_wall::CrossDocNoteEntry>)>>>,
     /// Merged cross-document note list (open tabs + disk sidecars).
     entries: Vec<note_wall::CrossDocNoteEntry>,
     /// Signature of open tabs `(doc_id, annotation_revision)` used to detect in-memory edits.
@@ -620,6 +625,7 @@ enum ToolbarDropdown {
     Categorize { pos: Pos2, trigger: Rect },
     DocMore { pos: Pos2, trigger: Rect },
     View { pos: Pos2, trigger: Rect },
+    ReadingTypography { pos: Pos2, trigger: Rect },
     TabList { pos: Pos2, trigger: Rect },
     MainMenu { pos: Pos2, trigger: Rect },
     LibrarySort { pos: Pos2, trigger: Rect },
@@ -635,6 +641,7 @@ impl ToolbarDropdown {
             | Self::Categorize { trigger, .. }
             | Self::DocMore { trigger, .. }
             | Self::View { trigger, .. }
+            | Self::ReadingTypography { trigger, .. }
             | Self::TabList { trigger, .. }
             | Self::MainMenu { trigger, .. }
             | Self::LibrarySort { trigger, .. }
@@ -771,10 +778,31 @@ struct DocTab {
     last_searched_query: String,
     search_hits: Vec<SearchHit>,
     current_hit: usize,
+    search_case_sensitive: bool,
+    search_whole_word: bool,
+    search_regex: bool,
     scanned_hint_shown: bool,
     /// Multi-selected page indices in the Pages thumbnail organizer drawer.
     selected_pages: HashSet<usize>,
     last_selected_page: Option<usize>,
+
+    /// Unified Reading Mode state (native for EPUB/Markdown/TXT; lossless hybrid toggle for PDF).
+    reading_mode: bool,
+    paper_tone_override: Option<PaperTone>,
+    flow_doc: Option<FlowDocument>,
+    flow_doc_rev: u64,
+    pdf_reflow_pages: HashMap<usize, Vec<FlowBlock>>,
+    pdf_reflow_requested: HashSet<usize>,
+    pdf_flow_dirty: bool,
+    pending_flow_sync: Option<(usize, f32)>,
+    last_flow_anchor: (usize, f32),
+    flow_textures: HashMap<String, (TextureHandle, u64)>,
+    flow_slice_requested: HashSet<String>,
+    reading_spread_idx: usize,
+    reading_spread_anim: (f32, f64),
+    reading_wheel_accum: f32,
+    reading_scroll_y: f32,
+    reading_layout_cache: Option<reading_mode::CachedBookLayout>,
 }
 
 impl DocTab {
@@ -857,9 +885,28 @@ impl DocTab {
             last_searched_query: String::new(),
             search_hits: Vec::new(),
             current_hit: 0,
+            search_case_sensitive: false,
+            search_whole_word: false,
+            search_regex: false,
             scanned_hint_shown: false,
             selected_pages: HashSet::new(),
             last_selected_page: None,
+            reading_mode: false,
+            paper_tone_override: None,
+            flow_doc: None,
+            flow_doc_rev: 0,
+            pdf_reflow_pages: HashMap::new(),
+            pdf_reflow_requested: HashSet::new(),
+            pdf_flow_dirty: false,
+            pending_flow_sync: None,
+            last_flow_anchor: (0, 0.0),
+            flow_textures: HashMap::new(),
+            flow_slice_requested: HashSet::new(),
+            reading_spread_idx: 0,
+            reading_spread_anim: (0.0, -10.0),
+            reading_wheel_accum: 0.0,
+            reading_scroll_y: 0.0,
+            reading_layout_cache: None,
         }
     }
 
@@ -933,6 +980,9 @@ impl DocTab {
         self.pending_scroll_target = Some((clamped, y_norm.clamp(0.0, 1.0)));
         self.pending_scroll_to_page = None;
         self.pending_zoom_anchor = None;
+        if self.reading_mode {
+            self.pending_flow_sync = Some((clamped, y_norm.clamp(0.0, 1.0)));
+        }
     }
 
     fn jump_to_target_with_history(&mut self, page: usize, y_norm: f32) {
@@ -952,6 +1002,20 @@ impl DocTab {
             return ((cy - rect.top()) / rect.height()).clamp(0.0, 1.0);
         }
         0.5
+    }
+
+    /// Top visible normalized vertical position on `current_page` (for Reading Mode top-aligned sync).
+    fn current_view_top_y_norm(&self) -> f32 {
+        let top_y = self.last_canvas_inner_rect.top() + 18.0;
+        if let Some((_, rect)) = self
+            .last_page_rects
+            .iter()
+            .find(|(p, _)| *p == self.current_page)
+            && rect.height() > 1.0
+        {
+            return ((top_y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        }
+        0.0
     }
 
     fn navigate_back(&mut self) -> bool {
@@ -1165,10 +1229,13 @@ impl DocTab {
         self.pending_scroll_to_page = Some(clamped);
         self.pending_scroll_target = None;
         self.pending_zoom_anchor = None;
+        if self.reading_mode {
+            self.pending_flow_sync = Some((clamped, 0.0));
+        }
     }
 
     fn rebuild_search_hits(&mut self) {
-        let q = self.search_query.trim().to_lowercase();
+        let q = self.search_query.trim().to_owned();
         self.last_searched_query = self.search_query.clone();
         self.search_hits.clear();
         if q.is_empty() {
@@ -1178,7 +1245,12 @@ impl DocTab {
         let page_count = self.page_count();
         for page in 0..page_count {
             if let Some(pt) = self.page_texts.get(&page) {
-                for (snippet, rects) in pt.search(&q) {
+                for (snippet, rects) in pt.search_with_options(
+                    &q,
+                    self.search_case_sensitive,
+                    self.search_whole_word,
+                    self.search_regex,
+                ) {
                     self.search_hits.push(SearchHit {
                         page,
                         snippet,
@@ -1195,7 +1267,7 @@ impl DocTab {
     /// Incrementally insert search matches for a single newly-extracted page in O(page_hits + log H)
     /// without re-scanning already indexed pages (eliminates O(P^2) search cost during background indexing).
     fn append_search_hits_for_page(&mut self, page: usize) {
-        let q = self.search_query.trim().to_lowercase();
+        let q = self.search_query.trim().to_owned();
         if q.is_empty() {
             return;
         }
@@ -1203,7 +1275,12 @@ impl DocTab {
             return;
         };
         let new_hits: Vec<SearchHit> = pt
-            .search(&q)
+            .search_with_options(
+                &q,
+                self.search_case_sensitive,
+                self.search_whole_word,
+                self.search_regex,
+            )
             .into_iter()
             .map(|(snippet, rects)| SearchHit {
                 page,
@@ -1416,6 +1493,22 @@ pub struct TocoReaderApp {
     fullscreen_mode: bool,
     fullscreen_bar_revealed: bool,
     fullscreen_intro_until: f64,
+    /// Auto-Immersive chrome state: glides top tabs & toolbar smoothly away while actively reading.
+    immersive_engaged: bool,
+    immersive_peek: bool,
+    immersive_peek_until: f64,
+    /// Reading Mode native character-level text selection, click-to-inspect annotation popover & right margin state.
+    reading_selection: Option<reading_mode::ReadingSelection>,
+    reading_drag_origin: Option<Pos2>,
+    reading_inspect_anno: Option<(u64, Pos2)>,
+    reading_hovered_anno: Option<u64>,
+    reading_footnote_preview: Option<(String, Pos2)>,
+    reading_margin_editing_id: Option<u64>,
+    sel_bar_palette_open: bool,
+    note_wall_include_highlights: bool,
+    focus_page_input: bool,
+    split_resizing: bool,
+    split_picker_open: bool,
     library_sort: LibrarySortMode,
     recent_sort_by_name: bool,
     located_library_file: Option<(PathBuf, f64)>,
@@ -1614,6 +1707,20 @@ impl TocoReaderApp {
             fullscreen_mode: false,
             fullscreen_bar_revealed: false,
             fullscreen_intro_until: -10.0,
+            immersive_engaged: false,
+            immersive_peek: false,
+            immersive_peek_until: -10.0,
+            reading_selection: None,
+            reading_drag_origin: None,
+            reading_inspect_anno: None,
+            reading_hovered_anno: None,
+            reading_footnote_preview: None,
+            reading_margin_editing_id: None,
+            sel_bar_palette_open: false,
+            note_wall_include_highlights: false,
+            focus_page_input: false,
+            split_resizing: false,
+            split_picker_open: false,
             library_sort: LibrarySortMode::Default,
             recent_sort_by_name: false,
             located_library_file: None,
@@ -1885,6 +1992,7 @@ impl TocoReaderApp {
                 self.settings.paper_tone = new_tone;
                 for tab in &mut self.tabs {
                     tab.invalidate_page_textures();
+                    tab.invalidate_flow_slices();
                 }
                 if let Some(sp) = &mut self.split_pane {
                     sp.invalidate_regions();
@@ -1928,9 +2036,9 @@ impl TocoReaderApp {
     }
 
     fn open_files_dialog(&mut self) {
-        let filter = self.tr().pdf_filter_name;
+        let filter = DocumentKind::dialog_filter_name(self.lang());
         if let Some(paths) = rfd::FileDialog::new()
-            .add_filter(filter, &["pdf"])
+            .add_filter(filter, SUPPORTED_EXTENSIONS)
             .pick_files()
         {
             for path in paths {
@@ -2007,6 +2115,24 @@ impl TocoReaderApp {
         tab.initial_bookmarks = tab.annotations.bookmarks.clone();
         tab.file_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
 
+        // Restore complete per-document context (zoom, fit, layout, crop, rotation, reading mode, paper tone, scroll)!
+        if let Some(ds) = self.settings.get_doc_state(&path).cloned() {
+            tab.fit_mode = match ds.fit_mode {
+                SavedFitMode::FitWidth => FitMode::FitWidth,
+                SavedFitMode::FitPage => FitMode::FitPage,
+                SavedFitMode::Custom => FitMode::Custom,
+            };
+            tab.zoom = ds.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+            tab.layout_mode = ds.layout_mode;
+            tab.crop_margins = ds.crop_margins;
+            tab.rotation_quarters = ds.rotation_quarters % 4;
+            tab.reading_mode = ds.reading_mode;
+            tab.paper_tone_override = ds.paper_tone;
+            if ds.page > 0 || ds.scroll_y > 1.0 {
+                tab.preserve_on_reload = Some((ds.page, Vec2::new(0.0, ds.scroll_y.max(0.0))));
+            }
+        }
+
         let saved_pw = self.settings.saved_password_for(&path);
         if let Some(ref pw) = saved_pw {
             tab.password = Some(pw.clone());
@@ -2054,9 +2180,9 @@ impl TocoReaderApp {
         }
         if self.current_tab().is_none_or(|t| t.meta.is_none()) {
             let msg = if self.lang() == ResolvedLang::EnUs {
-                "Open a PDF document before enabling split view"
+                "Open a document before enabling split view"
             } else {
-                "请先打开 PDF 文档再开启分屏"
+                "请先打开文档再开启分屏"
             };
             self.show_toast(ctx, msg);
             return;
@@ -2099,6 +2225,7 @@ impl TocoReaderApp {
             tab.layout_mode = st.layout_mode;
             tab.crop_margins = st.crop_margins;
             tab.rotation_quarters = st.rotation_quarters % 4;
+            tab.reading_mode = st.reading_mode;
             tab.preserve_on_reload = Some((st.page, Vec2::new(0.0, st.scroll_y.max(0.0))));
             let saved_pw = self.settings.saved_password_for(&st.path);
             if let Some(ref pw) = saved_pw {
@@ -2146,6 +2273,7 @@ impl TocoReaderApp {
                     layout_mode: tab.layout_mode,
                     crop_margins: tab.crop_margins,
                     rotation_quarters: tab.rotation_quarters,
+                    reading_mode: tab.reading_mode,
                 });
                 orig_to_saved.push(Some(idx));
             } else {
@@ -2933,6 +3061,13 @@ impl TocoReaderApp {
                                 tab.page_texts.clear();
                                 tab.requested_texts.clear();
                                 tab.all_text_requested = false;
+                                tab.flow_doc = None;
+                                tab.reading_layout_cache = None;
+                                tab.pdf_reflow_pages.clear();
+                                tab.pdf_reflow_requested.clear();
+                                tab.pdf_flow_dirty = tab.reading_mode;
+                                tab.flow_textures.clear();
+                                tab.flow_slice_requested.clear();
                                 tab.search_hits.clear();
                                 tab.last_searched_query.clear();
                                 tab.current_hit = 0;
@@ -3043,6 +3178,13 @@ impl TocoReaderApp {
                 tab.page_texts.clear();
                 tab.requested_texts.clear();
                 tab.all_text_requested = false;
+                tab.flow_doc = None;
+                tab.reading_layout_cache = None;
+                tab.pdf_reflow_pages.clear();
+                tab.pdf_reflow_requested.clear();
+                tab.pdf_flow_dirty = tab.reading_mode;
+                tab.flow_textures.clear();
+                tab.flow_slice_requested.clear();
                 // Keep native PDF annotations strictly consistent with the externally updated file
                 // whenever the user has no unsaved edits in this session.
                 if !tab.has_session_edits() {
@@ -3169,8 +3311,8 @@ impl TocoReaderApp {
             .as_ref()
             .and_then(|m| m.path.clone())
         {
-            let pg = self.tabs[index].current_page;
-            self.settings.remember_page(&path, pg);
+            let state = capture_doc_view_state(&self.tabs[index]);
+            self.settings.remember_doc_state(&path, state);
             self.closed_tabs_history.push(path);
             if self.closed_tabs_history.len() > 20 {
                 self.closed_tabs_history.remove(0);
@@ -3271,8 +3413,11 @@ impl TocoReaderApp {
             return;
         }
         let doc_name = tab.display_name().to_owned();
+        let doc_path = tab.meta.as_ref().and_then(|m| m.path.clone());
         let default_md = format!("{}.notes.md", doc_name.trim_end_matches(".pdf"));
-        let md = tab.annotations.export_markdown_for(&doc_name, lang);
+        let md = tab
+            .annotations
+            .export_markdown_with_source(&doc_name, doc_path.as_deref(), lang);
         if let Some(save_path) = rfd::FileDialog::new()
             .set_file_name(&default_md)
             .add_filter(t.markdown_filter_name, &["md"])
@@ -3314,7 +3459,12 @@ impl TocoReaderApp {
                         if let Some(p) = &meta.path {
                             tab.file_mtime = std::fs::metadata(p).and_then(|m| m.modified()).ok();
                         }
+                        let doc_kind = meta.kind;
                         let restored = tab.preserve_on_reload.take();
+                        let want_reading = doc_kind.is_flow_native()
+                            || (doc_kind == DocumentKind::Pdf && tab.reading_mode);
+                        tab.reading_mode = want_reading;
+                        let mut initial_reflow_pg = None;
                         tab.meta = Some(meta);
                         if let Some((old_pg, old_off)) = restored {
                             if tab.fit_mode != FitMode::Custom {
@@ -3324,28 +3474,95 @@ impl TocoReaderApp {
                             tab.current_page = clamped;
                             tab.page_input = (clamped + 1).to_string();
                             tab.pending_scroll_offset = Some(old_off);
+                            if want_reading {
+                                tab.pending_flow_sync = Some((clamped, 0.0));
+                                initial_reflow_pg = Some(clamped);
+                            }
                         } else {
                             tab.recompute_fit_zoom(viewport);
                             if let Some(req_pg) = tab.pending_scroll_to_page.take()
                                 && req_pg < page_count
                             {
                                 tab.jump_to_page(req_pg);
+                                initial_reflow_pg = Some(req_pg);
                             } else if let Some(pg) = remembered
                                 && pg > 0
                                 && pg < page_count
                             {
                                 tab.jump_to_page(pg);
+                                initial_reflow_pg = Some(pg);
                             } else {
                                 tab.page_input = if page_count == 0 {
                                     String::new()
                                 } else {
                                     "1".into()
                                 };
+                                initial_reflow_pg = Some(0);
+                            }
+                        }
+                        if doc_kind == DocumentKind::Pdf
+                            && want_reading
+                            && let Some(pg) = initial_reflow_pg
+                        {
+                            tab.pdf_flow_dirty = true;
+                            if tab.pdf_reflow_requested.insert(pg) {
+                                self.engine
+                                    .send(EngineCommand::ReflowPdfPage { doc_id: tab.doc_id, page: pg });
                             }
                         }
                     }
                     if let Some((p, pw)) = save_pw {
                         self.settings.remember_password(&p, &pw);
+                    }
+                }
+                EngineEvent::FlowDocumentReady { doc_id, doc } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.doc_id == doc_id) {
+                        tab.reading_mode = true;
+                        tab.flow_doc = Some(*doc);
+                        tab.flow_doc_rev = tab.flow_doc_rev.wrapping_add(1);
+                        tab.reading_layout_cache = None;
+                    }
+                }
+                EngineEvent::PdfReflowPageReady {
+                    doc_id,
+                    page,
+                    blocks,
+                } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.doc_id == doc_id) {
+                        tab.pdf_reflow_pages.insert(page, blocks);
+                        tab.pdf_flow_dirty = true;
+                    }
+                }
+                EngineEvent::FlowSliceReady {
+                    doc_id,
+                    slice_id,
+                    width,
+                    height,
+                    rgba_premul,
+                    applied_tone,
+                } => {
+                    let expected_tone = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.doc_id == doc_id)
+                        .map(|t| self.effective_paper_tone_for_tab(t))
+                        .unwrap_or(tone);
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.doc_id == doc_id) {
+                        if applied_tone != expected_tone {
+                            tab.flow_slice_requested.remove(&slice_id);
+                            continue;
+                        }
+                        let ci = ColorImage::from_rgba_premultiplied([width, height], &rgba_premul);
+                        let tex = ctx.load_texture(
+                            format!("flow_slice_{doc_id}_{slice_id}_{tone:?}"),
+                            ci,
+                            TextureOptions::LINEAR,
+                        );
+                        if tab.flow_textures.len() >= 32 {
+                            tab.flow_textures.clear();
+                            tab.flow_slice_requested.clear();
+                        }
+                        tab.flow_textures.insert(slice_id, (tex, frame_counter));
                     }
                 }
                 EngineEvent::PasswordRequired {
@@ -3782,9 +3999,7 @@ impl TocoReaderApp {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for file in dropped {
             if let Some(path) = file.path
-                && path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                && DocumentKind::is_supported_path(&path)
             {
                 self.open_file_path(path);
             }
@@ -3878,7 +4093,7 @@ impl TocoReaderApp {
                 ctrl && !shift && i.key_pressed(Key::S),
                 ctrl && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)),
                 ctrl && i.key_pressed(Key::Minus),
-                ctrl && !typing && (i.key_pressed(Key::Num1) || i.key_pressed(Key::Num0)),
+                ctrl && !typing && i.key_pressed(Key::Num0),
                 !typing && (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)),
                 i.key_pressed(Key::Escape),
                 !typing && i.key_pressed(Key::PageUp),
@@ -4001,6 +4216,81 @@ impl TocoReaderApp {
             self.toggle_fullscreen(ctx);
         }
 
+        // Power-user keyboard navigation:
+        // - Ctrl+G: Jump to page (focus page counter & reveal immersive chrome if hidden)
+        // - Ctrl+B: Toggle left workspace sidebar
+        // - Ctrl+1..9: Jump directly to Tab 1..9
+        // - Single-key annotation tools (V/H/U/N/P/E/T/R) when on PDF canvas & not typing
+        if !self.has_blocking_overlay() {
+            let (goto_page, toggle_sb, tab_num_idx, quick_tool) = ctx.input(|i| {
+                let ctrl = i.modifiers.ctrl || i.modifiers.command;
+                let plain = !typing && !ctrl && !i.modifiers.alt && !i.modifiers.shift;
+                let tab_keys = [
+                    Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5,
+                    Key::Num6, Key::Num7, Key::Num8, Key::Num9,
+                ];
+                let tab_pick = if ctrl && !i.modifiers.shift && !i.modifiers.alt {
+                    tab_keys.iter().position(|&k| i.key_pressed(k))
+                } else {
+                    None
+                };
+                let tool = if plain {
+                    if i.key_pressed(Key::V) {
+                        Some(ToolMode::Select)
+                    } else if i.key_pressed(Key::H) {
+                        Some(ToolMode::Highlight)
+                    } else if i.key_pressed(Key::U) {
+                        Some(ToolMode::Underline)
+                    } else if i.key_pressed(Key::N) {
+                        Some(ToolMode::Note)
+                    } else if i.key_pressed(Key::P) {
+                        Some(ToolMode::Pen)
+                    } else if i.key_pressed(Key::E) {
+                        Some(ToolMode::Eraser)
+                    } else if i.key_pressed(Key::T) {
+                        Some(ToolMode::FreeText)
+                    } else if i.key_pressed(Key::R) {
+                        Some(ToolMode::RectBox)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (
+                    ctrl && !i.modifiers.shift && i.key_pressed(Key::G),
+                    ctrl && !i.modifiers.shift && i.key_pressed(Key::B),
+                    tab_pick,
+                    tool,
+                )
+            });
+            if goto_page && self.current_tab().is_some_and(|t| t.meta.is_some()) {
+                self.immersive_engaged = false;
+                self.immersive_peek = true;
+                self.focus_page_input = true;
+            }
+            if toggle_sb {
+                self.sidebar_open = !self.sidebar_open;
+                self.sidebar_drag_collapsed = false;
+            }
+            if let Some(ti) = tab_num_idx
+                && self.tabs.len() > 1
+                && ti < self.tabs.len()
+            {
+                self.switch_to_tab(ti);
+            }
+            if let Some(new_tool) = quick_tool
+                && self
+                    .current_tab()
+                    .is_some_and(|t| !t.is_blank && !t.is_note_wall && !t.reading_mode && t.meta.is_some())
+            {
+                self.tool = new_tool;
+                if new_tool != ToolMode::Select {
+                    self.markup_open = true;
+                }
+            }
+        }
+
         let auto_save = self.settings.auto_save_annotations;
 
         if esc {
@@ -4037,6 +4327,13 @@ impl TocoReaderApp {
                 self.theme_sync_modal = None;
             } else if self.pending_close.is_some() {
                 self.pending_close = None;
+            } else if self.reading_footnote_preview.is_some() {
+                self.reading_footnote_preview = None;
+            } else if self.reading_selection.is_some() {
+                self.reading_selection = None;
+                self.reading_drag_origin = None;
+            } else if self.reading_inspect_anno.is_some() {
+                self.reading_inspect_anno = None;
             } else if self.toolbar_dropdown.is_some() {
                 self.toolbar_dropdown = None;
             } else if self.autoscroll_anchor.is_some() {
@@ -4050,6 +4347,9 @@ impl TocoReaderApp {
                 self.context_submenu = None;
             } else if self.link_hover_preview.is_some() {
                 self.link_hover_preview = None;
+            } else if self.immersive_engaged {
+                self.immersive_engaged = false;
+                self.immersive_peek = false;
             } else if self.is_immersive_fullscreen(ctx) {
                 self.toggle_fullscreen(ctx);
             } else if !self.tabs.is_empty() {
@@ -4104,6 +4404,29 @@ impl TocoReaderApp {
             self.show_toast(ctx, msg);
         }
         let reduced_motion = self.settings.reduce_motion;
+        let in_reading_mode = self.current_tab().is_some_and(|t| t.reading_mode);
+        if in_reading_mode && do_copy {
+            if let Some(text) = self.reading_selected_text()
+                && !text.is_empty()
+            {
+                ctx.copy_text(text);
+                let msg = self.tr().toast_copied;
+                self.show_toast(ctx, msg);
+            }
+        }
+        if in_reading_mode && (zoom_in || zoom_out || fit_100) {
+            let cur_pct = ((self.settings.reading_typography.font_size / 18.0) * 10.0).round();
+            if zoom_in {
+                let next_pct = (cur_pct + 1.0).clamp(7.0, 19.0);
+                self.settings.reading_typography.font_size = (next_pct * 1.8).clamp(12.0, 34.0);
+            } else if zoom_out {
+                let next_pct = (cur_pct - 1.0).clamp(7.0, 19.0);
+                self.settings.reading_typography.font_size = (next_pct * 1.8).clamp(12.0, 34.0);
+            } else if fit_100 {
+                self.settings.reading_typography.font_size = 18.0;
+            }
+            self.settings.save();
+        }
         if let Some(tab) = self.current_tab_mut() {
             if do_copy && !copy_from_split && let Some(sel) = &tab.selection {
                 let raw_text = sel.full_text();
@@ -4136,19 +4459,21 @@ impl TocoReaderApp {
                 tab.force_save();
                 saved_toast = true;
             }
-            if zoom_in {
-                let base = tab.smooth_zoom_target.unwrap_or(tab.zoom);
-                tab.zoom_smooth_to(base * 1.25, None, reduced_motion);
-                tab.last_zoom_activity_time = now_time;
-            }
-            if zoom_out {
-                let base = tab.smooth_zoom_target.unwrap_or(tab.zoom);
-                tab.zoom_smooth_to(base / 1.25, None, reduced_motion);
-                tab.last_zoom_activity_time = now_time;
-            }
-            if fit_100 {
-                tab.zoom_smooth_to(1.0, None, reduced_motion);
-                tab.last_zoom_activity_time = now_time;
+            if !in_reading_mode {
+                if zoom_in {
+                    let base = tab.smooth_zoom_target.unwrap_or(tab.zoom);
+                    tab.zoom_smooth_to(base * 1.25, None, reduced_motion);
+                    tab.last_zoom_activity_time = now_time;
+                }
+                if zoom_out {
+                    let base = tab.smooth_zoom_target.unwrap_or(tab.zoom);
+                    tab.zoom_smooth_to(base / 1.25, None, reduced_motion);
+                    tab.last_zoom_activity_time = now_time;
+                }
+                if fit_100 {
+                    tab.zoom_smooth_to(1.0, None, reduced_motion);
+                    tab.last_zoom_activity_time = now_time;
+                }
             }
             if del_anno {
                 let target_id = tab
@@ -4173,11 +4498,13 @@ impl TocoReaderApp {
                     tab.auto_save(auto_save);
                 }
             }
-            if prev_p && tab.current_page > 0 {
-                tab.jump_to_page(tab.current_page - 1);
-            }
-            if next_p && tab.current_page + 1 < tab.page_count() {
-                tab.jump_to_page(tab.current_page + 1);
+            if !in_reading_mode {
+                if prev_p && tab.current_page > 0 {
+                    tab.jump_to_page(tab.current_page - 1);
+                }
+                if next_p && tab.current_page + 1 < tab.page_count() {
+                    tab.jump_to_page(tab.current_page + 1);
+                }
             }
             if go_home {
                 tab.jump_to_page(0);
@@ -4212,7 +4539,13 @@ impl TocoReaderApp {
                 let step_exp = raw_ctrl_wheel * 0.22 * accel;
                 let factor = step_exp.exp().clamp(0.45, 2.4);
                 let reduced_motion = self.settings.reduce_motion;
-                if over_split && let Some(sp) = self.split_pane.as_mut() {
+                if in_reading_mode {
+                    let next_fs = (self.settings.reading_typography.font_size * factor).clamp(12.0, 34.0);
+                    if (next_fs - self.settings.reading_typography.font_size).abs() > 0.05 {
+                        self.settings.reading_typography.font_size = next_fs;
+                        self.settings.save();
+                    }
+                } else if over_split && let Some(sp) = self.split_pane.as_mut() {
                     let new_zoom = sp.zoom * factor;
                     sp.zoom_around_point(new_zoom, pointer_pos, now_time);
                 } else if let Some(tab) = self.current_tab_mut()
@@ -4223,7 +4556,14 @@ impl TocoReaderApp {
                     tab.last_zoom_activity_time = now_time;
                 }
             } else if (pinch_zoom - 1.0).abs() > 0.001 {
-                if over_split && let Some(sp) = self.split_pane.as_mut() {
+                if in_reading_mode {
+                    let next_fs =
+                        (self.settings.reading_typography.font_size * pinch_zoom).clamp(12.0, 34.0);
+                    if (next_fs - self.settings.reading_typography.font_size).abs() > 0.05 {
+                        self.settings.reading_typography.font_size = next_fs;
+                        self.settings.save();
+                    }
+                } else if over_split && let Some(sp) = self.split_pane.as_mut() {
                     let new_zoom = sp.zoom * pinch_zoom.powf(1.35);
                     sp.zoom_around_point(new_zoom, pointer_pos, now_time);
                 } else if let Some(tab) = self.current_tab_mut()
@@ -4272,9 +4612,20 @@ impl TocoReaderApp {
             self.doc_nav_panel = None;
             self.doc_nav_drag_collapsed = false;
         } else {
-            self.doc_nav_panel = Some(self.last_doc_nav_panel);
+            let is_flow = self
+                .current_tab()
+                .and_then(|t| t.meta.as_ref())
+                .is_some_and(|m| m.kind.is_flow_native());
+            let next_panel = if is_flow && self.last_doc_nav_panel == DocNavPanel::Pages {
+                DocNavPanel::Outline
+            } else {
+                self.last_doc_nav_panel
+            };
+            self.doc_nav_panel = Some(next_panel);
             self.doc_nav_drag_collapsed = false;
-            self.sidebar_open = false;
+            if self.last_viewport_size.x < 980.0 {
+                self.sidebar_open = false;
+            }
         }
     }
 
@@ -4282,7 +4633,9 @@ impl TocoReaderApp {
         self.last_doc_nav_panel = panel;
         self.doc_nav_panel = Some(panel);
         self.doc_nav_drag_collapsed = false;
-        self.sidebar_open = false;
+        if self.last_viewport_size.x < 980.0 {
+            self.sidebar_open = false;
+        }
     }
 
 
@@ -4373,11 +4726,47 @@ impl TocoReaderApp {
         let pal = self.palette();
         let immersive_fs = self.is_immersive_fullscreen(&ctx);
 
+        let in_reading_mode = self
+            .current_tab()
+            .is_some_and(|t| !t.is_blank && t.meta.is_some() && t.reading_mode);
+        let has_active_doc = self
+            .current_tab()
+            .is_some_and(|t| !t.is_blank && t.meta.is_some());
+
+        if !self.settings.auto_immersive
+            || !has_active_doc
+            || self.on_note_wall()
+            || self.sidebar_open
+            || self.doc_nav_panel.is_some()
+            || immersive_fs
+        {
+            self.immersive_engaged = false;
+            self.immersive_peek = false;
+        }
+
         if immersive_fs && !self.on_note_wall() {
             // True Immersive Fullscreen: 100% document canvas, hover top edge to reveal floating tools!
             self.show_split_pane(ui, &pal);
-            self.show_canvas(ui, &pal);
+            if in_reading_mode {
+                self.show_reading_mode(ui, &pal);
+            } else {
+                self.show_canvas(ui, &pal);
+            }
             self.show_fullscreen_overlay_bar(&ctx, &pal);
+        } else if self.immersive_engaged && has_active_doc && !self.on_note_wall() {
+            // Auto-Immersive Windowed Mode: 100% full-height document canvas (zero layout jump);
+            // top tabs + toolbar smoothly slide down over the top edge on hover!
+            let sidebar_w = self.show_sidebar_drawer(ui, &pal);
+            let doc_nav_edge = self.show_doc_nav_drawer(ui, &pal);
+            self.show_split_pane(ui, &pal);
+            if in_reading_mode {
+                self.show_reading_mode(ui, &pal);
+            } else {
+                self.show_canvas(ui, &pal);
+            }
+            self.show_auto_immersive_top_chrome(&ctx, &pal, sidebar_w);
+            self.show_panel_resize_handles(ui, &pal, sidebar_w, doc_nav_edge);
+            self.show_sidebar_footer_menu(&ctx, &pal);
         } else {
             // Notion-style panel order:
             // Full-height Docked Workspace Sidebar FIRST (pushes BOTH Top Tab Bar AND Main Content right together!)
@@ -4390,11 +4779,15 @@ impl TocoReaderApp {
                 self.show_reader_bar(ui, &pal);
                 let edge = self.show_doc_nav_drawer(ui, &pal);
                 self.show_split_pane(ui, &pal);
-                self.show_canvas(ui, &pal);
+                if in_reading_mode {
+                    self.show_reading_mode(ui, &pal);
+                } else {
+                    self.show_canvas(ui, &pal);
+                }
                 edge
             };
             // Flicker-free permanent chrome & resize handles rendered directly inside root `ui` right above panels (still below all modals/popovers!)
-            self.show_top_left_chrome(ui, &pal, sidebar_w);
+            self.show_top_left_chrome(ui, &pal, sidebar_w, 0.0);
             self.show_panel_resize_handles(ui, &pal, sidebar_w, doc_nav_edge);
             self.show_sidebar_footer_menu(&ctx, &pal);
         }
@@ -4433,6 +4826,7 @@ impl TocoReaderApp {
         if outcome.tone_changed {
             for tab in &mut self.tabs {
                 tab.invalidate_page_textures();
+                tab.invalidate_flow_slices();
             }
             if let Some(sp) = &mut self.split_pane {
                 sp.invalidate_regions();
@@ -4473,7 +4867,8 @@ impl eframe::App for TocoReaderApp {
         let auto = self.settings.auto_save_annotations;
         for tab in &mut self.tabs {
             if let Some(path) = tab.meta.as_ref().and_then(|m| m.path.clone()) {
-                self.settings.remember_page(&path, tab.current_page);
+                let state = capture_doc_view_state(tab);
+                self.settings.remember_doc_state(&path, state);
             }
             tab.auto_save(auto);
         }
@@ -4483,6 +4878,26 @@ impl eframe::App for TocoReaderApp {
             None
         };
         self.settings.save();
+    }
+}
+
+fn capture_doc_view_state(tab: &DocTab) -> crate::settings::DocViewState {
+    crate::settings::DocViewState {
+        page: tab.current_page,
+        total_pages: tab.page_count(),
+        scroll_y: tab.last_scroll_offset.y,
+        zoom: tab.zoom,
+        fit_mode: match tab.fit_mode {
+            FitMode::FitWidth => SavedFitMode::FitWidth,
+            FitMode::FitPage => SavedFitMode::FitPage,
+            FitMode::Custom => SavedFitMode::Custom,
+        },
+        layout_mode: tab.layout_mode,
+        crop_margins: tab.crop_margins,
+        rotation_quarters: tab.rotation_quarters,
+        reading_mode: tab.reading_mode,
+        paper_tone: tab.paper_tone_override,
+        status: crate::settings::ReadingStatus::None,
     }
 }
 

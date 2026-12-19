@@ -60,11 +60,12 @@ impl TocoReaderApp {
             let note_style = self.settings.margin_note_style;
             let insets = sticky_note_insets(note_style, zoom);
 
-            // Pure 1:1 linear scaling with PDF page zoom — zero floor/ceiling clamps!
-            let view_font_sz = (11.0 * zoom).max(1.0);
+            // Comfortable clamped scaling with PDF page zoom so margin notes remain readable when zoomed out
+            // and never overpower the page when zoomed in closely.
+            let view_font_sz = (11.0 * zoom).clamp(9.5, 15.0);
             let view_font = FontId::proportional(view_font_sz);
             let line_height = view_font_sz * 1.38;
-            let tag_font_sz = (9.5 * zoom).max(1.0);
+            let tag_font_sz = (9.5 * zoom).clamp(8.5, 13.0);
             let tag_font = FontId::proportional(tag_font_sz);
             let card_gap = 7.5 * zoom;
             let badge_dx = 4.8 * zoom;

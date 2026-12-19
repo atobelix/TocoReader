@@ -244,6 +244,20 @@ impl TocoReaderApp {
             let content_w = if needs_h { raw_total_w } else { view_w };
             let total_h = if needs_v { raw_total_h } else { view_h };
             let center_x_rel = content_w * 0.5;
+            // Vertically center single-page / short documents (e.g. standalone images or zoomed-out pages)
+            // when all pages fit completely inside the viewport!
+            if !needs_v && !page_rects_rel.is_empty() {
+                let used_h = (acc_y - page_gap - top_pad).max(0.0);
+                let extra_y = ((view_h - used_h) * 0.5 - top_pad).max(0.0).round();
+                if extra_y > 0.5 {
+                    for (_, pos, _, _) in &mut page_rects_rel {
+                        pos.y += extra_y;
+                    }
+                    for py in &mut page_y_lookup {
+                        *py += extra_y;
+                    }
+                }
+            }
 
             // Zero-damping 1:1 mouse wheel scrolling: read raw wheel events and bypass egui's exponential smoothing.
             // Strictly yield wheel events whenever ANY modal/popover/note-wall/find-list is open or hovered!
@@ -929,6 +943,7 @@ impl TocoReaderApp {
             }
 
             // Save exact screen-space page rectangles, inner rect & detect scrolling for floating page badge
+            let prev_scroll_y = self.tabs[self.active_tab].last_scroll_offset.y;
             let (show_scroll_badge, scroll_badge_alpha) = {
                 let tab = &mut self.tabs[self.active_tab];
                 // Only show the transient page number when scrubbing through a document.
@@ -953,6 +968,17 @@ impl TocoReaderApp {
                     (false, 0.0)
                 }
             };
+            let user_scrolled_down = pointer_in_canvas
+                && ui.input(|i| {
+                    !i.modifiers.ctrl && !i.modifiers.command && i.smooth_scroll_delta.y < -4.0
+                });
+            if user_scrolled_down
+                && scroll_out.state.offset.y > prev_scroll_y + 12.0
+                && scroll_out.state.offset.y > 60.0
+            {
+                let ctx = ui.ctx().clone();
+                self.maybe_engage_auto_immersive(&ctx);
+            }
 
             if show_scroll_badge && scroll_badge_alpha > 0.02 {
                 let cur_p = self.tabs[self.active_tab].current_page + 1;

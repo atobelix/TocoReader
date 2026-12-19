@@ -1,3 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.16" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M4.78 12H19.22M12 4.78V19.22"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><g data-layer="body" style="color:var(--icon-body,currentColor)"><path d="M2.31 19.24H21.69M3.69 19.08L4.87 7.85Q5.2 4.72 8.27 4.72H15.73Q18.8 4.72 19.13 7.85L20.31 19.08"/></g><g data-layer="accent" style="color:var(--icon-accent,currentColor)"><path d="M9.18 12H14.82M12 9.18V14.82"/></g></svg>

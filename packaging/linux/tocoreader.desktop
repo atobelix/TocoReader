@@ -1,11 +1,11 @@
 [Desktop Entry]
 Name=TocoReader
-GenericName=PDF Reader
-Comment=Offline desktop PDF reader and annotator
+GenericName=Document & E-Book Reader
+Comment=All-in-one offline desktop reader for PDF, EPUB, Markdown, TXT, CBZ & images
 Exec=TocoReader %F
 Icon=tocoreader
 Terminal=false
 Type=Application
 Categories=Office;Viewer;
-MimeType=application/pdf;
+MimeType=application/pdf;application/epub+zip;text/markdown;text/plain;application/vnd.comicbook+zip;application/x-cbz;
 StartupNotify=true

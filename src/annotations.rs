@@ -296,6 +296,16 @@ fn default_sig_ink_rgb() -> [u8; 3] {
     [20, 20, 20]
 }
 
+/// Exact character span inside a `FlowDocument` for 100% accurate Reading Mode anchoring
+/// (eliminates false cross-paragraph bleeding on EPUB/Markdown/TXT/PDF Reading Mode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowSpan {
+    pub start_block: usize,
+    pub start_char: usize,
+    pub end_block: usize,
+    pub end_char: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Annotation {
     pub id: u64,
@@ -312,9 +322,13 @@ pub struct Annotation {
     /// Original PDF indirect object `(obj_num, gen_num)` when imported from native PDF `/Annots`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_obj: Option<(u32, u16)>,
+    /// Exact character-range span when created inside Reading Mode (`FlowDocument`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_span: Option<FlowSpan>,
 }
 
 impl Annotation {
+    #[allow(dead_code)]
     pub fn category_tag(&self) -> &'static str {
         self.category_tag_for(ResolvedLang::ZhCn)
     }
@@ -1204,6 +1218,7 @@ impl AnnotationStore {
             tags: Vec::new(),
             images: Vec::new(),
             native_obj: None,
+            flow_span: None,
         });
         self.dirty = true;
         if is_hl {
@@ -1212,6 +1227,14 @@ impl AnnotationStore {
             self.revision = self.revision.wrapping_add(1);
         }
         id
+    }
+
+    pub fn set_flow_span(&mut self, id: u64, span: FlowSpan) {
+        if let Some(item) = self.items.iter_mut().find(|a| a.id == id) {
+            item.flow_span = Some(span);
+            self.dirty = true;
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     pub fn remove_by_id(&mut self, id: u64) -> bool {
@@ -1508,21 +1531,61 @@ impl AnnotationStore {
         }
     }
 
+    #[allow(dead_code)]
     pub fn export_markdown_for(&self, doc_name: &str, lang: ResolvedLang) -> String {
+        self.export_markdown_with_source(doc_name, None, lang)
+    }
+
+    /// Rich knowledge-base Markdown export: preserves multiline paragraphs, lists, and formulas,
+    /// exports attached image links, bookmarks, and Obsidian/Zotero-friendly page backlinks.
+    pub fn export_markdown_with_source(
+        &self,
+        doc_name: &str,
+        doc_path: Option<&Path>,
+        lang: ResolvedLang,
+    ) -> String {
         let t = strings(lang);
         let is_en = lang == ResolvedLang::EnUs;
         let mut sorted = self.items.clone();
         sorted.sort_by_key(|a| (a.page, a.id));
 
         let mut md = format!("# {} — {}\n\n", doc_name, t.md_notes_heading_suffix);
+        if let Some(p) = doc_path {
+            let lbl = if is_en { "Source" } else { "来源" };
+            md.push_str(&format!("> {lbl}: `{}`\n\n", p.display()));
+        }
+
+        // Export Bookmarks section when present
+        if !self.bookmarks.is_empty() {
+            let bm_hdr = if is_en { "Bookmarks" } else { "书签目录" };
+            md.push_str(&format!("## {bm_hdr}\n\n"));
+            let mut bms = self.bookmarks.clone();
+            bms.sort_by_key(|b| (b.page, b.id));
+            for bm in &bms {
+                let pg_str = if is_en {
+                    format!("Page {}", bm.page + 1)
+                } else {
+                    format!("第 {} 页", bm.page + 1)
+                };
+                md.push_str(&format!("- **{pg_str}** — {}\n", bm.label.trim()));
+            }
+            md.push('\n');
+        }
+
         let mut cur_page: Option<usize> = None;
         for item in &sorted {
             if cur_page != Some(item.page) {
                 cur_page = Some(item.page);
+                let page_anchor = doc_path
+                    .map(|p| {
+                        let clean = p.to_string_lossy().replace('\\', "/");
+                        format!("  <!-- tocoreader://{clean}#page={} -->", item.page + 1)
+                    })
+                    .unwrap_or_default();
                 if is_en {
-                    md.push_str(&format!("## Page {}\n\n", item.page + 1));
+                    md.push_str(&format!("## Page {}{page_anchor}\n\n", item.page + 1));
                 } else {
-                    md.push_str(&format!("## 第 {} 页\n\n", item.page + 1));
+                    md.push_str(&format!("## 第 {} 页{page_anchor}\n\n", item.page + 1));
                 }
             }
             let tag = item.category_tag_for(lang);
@@ -1531,54 +1594,52 @@ impl AnnotationStore {
                 AnnotationKind::Highlight { text, .. }
                 | AnnotationKind::Underline { text, .. }
                 | AnnotationKind::Strikeout { text, .. } => {
-                    let quote = if text.trim().is_empty() {
-                        format!("({tag})")
-                    } else {
-                        clean_single_line(text)
-                    };
-                    md.push_str(&format!("- **[{tag} · {cname}]** > {quote}\n"));
+                    md.push_str(&format!("### [{tag} · {cname}]\n\n"));
+                    if !text.trim().is_empty() {
+                        for line in text.trim().lines() {
+                            md.push_str(&format!("> {}\n", line.trim_end()));
+                        }
+                        md.push('\n');
+                    }
                     if !item.comment.trim().is_empty() {
-                        let lbl = if is_en { "Comment: " } else { "批注：" };
-                        md.push_str(&format!("  - {lbl}{}\n", clean_single_line(&item.comment)));
-                    }
-                    if !item.tags.is_empty() {
-                        let tag_str = item
-                            .tags
-                            .iter()
-                            .map(|tg| format!("#{tg}"))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        let lbl = if is_en { "Tags: " } else { "标签：" };
-                        md.push_str(&format!("  - {lbl}{tag_str}\n"));
+                        md.push_str(item.comment.trim());
+                        md.push_str("\n\n");
                     }
                 }
-                AnnotationKind::Note { content, .. } => {
-                    let body = if content.trim().is_empty() {
-                        if is_en { "(Empty note)" } else { "(空白便签)" }.to_owned()
-                    } else {
-                        clean_single_line(content)
-                    };
-                    md.push_str(&format!("- **[{tag} · {cname}]** {body}\n"));
-                }
-                AnnotationKind::FreeText { content, .. } => {
-                    let body = if content.trim().is_empty() {
-                        if is_en { "(Empty text)" } else { "(空白文字)" }.to_owned()
-                    } else {
-                        clean_single_line(content)
-                    };
-                    md.push_str(&format!("- **[{tag} · {cname}]** {body}\n"));
+                AnnotationKind::Note { content, .. }
+                | AnnotationKind::FreeText { content, .. } => {
+                    md.push_str(&format!("### [{tag} · {cname}]\n\n"));
+                    if !content.trim().is_empty() {
+                        md.push_str(content.trim());
+                        md.push_str("\n\n");
+                    }
                 }
                 AnnotationKind::RectBox { .. }
                 | AnnotationKind::Freehand { .. }
                 | AnnotationKind::Signature { .. } => {
-                    md.push_str(&format!(
-                        "- **[{tag} · {cname}]**{}\n",
-                        if item.comment.trim().is_empty() {
-                            String::new()
-                        } else {
-                            format!(" {}", clean_single_line(&item.comment))
-                        }
-                    ));
+                    md.push_str(&format!("### [{tag} · {cname}]\n\n"));
+                    if !item.comment.trim().is_empty() {
+                        md.push_str(item.comment.trim());
+                        md.push_str("\n\n");
+                    }
+                }
+            }
+            if !item.tags.is_empty() {
+                let tag_str = item
+                    .tags
+                    .iter()
+                    .map(|tg| format!("#{tg}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                md.push_str(&format!("{tag_str}\n\n"));
+            }
+            if !item.images.is_empty() {
+                for img in &item.images {
+                    let link = doc_path
+                        .and_then(|p| resolve_note_image_path(Some(p), img))
+                        .map(|abs| abs.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|| img.clone());
+                    md.push_str(&format!("![{img}]({link})\n\n"));
                 }
             }
         }

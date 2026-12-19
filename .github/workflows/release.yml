@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.1.2)"
         required: true
-        default: "v0.1.0"
+        default: "v0.1.2"
 
 permissions:
   contents: write
@@ -210,7 +210,7 @@ jobs:
           Priority: optional
           Architecture: amd64
           Maintainer: atolix <101154387+atobelix@users.noreply.github.com>
-          Description: Pure-Rust offline desktop PDF reader and annotator
+          Description: All-in-one pure-Rust offline desktop reader (PDF, EPUB, Markdown, TXT, CBZ & images)
           EOF
           dpkg-deb --build "$DEB" "dist/TocoReader-v${V}-linux-x64.deb"
 
@@ -254,7 +254,7 @@ jobs:
           print()
           print("| 你的设备 / Your Device | 推荐下载 / Recommended Download | 说明 / Notes |")
           print("| :--- | :--- | :--- |")
-          print("| **Windows 电脑（推荐）** | `...-windows-x64-setup.exe` | 标准安装向导，支持双击自动关联 `.pdf` 与软件内自动更新 |")
+          print("| **Windows 电脑（推荐）** | `...-windows-x64-setup.exe` | 标准安装向导，支持自动关联 `.pdf / .epub / .md / .txt / .cbz` 与软件内自动更新 |")
           print("| **Windows 免安装便携版** | `...-windows-x64-portable.zip` | 解压即用（保留目录内 `assets` 文件夹即可） |")
           print("| **Mac（M1 / M2 / M3 / M4 芯片）** | `...-macos-arm64.dmg` | 2020 年底及之后的绝大多数 Mac（Apple Silicon） |")
           print("| **Mac（Intel 芯片）** | `...-macos-x64.dmg` | 较早期 Intel 处理器 Mac |")

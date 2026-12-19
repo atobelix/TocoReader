@@ -121,12 +121,18 @@ impl TocoReaderApp {
 
                         Frame::NONE.inner_margin(Margin::same(18)).show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 8.0;
-                            let pages_str = if is_en {
+                            let pages_str = if meta.kind.is_flow_native() {
+                                if is_en {
+                                    format!("{} sections", meta.page_sizes.len())
+                                } else {
+                                    format!("{} 节", meta.page_sizes.len())
+                                }
+                            } else if is_en {
                                 format!("{} pages", meta.page_sizes.len())
                             } else {
                                 format!("{} 页", meta.page_sizes.len())
                             };
-                            let rows: Vec<(&str, String)> = vec![
+                            let mut rows: Vec<(&str, String)> = vec![
                                 (t.prop_filename, meta.display_name.clone()),
                                 (
                                     t.prop_path,
@@ -137,15 +143,33 @@ impl TocoReaderApp {
                                 ),
                                 (t.prop_size, format_file_size(meta.file_size)),
                                 (t.prop_pages, pages_str),
-                                (
+                            ];
+                            if meta.kind.is_fixed_layout() {
+                                rows.push((
                                     t.prop_page_size,
                                     format!("{pw_mm:.1} × {ph_mm:.1} mm ({pw:.0} × {ph:.0} pt)"),
-                                ),
-                                (t.prop_pdf_version, meta.pdf_version.clone()),
-                                (t.prop_title, meta.title.clone().unwrap_or_else(|| "—".into())),
-                                (t.prop_author, meta.author.clone().unwrap_or_else(|| "—".into())),
-                                (t.prop_creator, meta.creator.clone().unwrap_or_else(|| "—".into())),
-                            ];
+                                ));
+                            }
+                            rows.push((
+                                t.prop_pdf_version,
+                                if meta.kind == DocumentKind::Pdf {
+                                    meta.pdf_version.clone()
+                                } else {
+                                    meta.kind.label(self.lang()).to_owned()
+                                },
+                            ));
+                            rows.push((
+                                t.prop_title,
+                                meta.title.clone().unwrap_or_else(|| "—".into()),
+                            ));
+                            rows.push((
+                                t.prop_author,
+                                meta.author.clone().unwrap_or_else(|| "—".into()),
+                            ));
+                            rows.push((
+                                t.prop_creator,
+                                meta.creator.clone().unwrap_or_else(|| "—".into()),
+                            ));
 
                             let font = tabular_caption();
                             let label_col_w = if is_en { 98.0 } else { 88.0 };

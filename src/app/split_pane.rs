@@ -24,18 +24,39 @@ impl TocoReaderApp {
             return;
         }
 
-        let pane_w = (ui.available_width() * 0.48).clamp(208.0, 960.0);
-        let tone = self.settings.paper_tone;
+        let total_avail_w = ui.available_width().max(320.0);
+        if self.split_resizing {
+            let down = ui.ctx().input(|i| i.pointer.primary_down());
+            if !down {
+                self.split_resizing = false;
+                self.settings.save();
+            } else if let Some(ptr) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                let right_edge = ui.ctx().content_rect().right();
+                let desired_w = (right_edge - ptr.x).clamp(220.0, (total_avail_w * 0.76).max(240.0));
+                self.settings.split_ratio = (desired_w / total_avail_w).clamp(0.25, 0.75);
+                if let Some(sp) = self.split_pane.as_mut() {
+                    sp.invalidate_regions();
+                }
+            }
+        }
+        let ratio = self.settings.split_ratio.clamp(0.25, 0.75);
+        let pane_w = (total_avail_w * ratio).clamp(208.0, (total_avail_w - 200.0).max(208.0));
+        let tone = self.effective_paper_tone_for_tab(&self.tabs[sp_tab_idx]);
         let paper_fill = page_paper_fill(tone);
         let page_is_dark = tone == PaperTone::NightInvert;
         let page_gap = self.settings.page_gap.pixels();
         let cover_alone = self.settings.cover_page_alone;
         let ppp = ui.ctx().pixels_per_point();
         let now_time = ui.ctx().input(|i| i.time);
+        let is_en = self.lang() == ResolvedLang::EnUs;
         let keep_raw_preview =
             !self.settings.theme_sync_prompted || self.theme_sync_modal.is_some();
         let mut close_split = false;
         let mut switch_split_tab: Option<usize> = None;
+        let mut split_picker_anchor: Option<Pos2> = None;
+        let mut split_hl_req = false;
+        let mut split_copy_req = false;
         let mut base_reqs: Vec<(u64, usize, u32)> = Vec::new();
         let mut region_reqs: Vec<(u64, usize, RenderKind)> = Vec::new();
         let mut meta_reqs: Vec<(u64, usize)> = Vec::new();
@@ -54,12 +75,31 @@ impl TocoReaderApp {
             .show(ui, |ui| {
                 let full_rect = ui.max_rect();
                 let lx = full_rect.left().round() + 0.5;
+                // Interactive draggable divider on the left edge of the split pane
+                let div_r = Rect::from_min_max(
+                    Pos2::new(lx - 4.0, full_rect.top()),
+                    Pos2::new(lx + 4.0, full_rect.bottom()),
+                );
+                let div_resp = ui.interact(div_r, Id::new("tocoreader_split_divider"), Sense::drag());
+                if div_resp.hovered() || self.split_resizing {
+                    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                }
+                if div_resp.drag_started_by(PointerButton::Primary) {
+                    self.split_resizing = true;
+                }
                 ui.painter().line_segment(
                     [
                         Pos2::new(lx, full_rect.top()),
                         Pos2::new(lx, full_rect.bottom()),
                     ],
-                    Stroke::new(1.0, pal.line_strong),
+                    Stroke::new(
+                        if div_resp.hovered() || self.split_resizing { 2.0 } else { 1.0 },
+                        if div_resp.hovered() || self.split_resizing {
+                            pal.brand_accent
+                        } else {
+                            pal.line_strong
+                        },
+                    ),
                 );
 
                 // Minimal split-pane control header
@@ -98,28 +138,38 @@ impl TocoReaderApp {
                             |ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 let title_font = caption();
-                                let max_tw = (hr.width() - 176.0).max(40.0);
+                                let max_tw = (hr.width() - 188.0).max(40.0);
                                 let short =
                                     truncate_to_width(ui.painter(), &doc_name, &title_font, max_tw);
-                                let title_resp = ui.add(
-                                    egui::Label::new(
-                                        RichText::new(short)
-                                            .font(caption())
-                                            .color(pal.ink_primary),
+                                let label_txt = if doc_tabs.len() > 1 {
+                                    format!("{short} ▾")
+                                } else {
+                                    short
+                                };
+                                let title_resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(label_txt)
+                                                .font(caption())
+                                                .color(pal.ink_primary),
+                                        )
+                                        .sense(Sense::click()),
                                     )
-                                    .sense(Sense::click()),
-                                );
+                                    .on_hover_cursor(if doc_tabs.len() > 1 {
+                                        CursorIcon::PointingHand
+                                    } else {
+                                        CursorIcon::Default
+                                    });
                                 let split_t = self.tr();
-                                if doc_tabs.len() > 1
-                                    && title_resp
+                                if doc_tabs.len() > 1 {
+                                    split_picker_anchor =
+                                        Some(Pos2::new(hr.left(), hr.bottom() + 4.0));
+                                    if title_resp
                                         .on_hover_text(split_t.tab_switch_split)
                                         .clicked()
-                                {
-                                    let pos = doc_tabs
-                                        .iter()
-                                        .position(|&i| i == sp_tab_idx)
-                                        .unwrap_or(0);
-                                    switch_split_tab = Some(doc_tabs[(pos + 1) % doc_tabs.len()]);
+                                    {
+                                        self.split_picker_open = !self.split_picker_open;
+                                    }
                                 }
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -198,6 +248,96 @@ impl TocoReaderApp {
                 let Some(sp) = self.split_pane.as_mut() else {
                     return;
                 };
+                // Flow-native documents (EPUB / Markdown / TXT) render directly as scrollable book prose
+                // inside the split pane instead of sending empty PDF RenderPage jobs!
+                if let Some(flow) = self.tabs[sp_tab_idx].flow_doc.clone()
+                    && self.tabs[sp_tab_idx]
+                        .meta
+                        .as_ref()
+                        .is_some_and(|m| m.kind.is_flow_native())
+                {
+                    let bg = match tone {
+                        PaperTone::PureWhite => Color32::from_rgb(252, 252, 250),
+                        PaperTone::WarmPaper => Color32::from_rgb(248, 243, 231),
+                        PaperTone::SoftGray => Color32::from_rgb(236, 238, 240),
+                        PaperTone::NightInvert => Color32::from_rgb(24, 25, 28),
+                    };
+                    let ink = if tone == PaperTone::NightInvert {
+                        Color32::from_rgb(218, 220, 225)
+                    } else {
+                        Color32::from_rgb(32, 32, 36)
+                    };
+                    let muted = if tone == PaperTone::NightInvert {
+                        Color32::from_rgb(138, 142, 150)
+                    } else {
+                        Color32::from_rgb(112, 112, 118)
+                    };
+                    let fs = (self.settings.reading_typography.font_size * 0.92 * sp.zoom.clamp(0.7, 1.5))
+                        .clamp(12.5, 26.0);
+                    let fam = self.settings.reading_typography.resolved_font_family();
+                    Frame::NONE
+                        .fill(bg)
+                        .inner_margin(Margin::symmetric(20, 16))
+                        .show(ui, |ui| {
+                            ScrollArea::vertical()
+                                .id_salt(("split_flow_scroll", self.tabs[sp_tab_idx].doc_id))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = (fs * 0.55).clamp(7.0, 16.0);
+                                    for blk in &flow.blocks {
+                                        let txt = blk.plain_text();
+                                        if txt.trim().is_empty() {
+                                            continue;
+                                        }
+                                        match blk {
+                                            crate::flow_doc::FlowBlock::Heading { level, .. } => {
+                                                let hsz = (fs * if *level <= 1 { 1.32 } else { 1.15 }).clamp(14.0, 28.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(txt)
+                                                            .font(crate::theme::reading_font_named(hsz, fam, true))
+                                                            .color(ink),
+                                                    )
+                                                    .selectable(true),
+                                                );
+                                            }
+                                            crate::flow_doc::FlowBlock::Quote { .. } => {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!("│ {txt}"))
+                                                            .font(crate::theme::reading_font_named(fs * 0.94, fam, false))
+                                                            .color(muted),
+                                                    )
+                                                    .selectable(true),
+                                                );
+                                            }
+                                            crate::flow_doc::FlowBlock::CodeBlock { .. } => {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(txt)
+                                                            .font(FontId::monospace((fs * 0.84).clamp(11.0, 17.0)))
+                                                            .color(ink),
+                                                    )
+                                                    .selectable(true),
+                                                );
+                                            }
+                                            _ => {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(txt)
+                                                            .font(crate::theme::reading_font_named(fs, fam, false))
+                                                            .color(ink),
+                                                    )
+                                                    .selectable(true),
+                                                );
+                                            }
+                                        }
+                                    }
+                                });
+                        });
+                    return;
+                }
+
                 let tab = &mut self.tabs[sp_tab_idx];
                 let doc_id = tab.doc_id;
                 let page_count = tab.page_count();
@@ -253,7 +393,8 @@ impl TocoReaderApp {
                 let mut page_szs = vec![Vec2::ZERO; page_count];
                 let mut max_row_w = 0.0f32;
                 let mut acc_y = 16.0f32;
-                let mut row_entries: Vec<(Vec<(usize, Vec2)>, f32, f32, f32)> =
+                type SplitRowEntry = (Vec<(usize, Vec2)>, f32, f32, f32);
+                let mut row_entries: Vec<SplitRowEntry> =
                     Vec::with_capacity(rows.len());
                 for row in rows {
                     let mut items = Vec::with_capacity(row.len());
@@ -757,6 +898,132 @@ impl TocoReaderApp {
                     }
                 }
             });
+
+        // Split-pane selection mini-bar (`[高亮 | 复制]`) so users can highlight directly in the comparison pane!
+        if let Some(sp) = &self.split_pane
+            && sp.active_text_drag.is_none()
+            && let Some(sel) = &sp.selection
+            && !sel.full_text().trim().is_empty()
+        {
+            let bar_pos = Pos2::new(
+                (sp.last_canvas_inner_rect.center().x - 76.0).max(sp.last_canvas_inner_rect.left() + 8.0),
+                (sp.last_canvas_inner_rect.bottom() - 48.0).max(sp.last_canvas_inner_rect.top() + 8.0),
+            );
+            egui::Area::new(Id::new("split_sel_mini_bar"))
+                .order(Order::Foreground)
+                .fixed_pos(bar_pos)
+                .show(ui.ctx(), |ui| {
+                    Frame::NONE
+                        .fill(pal.bg_dropdown)
+                        .corner_radius(POPOVER_RADIUS)
+                        .stroke(Stroke::new(1.0, pal.dropdown_border))
+                        .shadow(pal.popover_shadow)
+                        .inner_margin(Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if reading_mode::sel_color_pill(
+                                    ui,
+                                    pal,
+                                    self.anno_color.swatch(),
+                                    if is_en { "Highlight" } else { "高亮" },
+                                ) {
+                                    split_hl_req = true;
+                                }
+                                if reading_mode::sel_action_pill(
+                                    ui,
+                                    pal,
+                                    Icon::Copy,
+                                    if is_en { "Copy" } else { "复制" },
+                                ) {
+                                    split_copy_req = true;
+                                }
+                            });
+                        });
+                });
+        }
+        if split_hl_req
+            && let Some(sp) = self.split_pane.as_mut()
+            && let Some(sel) = sp.selection.take()
+        {
+            let col = self.anno_color;
+            let auto_save = self.settings.auto_save_annotations;
+            let tab = &mut self.tabs[sp_tab_idx];
+            for seg in &sel.segments {
+                if !seg.rects.is_empty() {
+                    tab.annotations.add(
+                        seg.page,
+                        col,
+                        AnnotationKind::Highlight {
+                            rects: seg.rects.clone(),
+                            text: seg.text.clone(),
+                        },
+                    );
+                }
+            }
+            tab.auto_save(auto_save);
+        } else if split_copy_req
+            && let Some(sp) = self.split_pane.as_mut()
+            && let Some(sel) = sp.selection.take()
+        {
+            let raw = sel.full_text();
+            let out = if self.settings.smart_copy_text {
+                smart_clean_copied_text(&raw)
+            } else {
+                raw
+            };
+            ui.ctx().copy_text(out);
+            let msg = self.tr().toast_copied;
+            let ctx = ui.ctx().clone();
+            self.show_toast(&ctx, msg);
+        }
+
+        // Document dropdown picker for Split Pane header
+        if self.split_picker_open
+            && let Some(anchor_p) = split_picker_anchor
+        {
+            let doc_tabs: Vec<(usize, String)> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| !t.is_blank && !t.is_note_wall && t.meta.is_some())
+                .map(|(i, t)| (i, t.display_name().to_owned()))
+                .collect();
+            let resp = egui::Area::new(Id::new("split_doc_picker_pop"))
+                .order(Order::Foreground)
+                .fixed_pos(anchor_p)
+                .show(ui.ctx(), |ui| {
+                    Frame::NONE
+                        .fill(pal.bg_dropdown)
+                        .corner_radius(POPOVER_RADIUS)
+                        .stroke(Stroke::new(1.0, pal.dropdown_border))
+                        .shadow(pal.popover_shadow)
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(248.0);
+                            for (idx, name) in &doc_tabs {
+                                let active = *idx == sp_tab_idx;
+                                let short = truncate_to_width(ui.painter(), name, &caption(), 200.0);
+                                if menu_row(
+                                    ui,
+                                    pal,
+                                    Icon::Document,
+                                    &short,
+                                    if active { "✓" } else { "" },
+                                ) {
+                                    switch_split_tab = Some(*idx);
+                                    self.split_picker_open = false;
+                                }
+                            }
+                        });
+                });
+            if ui.ctx().input(|i| i.pointer.any_pressed()) {
+                let ptr = ui.ctx().input(|i| i.pointer.interact_pos()).unwrap_or(Pos2::ZERO);
+                if !resp.response.rect.contains(ptr) {
+                    self.split_picker_open = false;
+                }
+            }
+        }
 
         for img_name in missing_sig_imgs {
             let _ = self.ensure_note_image_texture(ui.ctx(), split_pdf_path.as_deref(), &img_name);

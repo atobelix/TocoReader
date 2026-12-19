@@ -456,6 +456,133 @@ pub enum SavedFitMode {
     Custom,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReadingLayout {
+    /// Desktop wide viewports (>= 960px) automatically use a Two-Column Book Spread;
+    /// narrower windows gracefully adapt to Single-Column continuous flow.
+    #[default]
+    Auto,
+    Single,
+    TwoColumn,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReadingNoteDisplay {
+    /// Highlights appear inline; clicking an annotated passage opens a clean floating inspector.
+    #[default]
+    ClickPopup,
+    /// Companion notes & highlights display together in a calm right-hand margin column.
+    RightMargin,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReadingStatus {
+    #[default]
+    None,
+    ToRead,
+    Reading,
+    Finished,
+}
+
+impl ReadingStatus {
+    #[allow(dead_code)]
+    pub const ALL: [Self; 4] = [Self::None, Self::ToRead, Self::Reading, Self::Finished];
+
+    pub fn label_for(self, lang: ResolvedLang) -> &'static str {
+        let en = lang == ResolvedLang::EnUs;
+        match self {
+            Self::None => if en { "Unset" } else { "未标记" },
+            Self::ToRead => if en { "To Read" } else { "待读" },
+            Self::Reading => if en { "Reading" } else { "在读" },
+            Self::Finished => if en { "Finished" } else { "已读" },
+        }
+    }
+}
+
+/// Complete per-document reading context remembered across close & reopen.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DocViewState {
+    pub page: usize,
+    pub total_pages: usize,
+    pub scroll_y: f32,
+    pub zoom: f32,
+    pub fit_mode: SavedFitMode,
+    pub layout_mode: PageLayoutMode,
+    pub crop_margins: bool,
+    pub rotation_quarters: u8,
+    pub reading_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper_tone: Option<PaperTone>,
+    pub status: ReadingStatus,
+}
+
+impl Default for DocViewState {
+    fn default() -> Self {
+        Self {
+            page: 0,
+            total_pages: 0,
+            scroll_y: 0.0,
+            zoom: 1.0,
+            fit_mode: SavedFitMode::FitWidth,
+            layout_mode: PageLayoutMode::SingleContinuous,
+            crop_margins: false,
+            rotation_quarters: 0,
+            reading_mode: false,
+            paper_tone: None,
+            status: ReadingStatus::None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReadingTypography {
+    pub font_size: f32,
+    pub line_height: f32,
+    /// Paragraph spacing multiplier (`0.65` compact, `1.0` normal, `1.45` relaxed).
+    pub paragraph_spacing: f32,
+    pub column_width: f32,
+    /// Outer page margin scale (`0.65` narrow, `1.0` normal, `1.4` generous).
+    pub page_margin: f32,
+    /// Optional 2-em editorial first-line paragraph indent (great for Chinese books & TXT).
+    pub first_line_indent: bool,
+    pub serif: bool,
+    /// Named reading font id (`"sans"`, `"serif"`, `"wenkai"`, `"kaiti"`, `"fangsong"`, `"source_serif"`).
+    pub font_family: String,
+    pub layout: ReadingLayout,
+    pub note_display: ReadingNoteDisplay,
+}
+
+impl Default for ReadingTypography {
+    fn default() -> Self {
+        Self {
+            font_size: 18.0,
+            line_height: 1.78,
+            paragraph_spacing: 1.0,
+            column_width: 680.0,
+            page_margin: 1.0,
+            first_line_indent: false,
+            serif: false,
+            font_family: "sans".into(),
+            layout: ReadingLayout::Auto,
+            note_display: ReadingNoteDisplay::ClickPopup,
+        }
+    }
+}
+
+impl ReadingTypography {
+    pub fn resolved_font_family(&self) -> &str {
+        if !self.font_family.is_empty() && self.font_family != "sans" {
+            &self.font_family
+        } else if self.serif {
+            "serif"
+        } else {
+            "sans"
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedSessionTab {
@@ -467,6 +594,7 @@ pub struct SavedSessionTab {
     pub layout_mode: PageLayoutMode,
     pub crop_margins: bool,
     pub rotation_quarters: u8,
+    pub reading_mode: bool,
 }
 
 impl Default for SavedSessionTab {
@@ -480,6 +608,7 @@ impl Default for SavedSessionTab {
             layout_mode: PageLayoutMode::SingleContinuous,
             crop_margins: false,
             rotation_quarters: 0,
+            reading_mode: false,
         }
     }
 }
@@ -560,6 +689,18 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     /// Optional release version string explicitly skipped by the user (e.g. `"0.2.0"`).
     pub skipped_update_version: Option<String>,
+    /// Unified typography settings for Reading Mode (EPUB, Markdown, TXT, and PDF Reading Mode).
+    pub reading_typography: ReadingTypography,
+    /// Optional separate paper tone for reflowable books (EPUB/MD/TXT) vs PDFs when desired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub book_paper_tone: Option<PaperTone>,
+    /// Per-document remembered reading state (page, scroll, zoom, layout, reading mode, status).
+    pub doc_states: HashMap<String, DocViewState>,
+    pub doc_states_order: Vec<String>,
+    /// Automatically glide top tab bar & toolbar away when actively reading, and reveal on top-edge hover.
+    pub auto_immersive: bool,
+    /// Split pane width ratio (`0.25..=0.75`, draggable divider).
+    pub split_ratio: f32,
 }
 
 impl Default for AppSettings {
@@ -600,6 +741,12 @@ impl Default for AppSettings {
             saved_passwords: HashMap::new(),
             auto_check_updates: true,
             skipped_update_version: None,
+            reading_typography: ReadingTypography::default(),
+            book_paper_tone: None,
+            doc_states: HashMap::new(),
+            doc_states_order: Vec::new(),
+            auto_immersive: true,
+            split_ratio: 0.48,
         }
     }
 }
@@ -672,12 +819,54 @@ impl AppSettings {
     pub fn record_recent(&mut self, path: PathBuf) {
         self.recent_files.retain(|p| p != &path);
         self.recent_files.insert(0, path);
-        self.recent_files.truncate(8);
+        self.recent_files.truncate(50);
         self.save();
     }
 
     pub fn remove_recent(&mut self, path: &PathBuf) {
         self.recent_files.retain(|p| p != path);
+        self.save();
+    }
+
+    pub fn remember_doc_state(&mut self, path: &Path, mut state: DocViewState) {
+        const MAX_DOC_STATES: usize = 500;
+        let key = path.to_string_lossy().to_string();
+        // Preserve existing manual reading status unless auto-promoted from None
+        if state.status == ReadingStatus::None
+            && let Some(prev) = self.doc_states.get(&key)
+            && prev.status != ReadingStatus::None
+        {
+            state.status = prev.status;
+        }
+        // Auto-promote to Reading / Finished when user actually progresses through the document
+        if state.status == ReadingStatus::None && state.total_pages > 1 && state.page > 0 {
+            state.status = if state.page + 1 >= state.total_pages {
+                ReadingStatus::Finished
+            } else {
+                ReadingStatus::Reading
+            };
+        }
+        self.remember_page(path, state.page);
+        self.doc_states_order.retain(|k| k != &key);
+        self.doc_states_order.push(key.clone());
+        self.doc_states.insert(key, state);
+        while self.doc_states_order.len() > MAX_DOC_STATES {
+            let oldest = self.doc_states_order.remove(0);
+            self.doc_states.remove(&oldest);
+        }
+    }
+
+    pub fn get_doc_state(&self, path: &Path) -> Option<&DocViewState> {
+        let key = path.to_string_lossy().to_string();
+        self.doc_states.get(&key)
+    }
+
+    pub fn set_doc_status(&mut self, path: &Path, status: ReadingStatus) {
+        let key = path.to_string_lossy().to_string();
+        let entry = self.doc_states.entry(key.clone()).or_default();
+        entry.status = status;
+        self.doc_states_order.retain(|k| k != &key);
+        self.doc_states_order.push(key);
         self.save();
     }
 
