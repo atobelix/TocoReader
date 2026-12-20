@@ -51,30 +51,21 @@ pub fn export_annotated_pdf(
             crate::logger::log_error("pdf_export", &format!("Build failed '{}': {e}", src_pdf_path.display()));
             e
         })?;
-    // Atomic write via sibling temporary file so partial writes never corrupt the destination PDF.
-    let tmp_path = dst_pdf_path.with_extension(format!("tocoreader_tmp_{}", std::process::id()));
-    std::fs::write(&tmp_path, res.bytes).map_err(|e| format!("Failed to write exported PDF: {e}"))?;
-    if std::fs::rename(&tmp_path, dst_pdf_path).is_err() {
-        let _ = std::fs::remove_file(dst_pdf_path);
-        std::fs::rename(&tmp_path, dst_pdf_path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
-            format!("Failed to save exported PDF: {e}")
-        })?;
-    }
+    // Atomic verified write via sibling temp file (never deletes target before replacement succeeds!)
+    crate::persistence::write_atomic_verified(dst_pdf_path, &res.bytes)
+        .map_err(|e| format!("Failed to save exported PDF: {e}"))?;
     Ok(())
 }
 
-/// Safely embed annotations directly into the original PDF via incremental update + atomic swap
-/// (with automatic rollback backup on Windows). Caller MUST first call `engine.close_doc_sync(doc_id)`
-/// so OS memory-mapping handles are released cleanly before swap.
-/// Returns the `(annotation_id, (new_obj_num, gen_num))` mapping so the caller can backfill
-/// `native_obj` on each annotation and avoid duplicate imports on reload.
+/// Safely embed annotations directly into the original PDF via incremental update + SHA-256 verified
+/// backup & atomic replacement (NEVER deletes target before replacement succeeds). Caller MUST first
+/// call `engine.close_doc_sync(doc_id)` so OS memory-mapping handles are released cleanly before swap.
 pub fn write_annotations_in_place(
     pdf_path: &Path,
     annotations: &[Annotation],
     dismissed_native_objs: &[(u32, u16)],
     password: Option<&str>,
-) -> Result<Vec<(u64, (u32, u16))>, String> {
+) -> Result<(Vec<(u64, (u32, u16))>, crate::persistence::OriginalReplaceReceipt), String> {
     let orig_bytes = std::fs::read(pdf_path).map_err(|e| {
         crate::logger::log_error("pdf_export", &format!("In-place read failed '{}': {e}", pdf_path.display()));
         format!("Failed to read source PDF: {e}")
@@ -84,26 +75,8 @@ pub fn write_annotations_in_place(
             crate::logger::log_error("pdf_export", &format!("In-place build failed '{}': {e}", pdf_path.display()));
             e
         })?;
-    let pid = std::process::id();
-    let tmp_path = pdf_path.with_extension(format!("tocoreader_tmp_{pid}"));
-    let bak_path = pdf_path.with_extension(format!("tocoreader_bak_{pid}"));
-    std::fs::write(&tmp_path, res.bytes).map_err(|e| format!("Failed to write temporary PDF: {e}"))?;
-
-    if std::fs::rename(pdf_path, &bak_path).is_err() {
-        if let Err(e) = std::fs::copy(&tmp_path, pdf_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("Source file is locked by another program; close it or use Save As ({e})"));
-        }
-        let _ = std::fs::remove_file(&tmp_path);
-        return Ok(res.assigned_native_objs);
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, pdf_path) {
-        let _ = std::fs::rename(&bak_path, pdf_path);
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("Atomic replace failed (original file restored): {e}"));
-    }
-    let _ = std::fs::remove_file(&bak_path);
-    Ok(res.assigned_native_objs)
+    let receipt = crate::persistence::replace_original_pdf_safely(pdf_path, &res.bytes, "embed")?;
+    Ok((res.assigned_native_objs, receipt))
 }
 
 #[cfg(test)]
@@ -1123,6 +1096,7 @@ mod tests {
         vec![
             Annotation {
                 id: 1,
+                record_uid: String::new(),
                 page: 0,
                 color: AnnoColor::Amber,
                 kind: AnnotationKind::Highlight {
@@ -1139,9 +1113,11 @@ mod tests {
                 images: Vec::new(),
                 native_obj: None,
                 flow_span: None,
+                source_range: None,
             },
             Annotation {
                 id: 2,
+                record_uid: String::new(),
                 page: 0,
                 color: AnnoColor::Sky,
                 kind: AnnotationKind::Note {
@@ -1153,6 +1129,7 @@ mod tests {
                 images: Vec::new(),
                 native_obj: None,
                 flow_span: None,
+                source_range: None,
             },
         ]
     }

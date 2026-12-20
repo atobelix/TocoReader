@@ -25,8 +25,11 @@ pub struct GlyphStyle {
     pub font_size_pt: f32,
     /// True if rendered via faux-bold overlap or bold fill+stroke draw mode.
     pub bold: bool,
-    /// True if sheared / oblique transform indicates italic.
+    /// True if sheared / oblique transform indicates italic (upright horizontal text only).
     pub italic: bool,
+    /// True if glyph baseline is rotated > ~24° from horizontal (vertical margin watermarks,
+    /// rotated axis labels, diagonal stamps).
+    pub rotated: bool,
 }
 
 /// Complete single-page layout snapshot extracted by `pdf_engine.rs` for lossless hybrid reflow.
@@ -76,8 +79,8 @@ pub fn reflow_pdf_page(
     // 1) Detect visual non-text regions (images + dense vector plots/tables)
     let mut visual_regions = build_visual_regions(layout);
 
-    // 2) Build raw horizontal lines from glyphs NOT trapped inside a visual region
-    let mut raw_lines = extract_prose_lines(layout, &visual_regions);
+    // 2) Build raw horizontal lines from upright glyphs NOT trapped inside a visual region
+    let mut raw_lines = extract_prose_lines(layout, &visual_regions, page_w);
 
     // 3) Promote math-heavy display lines AND scattered chart/diagram/table fragment clusters
     //    into crisp lossless visual slices so scientific plots/tables NEVER become gibberish lines!
@@ -129,7 +132,7 @@ pub fn reflow_pdf_page(
     if !extra_visuals.is_empty() {
         visual_regions.extend(extra_visuals);
         merge_nearby_rects(&mut visual_regions, 0.020, 0.016);
-        raw_lines = extract_prose_lines(layout, &visual_regions);
+        raw_lines = extract_prose_lines(layout, &visual_regions, page_w);
     }
 
     // If visual regions cover > 72% of the page and very little prose remains (e.g. slides/posters),
@@ -155,16 +158,20 @@ pub fn reflow_pdf_page(
         return blocks;
     }
 
-    // 4) Filter running headers & page-number footers on multi-page documents
+    // 4) Filter running headers, page-number footers, and isolated side-margin noise (line numbers / stamps)
     if is_multi_page {
         raw_lines.retain(|l| !is_running_margin_noise(l));
     }
+    raw_lines.retain(|l| !is_side_margin_noise(l));
 
     // Estimate median body font size on this page
     let body_pt = estimate_body_font_size(&raw_lines);
 
-    // 5) Detect multi-column structure (XY-Cut) & emit reading items in true reading order
-    let ordered_items = order_lines_and_figures(raw_lines, visual_regions);
+    // 5) Detect multi-column structure (including asymmetric journal sidebars!) & emit in true reading order
+    let ordered_items = order_lines_and_figures(raw_lines, visual_regions, body_pt);
+
+    // Measure actual per-column bounds & median line gap so paragraph coalescing mirrors Word/typeset prose!
+    let col_metrics = measure_column_metrics(&ordered_items, body_pt);
 
     // 6) Reconstruct semantic blocks (Heading / Quote / ListItem / Paragraph / Figure)
     let mut fig_counter = 0usize;
@@ -251,11 +258,13 @@ pub fn reflow_pdf_page(
                 // List item detection
                 if let Some((ordered_num, stripped)) = detect_pdf_list_prefix(trimmed) {
                     let mut item_lines = vec![first.clone()];
+                    let prefix_len = first.text.trim().len().saturating_sub(stripped.len());
                     item_lines[0].text = stripped.to_owned();
+                    strip_leading_from_spans(&mut item_lines[0].spans, prefix_len);
                     let mut j = i + 1;
                     while let Some(OrderedItem::Line(next)) = ordered_items.get(j) {
                         let prev = item_lines.last().unwrap();
-                        if can_continue_paragraph(prev, next, body_pt)
+                        if can_continue_paragraph(prev, next, body_pt, page_w, &col_metrics)
                             && detect_pdf_list_prefix(next.text.trim()).is_none()
                             && detect_heading_level(next, body_pt).is_none()
                         {
@@ -285,7 +294,7 @@ pub fn reflow_pdf_page(
                 let mut j = i + 1;
                 while let Some(OrderedItem::Line(next)) = ordered_items.get(j) {
                     let prev = para_lines.last().unwrap();
-                    if can_continue_paragraph(prev, next, body_pt)
+                    if can_continue_paragraph(prev, next, body_pt, page_w, &col_metrics)
                         && detect_heading_level(next, body_pt).is_none()
                         && detect_pdf_list_prefix(next.text.trim()).is_none()
                     {
@@ -311,15 +320,132 @@ pub fn reflow_pdf_page(
     blocks
 }
 
+/// Merge split paragraphs across consecutive PDF page boundaries when page `N` ends mid-sentence
+/// and page `N+1` continues the exact same paragraph (Word-like continuous reading flow!).
+pub fn merge_cross_page_paragraphs(blocks: &mut Vec<FlowBlock>) {
+    let mut i = 0usize;
+    while i + 2 < blocks.len() {
+        let is_marker = matches!(blocks[i + 1], FlowBlock::PageMarker { .. });
+        if is_marker
+            && let (
+                FlowBlock::Paragraph { runs: prev_runs, .. },
+                FlowBlock::Paragraph { runs: next_runs, .. },
+            ) = (&blocks[i], &blocks[i + 2])
+            && should_merge_cross_page_para(prev_runs, next_runs)
+        {
+            // Pop the continuation paragraph and append its runs smoothly onto `blocks[i]`!
+            let next_blk = blocks.remove(i + 2);
+            if let (
+                FlowBlock::Paragraph { runs: dst_runs, .. },
+                FlowBlock::Paragraph { runs: src_runs, .. },
+            ) = (&mut blocks[i], next_blk)
+            {
+                append_continuation_runs(dst_runs, src_runs);
+            }
+            // Keep checking in case a single long paragraph spans 3 pages!
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn should_merge_cross_page_para(prev_runs: &[FlowRun], next_runs: &[FlowRun]) -> bool {
+    let prev_txt: String = prev_runs.iter().map(|r| r.text.as_str()).collect();
+    let next_txt: String = next_runs.iter().map(|r| r.text.as_str()).collect();
+    let prev_tr = prev_txt.trim_end();
+    let next_tr = next_txt.trim_start();
+    if prev_tr.len() < 16 || next_tr.is_empty() {
+        return false;
+    }
+    let Some(last_ch) = prev_tr.chars().last() else {
+        return false;
+    };
+    let Some(first_ch) = next_tr.chars().next() else {
+        return false;
+    };
+    // Do NOT merge if previous paragraph clearly ended a complete sentence or heading
+    if matches!(
+        last_ch,
+        '.' | '!' | '?' | '。' | '！' | '？' | ':' | '：' | '”' | '」' | '』'
+    ) {
+        return false;
+    }
+    // Strong continuation signals: hyphenated word break, comma/semicolon, lowercase English start,
+    // parenthetical continuation, or CJK sentence mid-clause.
+    if is_hyphen_char(last_ch) || matches!(last_ch, ',' | ';' | '，' | '、' | '；') {
+        return true;
+    }
+    if first_ch.is_ascii_lowercase() || matches!(first_ch, '(' | '[' | ',' | ';' | ')') {
+        return true;
+    }
+    // CJK mid-sentence continuation (neither ends sentence nor starts with a list/chapter marker)
+    if is_cjk(last_ch) && is_cjk(first_ch) && !next_tr.starts_with('第') {
+        return true;
+    }
+    // English mid-sentence continuation ending with an alphabetic/digit word
+    last_ch.is_ascii_alphanumeric() && (first_ch.is_ascii_alphabetic() || first_ch.is_ascii_digit())
+}
+
+fn append_continuation_runs(dst: &mut Vec<FlowRun>, src: Vec<FlowRun>) {
+    for (idx, mut run) in src.into_iter().enumerate() {
+        if run.text.is_empty() {
+            continue;
+        }
+        if idx == 0
+            && let Some(prev) = dst.last_mut()
+            && let Some(prev_ch) = prev.text.chars().last()
+            && let Some(next_ch) = run.text.chars().next()
+        {
+            if is_hyphen_char(prev_ch)
+                && next_ch.is_ascii_lowercase()
+                && prev.text.len() >= 2
+                && prev.text[..prev.text.len() - prev_ch.len_utf8()]
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_alphabetic())
+            {
+                prev.text.pop();
+            } else if !is_cjk(prev_ch) && !is_cjk(next_ch) && !prev_ch.is_whitespace() && !run.text.starts_with(' ') {
+                run.text.insert(0, ' ');
+            }
+        }
+        if let Some(last) = dst.last_mut()
+            && last.bold == run.bold
+            && last.italic == run.italic
+            && last.code == run.code
+            && last.link == run.link
+        {
+            last.text.push_str(&run.text);
+        } else {
+            dst.push(run);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
-struct ProseLine {
+struct StyledSpan {
     text: String,
-    rect: NormRect,
-    font_size_pt: f32,
     bold: bool,
     italic: bool,
     glyph_range: (usize, usize),
+}
+
+#[derive(Clone, Debug)]
+struct ProseLine {
+    text: String,
+    spans: Vec<StyledSpan>,
+    rect: NormRect,
+    font_size_pt: f32,
+    bold: bool,
     col_id: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ColumnMetrics {
+    x0: f32,
+    x1: f32,
+    width: f32,
+    median_dy: f32,
 }
 
 enum OrderedItem {
@@ -417,8 +543,13 @@ fn build_visual_regions(layout: &PdfPageLayout) -> Vec<NormRect> {
     regions
 }
 
-fn extract_prose_lines(layout: &PdfPageLayout, visuals: &[NormRect]) -> Vec<ProseLine> {
+fn extract_prose_lines(
+    layout: &PdfPageLayout,
+    visuals: &[NormRect],
+    page_w: f32,
+) -> Vec<ProseLine> {
     let pt = &layout.page_text;
+    let safe_page_w = page_w.max(100.0);
     let mut kept: Vec<(usize, NormRect, &str, GlyphStyle)> = Vec::with_capacity(pt.glyphs.len());
     for (gi, g) in pt.glyphs.iter().enumerate() {
         let cx = (g.rect.x0 + g.rect.x1) * 0.5;
@@ -430,7 +561,13 @@ fn extract_prose_lines(layout: &PdfPageLayout, visuals: &[NormRect]) -> Vec<Pros
             font_size_pt: (g.rect.height() * 792.0).clamp(6.0, 48.0),
             bold: false,
             italic: false,
+            rotated: false,
         });
+        // Root-cause fix: drop 90°/270° rotated vertical margin watermarks (Wiley/AGU/IEEE/arXiv)
+        // and diagonal stamps BEFORE horizontal line-banding so they never slice real paragraphs!
+        if st.rotated {
+            continue;
+        }
         kept.push((gi, g.rect, pt.glyph_text(g), st));
     }
 
@@ -472,14 +609,13 @@ fn extract_prose_lines(layout: &PdfPageLayout, visuals: &[NormRect]) -> Vec<Pros
             return;
         }
         let mut text = String::new();
+        let mut spans: Vec<StyledSpan> = Vec::new();
         let mut rect = buf[0].1;
         let mut prev_r: Option<NormRect> = None;
         let mut prev_t: &str = "";
+        let mut prev_pt: f32 = buf[0].3.font_size_pt;
         let mut size_sum = 0.0f32;
         let mut bold_cnt = 0usize;
-        let mut italic_cnt = 0usize;
-        let mut lo_g = usize::MAX;
-        let mut hi_g = 0usize;
         let mut used_n = 0usize;
         for &(gi, r, t, st) in buf.iter() {
             // Deduplicate PDF faux-bold double-struck identical glyphs at nearly the same X!
@@ -491,37 +627,88 @@ fn extract_prose_lines(layout: &PdfPageLayout, visuals: &[NormRect]) -> Vec<Pros
                 continue;
             }
             used_n += 1;
-            lo_g = lo_g.min(gi);
-            hi_g = hi_g.max(gi);
             rect = rect.union(r);
             size_sum += st.font_size_pt;
             if st.bold {
                 bold_cnt += 1;
             }
-            if st.italic {
-                italic_cnt += 1;
-            }
-            if let Some(pr) = prev_r {
+            // Font-metric normalized word-spacing (fixes BOTH `TerraSAR - X` / Unicode `\u{2010}` hyphens AND `ofGeophysical`!):
+            // Compare glyph gap against normalized `em` width (`font_size_pt / page_w`), handling ASCII + Unicode hyphens!
+            let mut insert_space = false;
+            if let Some(pr) = prev_r
+                && !text.ends_with(' ')
+                && !t.starts_with(' ')
+            {
                 let gap = r.x0 - pr.x1;
-                let cw = pr.width().max(r.width()).max(0.004);
-                if gap > cw * 0.35 && !text.ends_with(' ') && !t.starts_with(' ') {
-                    text.push(' ');
+                let em_w = (prev_pt.max(st.font_size_pt) / safe_page_w).clamp(0.006, 0.08);
+                let prev_last = prev_t.chars().last();
+                let next_first = t.chars().next();
+                let is_hyphen_join = prev_last.is_some_and(is_hyphen_char)
+                    || next_first.is_some_and(is_hyphen_char);
+                let is_tight_punct = next_first
+                    .is_some_and(|c| matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}'))
+                    || prev_last.is_some_and(|c| matches!(c, '(' | '[' | '{'));
+                let is_after_punct = prev_last
+                    .is_some_and(|c| matches!(c, ',' | '.' | ';' | ':' | '!' | '?'))
+                    && next_first.is_some_and(|c| c.is_ascii_alphabetic());
+                let thresh = if is_hyphen_join {
+                    em_w * 0.45
+                } else if is_tight_punct {
+                    em_w * 0.32
+                } else if is_after_punct {
+                    em_w * 0.12
+                } else {
+                    em_w * 0.145
+                };
+                if gap > thresh {
+                    insert_space = true;
+                }
+            }
+            if insert_space {
+                text.push(' ');
+                if let Some(last_sp) = spans.last_mut() {
+                    last_sp.text.push(' ');
                 }
             }
             text.push_str(t);
+            if let Some(last_sp) = spans.last_mut()
+                && last_sp.bold == st.bold
+                && last_sp.italic == st.italic
+            {
+                last_sp.text.push_str(t);
+                last_sp.glyph_range.0 = last_sp.glyph_range.0.min(gi);
+                last_sp.glyph_range.1 = last_sp.glyph_range.1.max(gi);
+            } else {
+                spans.push(StyledSpan {
+                    text: t.to_owned(),
+                    bold: st.bold,
+                    italic: st.italic,
+                    glyph_range: (gi, gi),
+                });
+            }
             prev_r = Some(r);
             prev_t = t;
+            prev_pt = st.font_size_pt;
         }
         let n = used_n.max(1);
         let clean = text.trim().to_owned();
         if !clean.is_empty() {
+            // Trim outer whitespace on first/last spans cleanly
+            if let Some(first_sp) = spans.first_mut() {
+                let tr = first_sp.text.trim_start().to_owned();
+                first_sp.text = tr;
+            }
+            if let Some(last_sp) = spans.last_mut() {
+                let tr = last_sp.text.trim_end().to_owned();
+                last_sp.text = tr;
+            }
+            spans.retain(|s| !s.text.is_empty());
             out.push(ProseLine {
                 text: clean,
+                spans,
                 rect,
                 font_size_pt: size_sum / n as f32,
                 bold: bold_cnt * 2 >= n,
-                italic: italic_cnt * 2 >= n,
-                glyph_range: (lo_g, hi_g),
                 col_id: 0,
             });
         }
@@ -530,7 +717,9 @@ fn extract_prose_lines(layout: &PdfPageLayout, visuals: &[NormRect]) -> Vec<Pros
     let mut lines: Vec<ProseLine> = Vec::new();
     for (_, max_h, mut band_glyphs) in bands {
         band_glyphs.sort_by(|a, b| a.1.x0.total_cmp(&b.1.x0));
-        let col_gap_thresh = (max_h * 2.8).max(0.028);
+        // Tighter horizontal gutter split so narrow journal sidebars (e.g. Wiley/AGU left metadata strip)
+        // never merge into the middle of adjacent body sentences!
+        let col_gap_thresh = (max_h * 2.1).max(0.020);
         let mut start = 0usize;
         for i in 1..band_glyphs.len() {
             let gap = band_glyphs[i].1.x0 - band_glyphs[i - 1].1.x1;
@@ -542,6 +731,13 @@ fn extract_prose_lines(layout: &PdfPageLayout, visuals: &[NormRect]) -> Vec<Pros
         flush(&band_glyphs[start..], &mut lines);
     }
     lines
+}
+
+fn is_hyphen_char(c: char) -> bool {
+    matches!(
+        c,
+        '-' | '\u{2010}' | '\u{2011}' | '\u{00AD}' | '–' | '—' | '\u{2212}' | '/'
+    )
 }
 
 fn is_display_math_line(text: &str, rect: NormRect) -> bool {
@@ -598,10 +794,114 @@ fn is_running_margin_noise(line: &ProseLine) -> bool {
         .chars()
         .last()
         .is_some_and(|c| matches!(c, '.' | '。' | '!' | '！' | '?' | '？'));
-    if !ends_sentence && (line.rect.y1 < 0.042 || line.rect.y0 > 0.958) && t.chars().count() <= 64 {
+    if !ends_sentence && (line.rect.y1 < 0.068 || line.rect.y0 > 0.935) && t.chars().count() <= 80 {
+        return true;
+    }
+    // Academic DOI / journal download stamps in top/bottom margin (e.g. `10.1029/2023JG...`, `Downloaded from ...`)
+    let low = t.to_ascii_lowercase();
+    if (line.rect.y1 < 0.09 || line.rect.y0 > 0.91)
+        && (low.contains("10.") && low.contains('/')
+            || low.contains("downloaded from")
+            || low.contains("onlinelibrary.wiley")
+            || low.contains("terms and conditions"))
+    {
         return true;
     }
     false
+}
+
+/// Strip isolated vertical margin gutters (manuscript line numbers `1..50` or unrotated side stamps).
+fn is_side_margin_noise(line: &ProseLine) -> bool {
+    let in_extreme_side = line.rect.x1 < 0.062 || line.rect.x0 > 0.938;
+    if !in_extreme_side {
+        return false;
+    }
+    let t = line.text.trim();
+    line.rect.width() < 0.065 && t.chars().count() <= 8
+}
+
+fn measure_column_metrics(items: &[OrderedItem], body_pt: f32) -> [ColumnMetrics; 3] {
+    let defaults = [
+        ColumnMetrics { x0: 0.10, x1: 0.90, width: 0.80, median_dy: 0.012 },
+        ColumnMetrics { x0: 0.07, x1: 0.48, width: 0.41, median_dy: 0.012 },
+        ColumnMetrics { x0: 0.52, x1: 0.93, width: 0.41, median_dy: 0.012 },
+    ];
+    let mut out = defaults;
+    for (col_id, slot) in out.iter_mut().enumerate() {
+        let mut col_lines: Vec<&ProseLine> = items
+            .iter()
+            .filter_map(|it| match it {
+                OrderedItem::Line(l)
+                    if l.col_id as usize == col_id
+                        && (l.font_size_pt - body_pt).abs() <= body_pt * 0.25
+                        && l.text.chars().count() >= 18 =>
+                {
+                    Some(l)
+                }
+                _ => None,
+            })
+            .collect();
+        if col_lines.len() < 3 {
+            // Narrow metadata/footnote sidebars often use smaller font & shorter lines — measure them directly!
+            col_lines = items
+                .iter()
+                .filter_map(|it| match it {
+                    OrderedItem::Line(l) if l.col_id as usize == col_id => Some(l),
+                    _ => None,
+                })
+                .collect();
+        }
+        if col_lines.len() < 2 {
+            continue;
+        }
+        let mut xs0: Vec<f32> = col_lines.iter().map(|l| l.rect.x0).collect();
+        let mut xs1: Vec<f32> = col_lines.iter().map(|l| l.rect.x1).collect();
+        xs0.sort_by(|a, b| a.total_cmp(b));
+        xs1.sort_by(|a, b| a.total_cmp(b));
+        // 15th percentile left edge (avoids indented first lines) and 85th percentile right edge
+        let x0 = xs0[xs0.len() * 15 / 100];
+        let x1 = xs1[(xs1.len() * 85 / 100).min(xs1.len() - 1)];
+        let width = (x1 - x0).max(0.20);
+        let mut dys: Vec<f32> = Vec::new();
+        for w in col_lines.windows(2) {
+            let dy = w[1].rect.y0 - w[0].rect.y1;
+            if dy > -0.004 && dy < 0.045 {
+                dys.push(dy.max(0.0));
+            }
+        }
+        let median_dy = if dys.is_empty() {
+            0.010
+        } else {
+            dys.sort_by(|a, b| a.total_cmp(b));
+            dys[dys.len() / 2].max(0.003)
+        };
+        *slot = ColumnMetrics {
+            x0,
+            x1,
+            width,
+            median_dy,
+        };
+    }
+    out
+}
+
+fn strip_leading_from_spans(spans: &mut Vec<StyledSpan>, mut to_drop: usize) {
+    while to_drop > 0 && !spans.is_empty() {
+        let len = spans[0].text.len();
+        if to_drop >= len {
+            to_drop -= len;
+            spans.remove(0);
+        } else {
+            let cut = spans[0]
+                .text
+                .char_indices()
+                .map(|(i, _)| i)
+                .find(|&i| i >= to_drop)
+                .unwrap_or(len);
+            spans[0].text = spans[0].text[cut..].trim_start().to_owned();
+            break;
+        }
+    }
 }
 
 fn estimate_body_font_size(lines: &[ProseLine]) -> f32 {
@@ -620,24 +920,49 @@ fn estimate_body_font_size(lines: &[ProseLine]) -> f32 {
     sizes[sizes.len() / 2].clamp(7.0, 24.0)
 }
 
-/// Detect whether the page is 2-column via X-interval gutter projection and order all lines + visuals cleanly.
-fn order_lines_and_figures(mut lines: Vec<ProseLine>, visuals: Vec<NormRect>) -> Vec<OrderedItem> {
-    // Check for a clear central vertical gutter between x = 0.43..0.57
-    let mut left_cnt = 0usize;
-    let mut right_cnt = 0usize;
-    let mut crossing_cnt = 0usize;
-    for l in &lines {
-        if l.rect.x1 <= 0.515 {
-            left_cnt += 1;
-        } else if l.rect.x0 >= 0.485 {
-            right_cnt += 1;
-        } else {
-            crossing_cnt += 1;
+/// Detect both symmetric 2-column pages AND asymmetric journal sidebar layouts (e.g. Wiley/AGU Page 1
+/// with a ~25% left metadata/license column + ~65% main body column) via 1D X-gutter projection.
+fn order_lines_and_figures(
+    mut lines: Vec<ProseLine>,
+    visuals: Vec<NormRect>,
+    body_pt: f32,
+) -> Vec<OrderedItem> {
+    // Scan candidate vertical gutters across x ∈ [0.22, 0.78] in 0.01 increments.
+    let mut best_split: Option<(f32, f32)> = None; // (split_x, score)
+    for bin in 22..=78 {
+        let sx = bin as f32 / 100.0;
+        let mut l_cnt = 0usize;
+        let mut r_cnt = 0usize;
+        let mut x_cnt = 0usize;
+        let mut l_max = 0.0f32;
+        let mut r_min = 1.0f32;
+        for l in &lines {
+            if l.rect.x1 <= sx + 0.008 {
+                l_cnt += 1;
+                l_max = l_max.max(l.rect.x1);
+            } else if l.rect.x0 >= sx - 0.008 {
+                r_cnt += 1;
+                r_min = r_min.min(l.rect.x0);
+            } else {
+                x_cnt += 1;
+            }
+        }
+        let gutter_w = r_min - l_max;
+        if l_cnt >= 3
+            && r_cnt >= 4
+            && gutter_w >= 0.012
+            && (l_cnt + r_cnt) > x_cnt * 2
+        {
+            let center_bonus = 1.0 - (sx - 0.50).abs();
+            let score =
+                (l_cnt + r_cnt) as f32 - (x_cnt as f32) * 3.0 + gutter_w * 40.0 + center_bonus * 2.0;
+            if best_split.is_none_or(|b| score > b.1) {
+                best_split = Some(((l_max + r_min) * 0.5, score));
+            }
         }
     }
-    let is_two_col = left_cnt >= 4 && right_cnt >= 4 && (left_cnt + right_cnt) > crossing_cnt * 2;
 
-    if !is_two_col {
+    let Some((split_x, _)) = best_split else {
         let mut items: Vec<(f32, OrderedItem)> = Vec::with_capacity(lines.len() + visuals.len());
         for l in lines {
             items.push((l.rect.y0, OrderedItem::Line(l)));
@@ -647,30 +972,33 @@ fn order_lines_and_figures(mut lines: Vec<ProseLine>, visuals: Vec<NormRect>) ->
         }
         items.sort_by(|a, b| a.0.total_cmp(&b.0));
         return items.into_iter().map(|(_, it)| it).collect();
-    }
+    };
 
-    // Two-column XY-Cut: find exact gutter X between left & right columns
-    let left_max = lines
-        .iter()
-        .filter(|l| l.rect.x1 <= 0.52)
-        .map(|l| l.rect.x1)
-        .fold(0.45f32, f32::max);
-    let right_min = lines
-        .iter()
-        .filter(|l| l.rect.x0 >= 0.48)
-        .map(|l| l.rect.x0)
-        .fold(0.55f32, f32::min);
-    let split_x = ((left_max + right_min) * 0.5).clamp(0.44, 0.56);
+    // Detect whether the left column is a narrow metadata/license sidebar (asymmetric journal Page 1):
+    // emit the wide main body column FIRST and group the sidebar cleanly afterward so license/credit
+    // text NEVER interrupts opening body paragraphs!
+    let left_is_meta_sidebar = if split_x < 0.37 {
+        let mut l_sz_sum = 0.0f32;
+        let mut l_n = 0usize;
+        for l in &lines {
+            if l.rect.x1 <= split_x + 0.012 {
+                l_sz_sum += l.font_size_pt;
+                l_n += 1;
+            }
+        }
+        l_n >= 3 && (l_sz_sum / l_n as f32) < body_pt * 0.94
+    } else {
+        false
+    };
 
-    // Split into bands separated by full-width spanning elements (e.g. Title/Abstract at top, wide Figures/Tables)
     let mut spans: Vec<(f32, f32, OrderedItem)> = Vec::new();
     let mut col_items: Vec<(u8, f32, OrderedItem)> = Vec::new();
 
     for mut l in lines.drain(..) {
-        if l.rect.x1 <= split_x + 0.015 {
+        if l.rect.x1 <= split_x + 0.012 {
             l.col_id = 1;
             col_items.push((1, l.rect.y0, OrderedItem::Line(l)));
-        } else if l.rect.x0 >= split_x - 0.015 {
+        } else if l.rect.x0 >= split_x - 0.012 {
             l.col_id = 2;
             col_items.push((2, l.rect.y0, OrderedItem::Line(l)));
         } else {
@@ -679,9 +1007,9 @@ fn order_lines_and_figures(mut lines: Vec<ProseLine>, visuals: Vec<NormRect>) ->
         }
     }
     for v in visuals {
-        if v.x1 <= split_x + 0.02 {
+        if v.x1 <= split_x + 0.018 {
             col_items.push((1, v.y0, OrderedItem::Visual(v)));
-        } else if v.x0 >= split_x - 0.02 {
+        } else if v.x0 >= split_x - 0.018 {
             col_items.push((2, v.y0, OrderedItem::Visual(v)));
         } else {
             spans.push((v.y0, v.y1, OrderedItem::Visual(v)));
@@ -689,7 +1017,6 @@ fn order_lines_and_figures(mut lines: Vec<ProseLine>, visuals: Vec<NormRect>) ->
     }
     spans.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    // Emit band-by-band: any column items above a spanning block come first (col 1 then col 2), then the span!
     let mut out = Vec::with_capacity(col_items.len() + spans.len());
     let mut band_top = 0.0f32;
     let mut used = vec![false; col_items.len()];
@@ -712,9 +1039,21 @@ fn order_lines_and_figures(mut lines: Vec<ProseLine>, visuals: Vec<NormRect>) ->
         }
         left_idx.sort_by(|a, b| a.0.total_cmp(&b.0));
         right_idx.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for &(_, i) in left_idx.iter().chain(right_idx.iter()) {
+        let ordered: Vec<usize> = if left_is_meta_sidebar {
+            right_idx
+                .iter()
+                .chain(left_idx.iter())
+                .map(|&(_, i)| i)
+                .collect()
+        } else {
+            left_idx
+                .iter()
+                .chain(right_idx.iter())
+                .map(|&(_, i)| i)
+                .collect()
+        };
+        for i in ordered {
             used[i] = true;
-            // Swap out with dummy divider (never read again because `used[i] == true`)
             let item = std::mem::replace(
                 &mut col_items[i].2,
                 OrderedItem::Visual(NormRect {
@@ -822,31 +1161,43 @@ fn is_figure_caption(text: &str) -> bool {
                 .is_some_and(|c| c.is_ascii_digit())
 }
 
-fn can_continue_paragraph(prev: &ProseLine, next: &ProseLine, body_pt: f32) -> bool {
+fn can_continue_paragraph(
+    prev: &ProseLine,
+    next: &ProseLine,
+    body_pt: f32,
+    page_w: f32,
+    col_metrics: &[ColumnMetrics; 3],
+) -> bool {
     if prev.col_id != next.col_id {
         return false;
     }
+    let cm = col_metrics[(prev.col_id as usize).min(2)];
     let line_h = prev.rect.height().max(next.rect.height()).max(0.010);
     let dy = next.rect.y0 - prev.rect.y1;
-    if dy < -line_h * 0.4 || dy > line_h * 1.15 {
+    // Allow normal inter-line spacing measured from this exact column; break on true paragraph gaps!
+    let max_cont_dy = (cm.median_dy * 1.48).max(line_h * 0.72).min(line_h * 1.85);
+    if dy < -line_h * 0.45 || dy > max_cont_dy {
         return false;
     }
     if (next.font_size_pt - prev.font_size_pt).abs() > body_pt * 0.25 {
         return false;
     }
-    // New paragraph indentation check: if `next` indents significantly to the right of `prev` AND `prev` ended a sentence
     let ends_sentence = prev
         .text
         .trim_end()
         .chars()
         .last()
-        .is_some_and(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | ':' | '：'));
-    if ends_sentence && next.rect.x0 - prev.rect.x0 > 0.018 {
+        .is_some_and(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？' | ':' | '：' | '”' | '」'));
+    let em_w = (body_pt / page_w.max(100.0)).clamp(0.008, 0.04);
+    // Real first-line paragraph indent on `next` relative to column left edge `cm.x0`
+    let next_indented = next.rect.x0 - cm.x0 > em_w * 1.15;
+    let prev_flush_left = (prev.rect.x0 - cm.x0).abs() < em_w * 0.9;
+    if next_indented && (ends_sentence || prev_flush_left) {
         return false;
     }
-    // Very short previous line ending in sentence punctuation strongly signals paragraph end
-    let col_w = if prev.col_id == 0 { 0.65 } else { 0.34 };
-    if ends_sentence && prev.rect.width() < col_w * 0.68 {
+    // Visibly short previous line ending in sentence punctuation relative to REAL measured column right edge!
+    let right_shortfall = cm.x1 - prev.rect.x1;
+    if ends_sentence && right_shortfall > cm.width * 0.16 {
         return false;
     }
     true
@@ -858,47 +1209,56 @@ fn merge_lines_to_runs(lines: &[ProseLine]) -> (Vec<FlowRun>, NormRect) {
 
     for (idx, line) in lines.iter().enumerate() {
         bounds = bounds.union(line.rect);
-        let t = line.text.trim();
-        if t.is_empty() {
+        if line.spans.is_empty() {
             continue;
         }
-        let mut piece = t.to_owned();
-        if idx > 0
-            && let Some(prev_run) = runs.last_mut()
-            && let Some(prev_ch) = prev_run.text.chars().last()
-            && let Some(next_ch) = piece.chars().next()
-        {
-            if prev_ch == '-'
-                && next_ch.is_ascii_lowercase()
-                && prev_run.text.len() >= 2
-                && prev_run.text[..prev_run.text.len() - 1]
-                    .chars()
-                    .last()
-                    .is_some_and(|c| c.is_ascii_alphabetic())
+        for (si, sp) in line.spans.iter().enumerate() {
+            if sp.text.is_empty() {
+                continue;
+            }
+            let mut piece = sp.text.clone();
+            if idx > 0
+                && si == 0
+                && let Some(prev_run) = runs.last_mut()
+                && let Some(prev_ch) = prev_run.text.chars().last()
+                && let Some(next_ch) = piece.chars().next()
             {
-                prev_run.text.pop();
-            } else if !is_cjk(prev_ch) && !is_cjk(next_ch) && !prev_ch.is_whitespace() {
-                piece.insert(0, ' ');
+                if is_hyphen_char(prev_ch)
+                    && next_ch.is_ascii_lowercase()
+                    && prev_run.text.len() >= 2
+                    && prev_run.text[..prev_run.text.len() - prev_ch.len_utf8()]
+                        .chars()
+                        .last()
+                        .is_some_and(|c| c.is_ascii_alphabetic())
+                {
+                    prev_run.text.pop();
+                } else if !is_cjk(prev_ch)
+                    && !is_cjk(next_ch)
+                    && !prev_ch.is_whitespace()
+                    && !piece.starts_with(' ')
+                {
+                    piece.insert(0, ' ');
+                }
             }
-        }
-        if let Some(last) = runs.last_mut()
-            && last.bold == line.bold
-            && last.italic == line.italic
-        {
-            last.text.push_str(&piece);
-            if let Some((a, b)) = last.pdf_glyph_range {
-                last.pdf_glyph_range = Some((a.min(line.glyph_range.0), b.max(line.glyph_range.1)));
+            if let Some(last) = runs.last_mut()
+                && last.bold == sp.bold
+                && last.italic == sp.italic
+            {
+                last.text.push_str(&piece);
+                if let Some((a, b)) = last.pdf_glyph_range {
+                    last.pdf_glyph_range = Some((a.min(sp.glyph_range.0), b.max(sp.glyph_range.1)));
+                }
+            } else {
+                runs.push(FlowRun {
+                    text: piece,
+                    bold: sp.bold,
+                    italic: sp.italic,
+                    code: false,
+                    strike: false,
+                    link: None,
+                    pdf_glyph_range: Some(sp.glyph_range),
+                });
             }
-        } else {
-            runs.push(FlowRun {
-                text: piece,
-                bold: line.bold,
-                italic: line.italic,
-                code: false,
-                strike: false,
-                link: None,
-                pdf_glyph_range: Some(line.glyph_range),
-            });
         }
     }
     (runs, bounds)

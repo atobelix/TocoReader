@@ -418,6 +418,9 @@ pub struct PdfCollection {
     pub pinned: bool,
     #[serde(default)]
     pub files: Vec<PathBuf>,
+    /// Portable document IDs of collection members (used for cross-machine backup/restore without private paths).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_doc_ids: Vec<String>,
 }
 
 impl PdfCollection {
@@ -515,6 +518,9 @@ pub struct DocViewState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paper_tone: Option<PaperTone>,
     pub status: ReadingStatus,
+    /// Source-level exact reading position (sentence/paragraph/page/image) for P0-02 precision resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<crate::locator::ContentLocator>,
 }
 
 impl Default for DocViewState {
@@ -531,6 +537,7 @@ impl Default for DocViewState {
             reading_mode: false,
             paper_tone: None,
             status: ReadingStatus::None,
+            locator: None,
         }
     }
 }
@@ -595,6 +602,8 @@ pub struct SavedSessionTab {
     pub crop_margins: bool,
     pub rotation_quarters: u8,
     pub reading_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<crate::locator::ContentLocator>,
 }
 
 impl Default for SavedSessionTab {
@@ -609,6 +618,7 @@ impl Default for SavedSessionTab {
             crop_margins: false,
             rotation_quarters: 0,
             reading_mode: false,
+            locator: None,
         }
     }
 }
@@ -701,6 +711,9 @@ pub struct AppSettings {
     pub auto_immersive: bool,
     /// Split pane width ratio (`0.25..=0.75`, draggable divider).
     pub split_ratio: f32,
+    /// Per-file manual text encoding overrides (`canonical_path_key -> encoding_key`) for MD/TXT (Q19).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub text_encodings: HashMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -747,11 +760,34 @@ impl Default for AppSettings {
             doc_states_order: Vec::new(),
             auto_immersive: true,
             split_ratio: 0.48,
+            text_encodings: HashMap::new(),
         }
     }
 }
 
 impl AppSettings {
+    pub fn encoding_for_path(&self, path: &Path) -> crate::flow_doc::markdown::TextEncodingChoice {
+        let key = crate::persistence::canonical_path_key(path);
+        self.text_encodings
+            .get(&key)
+            .map(|k| crate::flow_doc::markdown::TextEncodingChoice::from_key(k))
+            .unwrap_or_default()
+    }
+
+    pub fn set_encoding_for_path(
+        &mut self,
+        path: &Path,
+        choice: crate::flow_doc::markdown::TextEncodingChoice,
+    ) {
+        let key = crate::persistence::canonical_path_key(path);
+        if choice == crate::flow_doc::markdown::TextEncodingChoice::Auto {
+            self.text_encodings.remove(&key);
+        } else {
+            self.text_encodings.insert(key, choice.key().to_owned());
+        }
+        self.save();
+    }
+
     pub fn config_path() -> Option<PathBuf> {
         Some(crate::paths::settings_file())
     }
@@ -803,15 +839,7 @@ impl AppSettings {
                 let _ = std::fs::create_dir_all(parent);
             }
             if let Ok(json) = serde_json::to_string_pretty(self) {
-                let tmp = path.with_extension(format!("json.tmp_{}", std::process::id()));
-                if std::fs::write(&tmp, &json).is_ok() {
-                    if std::fs::rename(&tmp, &path).is_err() {
-                        let _ = std::fs::write(&path, &json);
-                        let _ = std::fs::remove_file(&tmp);
-                    }
-                } else {
-                    let _ = std::fs::write(&path, &json);
-                }
+                let _ = crate::persistence::write_atomic_verified(&path, json.as_bytes());
             }
         }
     }
@@ -846,7 +874,15 @@ impl AppSettings {
                 ReadingStatus::Reading
             };
         }
-        self.remember_page(path, state.page);
+        if !self.remember_last_page {
+            // Keep visual prefs (zoom, layout, paper tone, status) while respecting user privacy/setting
+            // to NOT remember reading position or quote excerpts!
+            state.page = 0;
+            state.scroll_y = 0.0;
+            state.locator = None;
+        } else {
+            self.remember_page(path, state.page);
+        }
         self.doc_states_order.retain(|k| k != &key);
         self.doc_states_order.push(key.clone());
         self.doc_states.insert(key, state);
@@ -923,6 +959,7 @@ impl AppSettings {
             paint: if paint.is_empty() { "6".into() } else { paint },
             pinned: false,
             files: Vec::new(),
+            member_doc_ids: Vec::new(),
         });
         self.save();
         id
@@ -1075,6 +1112,23 @@ impl AppSettings {
             .or_else(|| path.file_name())
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or(key)
+    }
+
+    pub fn all_known_file_paths(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for p in self
+            .pinned_files
+            .iter()
+            .chain(self.library_default_files.iter())
+            .chain(self.collections.iter().flat_map(|c| c.files.iter()))
+            .chain(self.recent_files.iter())
+        {
+            if seen.insert(p.clone()) {
+                out.push(p.clone());
+            }
+        }
+        out
     }
 
     pub fn collection_for_path(&self, path: &Path) -> Option<&PdfCollection> {

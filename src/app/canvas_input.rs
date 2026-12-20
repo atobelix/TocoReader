@@ -394,8 +394,21 @@ impl TocoReaderApp {
                         None
                     };
                     if let Some(target) = clicked_link {
+                        let is_en = self.settings.language.resolve() == ResolvedLang::EnUs;
+                        let now_t = ui.ctx().input(|i| i.time);
                         match target {
                             LinkTarget::Page { page, y_norm, .. } => {
+                                let cur_y = tab.current_view_center_y_norm();
+                                let far_jump = page != tab.current_page
+                                    || y_norm.is_some_and(|y| (y - cur_y).abs() > 0.32);
+                                if far_jump {
+                                    tab.arm_return_prompt(
+                                        ReturnPromptKind::JumpOrigin,
+                                        page,
+                                        now_t,
+                                        is_en,
+                                    );
+                                }
                                 if let Some(y) = y_norm {
                                     tab.jump_to_target_with_history(page, y);
                                 } else {

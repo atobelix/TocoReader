@@ -192,6 +192,7 @@ impl TocoReaderApp {
         let mut cancel_file_alias = false;
         let mut toggle_col_collapse: Option<String> = None;
         let mut toggle_col_full: Option<String> = None;
+        let mut hovered_file_row: Option<(PathBuf, Rect)> = None;
 
         ScrollArea::vertical()
             .id_salt("lib_panel_scroll")
@@ -288,11 +289,18 @@ impl TocoReaderApp {
                                          editing_file_alias: &Option<PathBuf>,
                                          editing_file_alias_buf: &mut String| {
                     let label = settings.display_label_for_path(path);
-                    if !q.is_empty() && !label.to_lowercase().contains(&q) {
+                    let raw_fname = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
+                    if !q.is_empty()
+                        && !label.to_lowercase().contains(&q)
+                        && !raw_fname.contains(&q)
+                    {
                         return;
                     }
                     let w = ui.available_width();
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
                     let more_rect = Rect::from_center_size(
                         Pos2::new(rect.right() - 14.0, rect.center().y),
                         Vec2::splat(22.0),
@@ -395,33 +403,7 @@ impl TocoReaderApp {
                         }
                     } else {
                         let font = body();
-                        let is_en_row = settings.language.resolve() == ResolvedLang::EnUs;
-                        let status_badge: Option<(String, Color32)> =
-                            settings.get_doc_state(path).and_then(|ds| {
-                                match ds.status {
-                                    crate::settings::ReadingStatus::Finished => Some((
-                                        if is_en_row { "Done".into() } else { "已读".into() },
-                                        AnnoColor::Sage.swatch(),
-                                    )),
-                                    crate::settings::ReadingStatus::ToRead => Some((
-                                        if is_en_row { "Queue".into() } else { "待读".into() },
-                                        pal.ink_muted,
-                                    )),
-                                    crate::settings::ReadingStatus::Reading if ds.total_pages > 1 => {
-                                        let pct = (((ds.page + 1) as f32 / ds.total_pages as f32) * 100.0)
-                                            .round()
-                                            .clamp(1.0, 99.0) as i32;
-                                        Some((format!("{pct}%"), pal.accent_ink))
-                                    }
-                                    crate::settings::ReadingStatus::Reading => Some((
-                                        if is_en_row { "Reading".into() } else { "在读".into() },
-                                        pal.accent_ink,
-                                    )),
-                                    crate::settings::ReadingStatus::None => None,
-                                }
-                            });
-                        let badge_w = if !hovered && status_badge.is_some() { 34.0 } else { 0.0 };
-                        let right_pad = if hovered { 28.0 } else { 10.0 + badge_w };
+                        let right_pad = if hovered { 28.0 } else { 10.0 };
                         let max_w = (rect.width() - indent - right_pad).max(20.0);
                         let disp = truncate_to_width(p, &label, &font, max_w);
                         p.text(
@@ -437,17 +419,6 @@ impl TocoReaderApp {
                                 lerp_color(pal.ink_secondary, pal.ink_primary, 0.35 + hov * 0.65)
                             },
                         );
-                        if !hovered
-                            && let Some((badge_txt, badge_col)) = status_badge
-                        {
-                            p.text(
-                                Pos2::new(rect.right() - 10.0, rect.center().y),
-                                Align2::RIGHT_CENTER,
-                                badge_txt,
-                                tabular_caption(),
-                                with_alpha_factor(badge_col, 0.80),
-                            );
-                        }
 
                         if hovered {
                             paint_icon(
@@ -461,6 +432,9 @@ impl TocoReaderApp {
                                 },
                             );
                         }
+                        if resp.hovered() && !more_resp.hovered() && cur_menu.is_none() {
+                            hovered_file_row = Some((path.clone(), rect));
+                        }
                     }
 
                     if more_resp.clicked() {
@@ -471,7 +445,7 @@ impl TocoReaderApp {
                                 path: path.clone(),
                                 pos: Pos2::new(more_rect.right() + 6.0, more_rect.top()),
                                 trigger: more_rect,
-                                show_move_submenu: false,
+                                submenu: FileMenuSubmenu::None,
                             }));
                         }
                     } else if resp.secondary_clicked() {
@@ -480,7 +454,7 @@ impl TocoReaderApp {
                                 path: path.clone(),
                                 pos,
                                 trigger: Rect::NOTHING,
-                                show_move_submenu: false,
+                                submenu: FileMenuSubmenu::None,
                             }));
                         }
                     } else if resp.clicked() && editing_file_alias.as_ref() != Some(path) {
@@ -903,8 +877,237 @@ impl TocoReaderApp {
             self.library_menu = req;
         }
         if let Some(p) = open_file_req {
+            self.library_hover_card = None;
             self.open_file_path(p);
         }
+
+        // Delayed Plinth/Notion-style hover detail card next to the hovered sidebar book row
+        let now_t = ui.ctx().input(|i| i.time);
+        if self.library_menu.is_some()
+            || self.has_blocking_overlay()
+            || self.editing_file_alias.is_some()
+        {
+            self.library_hover_card = None;
+        } else if let Some((hpath, hrect)) = hovered_file_row {
+            let same = self
+                .library_hover_card
+                .as_ref()
+                .is_some_and(|(p, _, _)| p == &hpath);
+            if same {
+                if let Some((_, ref mut r, _)) = self.library_hover_card {
+                    *r = hrect;
+                }
+            } else {
+                self.library_hover_card = Some((hpath, hrect, now_t));
+            }
+            if let Some((ref hp, hr, since)) = self.library_hover_card.clone() {
+                if now_t - since >= 0.28 {
+                    self.show_library_hover_card(ui.ctx(), pal, hp, hr);
+                } else {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(60));
+                }
+            }
+        } else {
+            self.library_hover_card = None;
+        }
+    }
+
+    /// Quiet elevated hover card appearing right beside a hovered sidebar file row:
+    /// shows full untruncated title + format tag on top, and reading progress + collection/folder/size below.
+    fn show_library_hover_card(
+        &self,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+        path: &PathBuf,
+        row_rect: Rect,
+    ) {
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let screen = ctx.content_rect();
+        let card_w = 276.0f32.min((screen.width() - row_rect.right() - 24.0).max(200.0));
+        let px = (row_rect.right() + 12.0).clamp(8.0, (screen.right() - card_w - 10.0).max(8.0));
+        let py = (row_rect.top() - 4.0)
+            .clamp(TITLEBAR_HEIGHT + 8.0, (screen.bottom() - 126.0).max(TITLEBAR_HEIGHT + 8.0));
+
+        let title = self.settings.display_label_for_path(path);
+        let fmt_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("DOC")
+            .to_ascii_uppercase();
+        let doc_st = self.settings.get_doc_state(path);
+        let (prog_frac, status_txt): (f32, String) = match doc_st {
+            Some(ds) if ds.status == crate::settings::ReadingStatus::Finished => (
+                1.0,
+                if is_en { "Finished".into() } else { "已读完".into() },
+            ),
+            Some(ds) if ds.total_pages > 1 => {
+                let frac = ((ds.page + 1) as f32 / ds.total_pages as f32).clamp(0.0, 1.0);
+                let pct = (frac * 100.0).round().clamp(1.0, 100.0) as i32;
+                let s = if is_en {
+                    format!("Page {} / {} ({pct}%)", ds.page + 1, ds.total_pages)
+                } else {
+                    format!("读至第 {} / {} 页 · {pct}%", ds.page + 1, ds.total_pages)
+                };
+                (frac, s)
+            }
+            Some(ds) if ds.status == crate::settings::ReadingStatus::ToRead => (
+                0.0,
+                if is_en { "Queued to read".into() } else { "待读".into() },
+            ),
+            _ => (
+                0.0,
+                if is_en { "Not started".into() } else { "尚未开始阅读".into() },
+            ),
+        };
+        let open_note_cnt = self
+            .tabs
+            .iter()
+            .find(|tb| {
+                tb.meta
+                    .as_ref()
+                    .and_then(|m| m.path.as_ref())
+                    .is_some_and(|p| p == path)
+            })
+            .map(|tb| tb.annotations.items.len());
+        let col_name = self.settings.collection_for_path(path).map(|c| c.name.clone());
+        let parent_dir = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string());
+        let size_str = std::fs::metadata(path)
+            .ok()
+            .map(|m| format_file_size(m.len()));
+
+        let mut meta_parts: Vec<String> = Vec::new();
+        if let Some(c) = col_name.or(parent_dir)
+            && !c.trim().is_empty()
+        {
+            meta_parts.push(c);
+        }
+        if let Some(sz) = size_str {
+            meta_parts.push(sz);
+        }
+        if let Some(n) = open_note_cnt
+            && n > 0
+        {
+            meta_parts.push(if is_en {
+                format!("{n} notes")
+            } else {
+                format!("{n} 条批注")
+            });
+        }
+        let meta_line = meta_parts.join("  ·  ");
+
+        egui::Area::new(Id::new("tocoreader_lib_hover_card"))
+            .order(Order::Tooltip)
+            .interactable(false)
+            .fixed_pos(Pos2::new(px.round(), py.round()))
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(pal.bg_dropdown)
+                    .corner_radius(CornerRadius::same(12))
+                    .stroke(Stroke::new(1.0, pal.dropdown_border))
+                    .shadow(pal.popover_shadow)
+                    .inner_margin(Margin::symmetric(14, 11))
+                    .show(ui, |ui| {
+                        let inner_w = card_w - 28.0;
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing.y = 7.0;
+
+                        // Header: full title (up to 2 lines) + subtle format badge
+                        ui.horizontal_top(|ui| {
+                            let badge_w = 38.0;
+                            let title_w = (inner_w - badge_w - 8.0).max(100.0);
+                            let mut job = egui::text::LayoutJob::default();
+                            job.wrap = egui::text::TextWrapping {
+                                max_width: title_w,
+                                max_rows: 2,
+                                ..Default::default()
+                            };
+                            job.append(
+                                &title,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: body(),
+                                    color: pal.ink_primary,
+                                    ..Default::default()
+                                },
+                            );
+                            let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+                            let (tr, _) = ui.allocate_exact_size(
+                                Vec2::new(title_w, galley.size().y.max(18.0)),
+                                Sense::hover(),
+                            );
+                            ui.painter().galley(tr.min, galley, pal.ink_primary);
+
+                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                let (br, _) = ui.allocate_exact_size(
+                                    Vec2::new(badge_w, 18.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect_filled(br, MICRO_RADIUS, pal.bg_subtle);
+                                ui.painter().text(
+                                    br.center(),
+                                    Align2::CENTER_CENTER,
+                                    &fmt_ext,
+                                    FontId::proportional(10.0),
+                                    pal.ink_muted,
+                                );
+                            });
+                        });
+
+                        hairline_h(ui, pal);
+
+                        // Row 1: Reading progress + thin bar
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                            paint_icon(ui.painter(), ir, Icon::Reading, pal.ink_muted);
+                            ui.label(
+                                RichText::new(&status_txt)
+                                    .font(tabular_caption())
+                                    .color(pal.ink_secondary),
+                            );
+                        });
+                        if prog_frac > 0.005 {
+                            let (pr, _) = ui.allocate_exact_size(
+                                Vec2::new(inner_w, 3.0),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(pr, 1.5, pal.bg_subtle);
+                            let fw = (inner_w * prog_frac).clamp(4.0, inner_w);
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(pr.min, Vec2::new(fw, 3.0)),
+                                1.5,
+                                if prog_frac >= 0.999 {
+                                    AnnoColor::Sage.swatch()
+                                } else {
+                                    pal.brand_accent
+                                },
+                            );
+                        }
+
+                        // Row 2: Collection / folder, file size & note count
+                        if !meta_line.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (ir, _) =
+                                    ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                                paint_icon(ui.painter(), ir, Icon::FolderOpen, pal.ink_muted);
+                                let shown = truncate_to_width(
+                                    ui.painter(),
+                                    &meta_line,
+                                    &caption(),
+                                    (inner_w - 20.0).max(80.0),
+                                );
+                                ui.label(
+                                    RichText::new(shown).font(caption()).color(pal.ink_muted),
+                                );
+                            });
+                        }
+                    });
+            });
     }
 
     /// Folio-inspired New/Edit Category Modal (strictly faithful to `分类添加面板/index.html`):
@@ -1802,7 +2005,7 @@ impl TocoReaderApp {
                                     let groups = category_catalog::ICON_GROUPS_ZH.len();
                                     let seg_w = (inner_w - 6.0) / groups as f32;
                                     let seg_active_bg = if pal.dark {
-                                        Color32::from_rgb(72, 72, 75)
+                                        Color32::from_gray(72)
                                     } else {
                                         Color32::WHITE
                                     };
@@ -2014,6 +2217,7 @@ impl TocoReaderApp {
         let mut close = false;
         let mut next_menu: Option<LibraryMenuKind> = None;
         let mut sub_anchor: Option<Pos2> = None;
+        let mut active_file_sub = FileMenuSubmenu::None;
 
         let menu_w = if is_en { 236.0 } else { 200.0 };
         let (base_pos, trigger_rect) = match &menu {
@@ -2107,7 +2311,7 @@ impl TocoReaderApp {
                                 path,
                                 pos: mpos,
                                 trigger,
-                                show_move_submenu,
+                                submenu,
                             } => {
                                 let is_pinned = self.settings.is_file_pinned(path);
                                 if menu_row(
@@ -2127,115 +2331,65 @@ impl TocoReaderApp {
                                     close = true;
                                 }
 
-                                let (mr, mresp) = ui.allocate_exact_size(
-                                    Vec2::new(ui.available_width(), 34.0),
-                                    Sense::click(),
-                                );
-                                let mhov = ui.ctx().animate_bool_with_time(
-                                    Id::new("lib_move_row_hov"),
-                                    mresp.hovered() || *show_move_submenu,
-                                    0.09,
-                                );
-                                if mhov > 0.01 {
-                                    ui.painter().rect_filled(
-                                        mr,
-                                        POPOVER_ITEM_RADIUS,
-                                        with_alpha_factor(pal.hover_gray, mhov),
-                                    );
-                                }
-                                paint_icon(
-                                    ui.painter(),
-                                    Rect::from_center_size(
-                                        Pos2::new(mr.left() + 16.0, mr.center().y),
-                                        Vec2::splat(16.0),
-                                    ),
+                                // 1) Move to Category ▸ (reuses shared `menu_row_submenu` single source of truth)
+                                let move_open = *submenu == FileMenuSubmenu::MoveToCategory;
+                                let mresp = menu_row_submenu(
+                                    ui,
+                                    pal,
                                     Icon::Categorize,
-                                    lerp_color(pal.ink_secondary, pal.ink_primary, mhov),
-                                );
-                                ui.painter().text(
-                                    Pos2::new(mr.left() + 38.0, mr.center().y),
-                                    Align2::LEFT_CENTER,
                                     t.move_to_category,
-                                    body(),
-                                    pal.ink_primary,
-                                );
-                                paint_icon(
-                                    ui.painter(),
-                                    Rect::from_center_size(
-                                        Pos2::new(mr.right() - 12.0, mr.center().y),
-                                        Vec2::splat(12.0),
-                                    ),
-                                    Icon::ChevronRight,
-                                    pal.ink_muted,
+                                    move_open,
                                 );
                                 if mresp.hovered() || mresp.clicked() {
                                     next_menu = Some(LibraryMenuKind::File {
                                         path: path.clone(),
                                         pos: *mpos,
                                         trigger: *trigger,
-                                        show_move_submenu: true,
+                                        submenu: FileMenuSubmenu::MoveToCategory,
                                     });
                                 }
-                                if *show_move_submenu || mresp.hovered() {
-                                    sub_anchor =
-                                        Some(Pos2::new(pos.x + menu_w + 6.0, mr.top() - 8.0));
+                                if move_open || mresp.hovered() {
+                                    sub_anchor = Some(Pos2::new(
+                                        pos.x + menu_w + 6.0,
+                                        mresp.rect.top() - 8.0,
+                                    ));
+                                    active_file_sub = FileMenuSubmenu::MoveToCategory;
+                                }
+
+                                // 2) Reading Status ▸ (isomorphic submenu row using `menu_row_submenu`)
+                                let status_open = *submenu == FileMenuSubmenu::ReadingStatus;
+                                let sresp = menu_row_submenu(
+                                    ui,
+                                    pal,
+                                    Icon::Bookmark,
+                                    if is_en { "Reading Status" } else { "阅读状态" },
+                                    status_open,
+                                );
+                                if sresp.hovered() || sresp.clicked() {
+                                    next_menu = Some(LibraryMenuKind::File {
+                                        path: path.clone(),
+                                        pos: *mpos,
+                                        trigger: *trigger,
+                                        submenu: FileMenuSubmenu::ReadingStatus,
+                                    });
+                                }
+                                if status_open || sresp.hovered() {
+                                    sub_anchor = Some(Pos2::new(
+                                        pos.x + menu_w + 6.0,
+                                        sresp.rect.top() - 8.0,
+                                    ));
+                                    active_file_sub = FileMenuSubmenu::ReadingStatus;
                                 }
 
                                 hairline_h(ui, pal);
-                                // Compact Reading Status strip (`待读 / 在读 / 已读`)
-                                let cur_st = self
-                                    .settings
-                                    .get_doc_state(path)
-                                    .map_or(crate::settings::ReadingStatus::None, |d| d.status);
-                                ui.horizontal(|ui| {
-                                    ui.add_space(6.0);
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    for st in [
-                                        crate::settings::ReadingStatus::ToRead,
-                                        crate::settings::ReadingStatus::Reading,
-                                        crate::settings::ReadingStatus::Finished,
-                                    ] {
-                                        let active = cur_st == st;
-                                        let lbl = st.label_for(lang);
-                                        let (sr, sresp) = ui.allocate_exact_size(
-                                            Vec2::new(54.0, 24.0),
-                                            Sense::click(),
-                                        );
-                                        ui.painter().rect_filled(
-                                            sr,
-                                            CONTROL_RADIUS,
-                                            if active {
-                                                pal.brand_accent_soft
-                                            } else if sresp.hovered() {
-                                                pal.hover_gray
-                                            } else {
-                                                pal.bg_subtle
-                                            },
-                                        );
-                                        ui.painter().text(
-                                            sr.center(),
-                                            Align2::CENTER_CENTER,
-                                            lbl,
-                                            caption(),
-                                            if active { pal.accent_ink } else { pal.ink_secondary },
-                                        );
-                                        if sresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                            let next = if active {
-                                                crate::settings::ReadingStatus::None
-                                            } else {
-                                                st
-                                            };
-                                            self.settings.set_doc_status(path, next);
-                                            close = true;
-                                        }
-                                    }
+                                // Only offer "Open in Split View" when the user actually has an open main document!
+                                let has_main_doc = self.current_tab().is_some_and(|tb| {
+                                    !tb.is_blank && !tb.is_recent && !tb.is_note_wall && tb.meta.is_some()
                                 });
-                                hairline_h(ui, pal);
-                                if menu_row(ui, pal, Icon::SplitView, t.open_in_split, "") {
-                                    self.open_file_path(path.clone());
-                                    let idx = self.active_tab;
-                                    let pg = self.tabs[idx].current_page;
-                                    self.split_pane = Some(SplitPaneState::new(idx, pg, Some(pg)));
+                                if has_main_doc
+                                    && menu_row(ui, pal, Icon::SplitView, t.open_in_split, "")
+                                {
+                                    self.open_file_in_split(path.clone());
                                     close = true;
                                 }
                                 if menu_row(ui, pal, Icon::FolderOpen, t.reveal_in_explorer, "") {
@@ -2352,15 +2506,75 @@ impl TocoReaderApp {
                     });
             });
 
-        // Submenu
+        // Submenu (Move to Category OR Reading Status)
         let mut sub_rect: Option<Rect> = None;
         let move_path = match &menu {
-            LibraryMenuKind::File { path, .. } | LibraryMenuKind::RecentCard { path, .. } => {
+            LibraryMenuKind::File { path, .. } => Some(path.clone()),
+            LibraryMenuKind::RecentCard { path, .. } => {
+                active_file_sub = FileMenuSubmenu::MoveToCategory;
                 Some(path.clone())
             }
             _ => None,
         };
-        if let (Some(path), Some(spos)) = (move_path, sub_anchor) {
+        if let (Some(path), Some(spos)) = (move_path.as_ref(), sub_anchor)
+            && active_file_sub == FileMenuSubmenu::ReadingStatus
+        {
+            let sub_w = if is_en { 172.0 } else { 148.0 };
+            let clamped = Pos2::new(
+                spos.x.clamp(8.0, (screen.right() - sub_w - 8.0).max(8.0)),
+                spos.y.clamp(TITLEBAR_HEIGHT + 4.0, (screen.bottom() - 160.0).max(TITLEBAR_HEIGHT + 4.0)),
+            );
+            let cur_st = self
+                .settings
+                .get_doc_state(path)
+                .map_or(crate::settings::ReadingStatus::None, |d| d.status);
+            let sresp = egui::Area::new(Id::new("tocoreader_lib_status_submenu"))
+                .order(Order::Tooltip)
+                .fixed_pos(clamped)
+                .show(ctx, |ui| {
+                    Frame::NONE
+                        .fill(pal.bg_dropdown)
+                        .corner_radius(POPOVER_RADIUS)
+                        .stroke(Stroke::new(1.0, pal.dropdown_border))
+                        .shadow(pal.popover_shadow)
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(sub_w - 16.0);
+                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                            for st in [
+                                crate::settings::ReadingStatus::ToRead,
+                                crate::settings::ReadingStatus::Reading,
+                                crate::settings::ReadingStatus::Finished,
+                            ] {
+                                let active = cur_st == st;
+                                if menu_row_option(ui, pal, None, st.label_for(lang), active) {
+                                    let next = if active {
+                                        crate::settings::ReadingStatus::None
+                                    } else {
+                                        st
+                                    };
+                                    self.settings.set_doc_status(path, next);
+                                    close = true;
+                                }
+                            }
+                            if cur_st != crate::settings::ReadingStatus::None {
+                                hairline_h(ui, pal);
+                                if menu_row_option(
+                                    ui,
+                                    pal,
+                                    None,
+                                    if is_en { "Clear Status" } else { "清除状态" },
+                                    false,
+                                ) {
+                                    self.settings
+                                        .set_doc_status(path, crate::settings::ReadingStatus::None);
+                                    close = true;
+                                }
+                            }
+                        });
+                });
+            sub_rect = Some(sresp.response.rect);
+        } else if let (Some(path), Some(spos)) = (move_path, sub_anchor) {
             let sub_w = if is_en { 232.0 } else { 196.0 };
             let clamped = Pos2::new(
                 spos.x.clamp(8.0, (screen.right() - sub_w - 8.0).max(8.0)),

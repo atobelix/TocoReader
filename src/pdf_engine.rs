@@ -86,6 +86,8 @@ pub struct PageText {
     lower_byte_to_orig: Vec<u32>,
     /// True when the page has no selectable text glyphs but contains a large full-page raster scan.
     pub is_scanned_image: bool,
+    /// Fast content hash of `full_text` so open-tab search caches invalidate immediately on text change (A38).
+    pub text_hash: u64,
 }
 
 impl PageText {
@@ -149,6 +151,12 @@ impl PageText {
         }
 
         let is_scanned_image = glyphs.is_empty() && has_large_image;
+        let text_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            full_text.hash(&mut h);
+            h.finish()
+        };
         Self {
             glyph_text_buf,
             glyphs,
@@ -157,6 +165,7 @@ impl PageText {
             lower_text,
             lower_byte_to_orig,
             is_scanned_image,
+            text_hash,
         }
     }
 
@@ -279,24 +288,31 @@ impl PageText {
         (lo, hi)
     }
 
+    /// Normalized full-text search sharing the EXACT same normalization kernel as closed-book search (A39):
+    /// matches fullwidth/halfwidth ASCII, CJK spaces, soft hyphens, zero-width chars, and smart punctuation!
     pub fn search(&self, query_lower: &str) -> Vec<(String, Vec<NormRect>)> {
-        if query_lower.is_empty() || self.lower_text.is_empty() {
+        if query_lower.is_empty() || self.full_text.is_empty() {
             return Vec::new();
         }
-        let mut results = Vec::new();
-        let mut search_from = 0usize;
-        while let Some(rel) = self.lower_text[search_from..].find(query_lower) {
-            let l_start = search_from + rel;
-            let l_end = l_start + query_lower.len();
-            if l_start >= self.lower_byte_to_orig.len() {
-                break;
-            }
-            let o_start = self.lower_byte_to_orig[l_start] as usize;
-            let o_end = if l_end < self.lower_byte_to_orig.len() {
-                self.lower_byte_to_orig[l_end] as usize
-            } else {
-                self.full_text.len()
-            };
+        let matches = crate::locator::find_normalized_matches_limited(
+            &self.full_text,
+            query_lower,
+            Some(120),
+        );
+        if matches.is_empty() {
+            return Vec::new();
+        }
+        let char_bytes: Vec<usize> = self
+            .full_text
+            .char_indices()
+            .map(|(b, _)| b)
+            .chain(std::iter::once(self.full_text.len()))
+            .collect();
+        let total_chars = char_bytes.len().saturating_sub(1);
+        let mut results = Vec::with_capacity(matches.len());
+        for (c0, c1) in matches {
+            let o_start = char_bytes[c0.min(total_chars)];
+            let o_end = char_bytes[c1.min(total_chars)];
 
             // Binary search the first span whose end byte exceeds `o_start` -> O(log N)
             let start_idx = self
@@ -321,10 +337,6 @@ impl PageText {
                 let (_, rects) = self.slice_text_and_rects(lo, hi);
                 let snippet = build_snippet(&self.full_text, o_start, o_end);
                 results.push((snippet, rects));
-            }
-            search_from = l_end.max(l_start + 1);
-            if results.len() >= 120 {
-                break;
             }
         }
         results
@@ -2343,9 +2355,14 @@ impl<'a> Device<'a> for TextAndImageExtractorDevice {
 
             let combined: Affine = props.transform * pg.transform();
             let coeffs = combined.as_coeffs();
+            let scale_x = (coeffs[0] * coeffs[0] + coeffs[1] * coeffs[1]).sqrt();
             let scale_y = (coeffs[2] * coeffs[2] + coeffs[3] * coeffs[3]).sqrt();
             let font_size_pt = (scale_y * 1000.0).clamp(5.0, 96.0) as f32;
-            let italic = scale_y > 1e-6 && (coeffs[2].abs() / scale_y) > 0.14;
+            // Detect 90°/270° vertical margin watermarks (e.g. Wiley/AGU/IEEE/arXiv download stamps)
+            // and diagonal watermarks directly from the glyph baseline vector `(coeffs[0], coeffs[1])`.
+            let rotated = scale_x > 1e-6 && coeffs[1].abs() > coeffs[0].abs() * 0.45;
+            // Only classify upright horizontal text with oblique shear as italic — NEVER rotated text!
+            let italic = !rotated && scale_y > 1e-6 && (coeffs[2].abs() / scale_y) > 0.14;
             let bbox_local = match &**pg {
                 Glyph::Outline(og) => {
                     let adv = og.advance_width().unwrap_or(550.0) as f64;
@@ -2397,6 +2414,7 @@ impl<'a> Device<'a> for TextAndImageExtractorDevice {
                         font_size_pt,
                         bold: mode_bold,
                         italic,
+                        rotated,
                     },
                 ));
             }

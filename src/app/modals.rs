@@ -151,7 +151,13 @@ impl TocoReaderApp {
                                 ));
                             }
                             rows.push((
-                                t.prop_pdf_version,
+                                if meta.kind == DocumentKind::Pdf {
+                                    t.prop_pdf_version
+                                } else if is_en {
+                                    "Format"
+                                } else {
+                                    "文件格式"
+                                },
                                 if meta.kind == DocumentKind::Pdf {
                                     meta.pdf_version.clone()
                                 } else {
@@ -273,7 +279,7 @@ impl TocoReaderApp {
     }
 
     pub(super) fn show_close_confirm_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
-        let Some(pending) = self.pending_close else {
+        let Some(pending) = self.pending_close.clone() else {
             return;
         };
         let screen = ctx.content_rect();
@@ -292,29 +298,69 @@ impl TocoReaderApp {
         let lang = self.lang();
         let t = strings(lang);
         let is_en = lang == ResolvedLang::EnUs;
-        let w = 420.0f32.min(screen.width() - 48.0);
-        let h = 168.0;
+        let PendingClose::Tabs {
+            doc_ids,
+            close_window_after,
+            save_errors,
+        } = pending;
+        let doc_names: Vec<String> = doc_ids
+            .iter()
+            .filter_map(|&did| {
+                self.tabs
+                    .iter()
+                    .find(|tb| tb.doc_id == did)
+                    .map(|tb| tb.display_name().to_owned())
+            })
+            .collect();
+        let has_errors = !save_errors.is_empty();
+        let w = 468.0f32.min(screen.width() - 48.0);
+        let h = if has_errors {
+            (224.0 + (save_errors.len().min(4) as f32) * 28.0).min(screen.height() - 60.0)
+        } else if doc_names.len() > 1 {
+            (188.0 + (doc_names.len().min(5) as f32) * 20.0).min(screen.height() - 60.0)
+        } else {
+            174.0
+        };
         let pos = Pos2::new(
             (screen.center().x - w * 0.5).round(),
             (screen.center().y - h * 0.5).round(),
         );
-        let msg = match pending {
-            PendingClose::Tab(idx) => {
-                let name = self
-                    .tabs
-                    .get(idx)
-                    .map(|t| t.display_name().to_owned())
-                    .unwrap_or_else(|| if is_en { "this document" } else { "当前文档" }.into());
-                if is_en {
-                    format!("Save annotation changes to \"{name}\"?")
-                } else {
-                    format!("是否保存对「{name}」的标注修改？")
-                }
+        let title_str = if has_errors {
+            if is_en {
+                "Unable to Save Some Notes"
+            } else {
+                "部分批注无法写入原文件夹"
             }
-            PendingClose::Window => t.save_changes_window.to_owned(),
+        } else {
+            t.save_changes_title
+        };
+        let msg = if has_errors {
+            if is_en {
+                "Your latest notes are still kept safely in this window. Retry, export a backup copy, or continue editing."
+            } else {
+                "最新笔记仍安全保留在当前窗口中。您可以重试、另存批注副本或继续编辑。"
+            }
+            .to_owned()
+        } else if doc_names.len() == 1 && !close_window_after {
+            let name = &doc_names[0];
+            if is_en {
+                format!("Save annotation changes to \"{name}\"?")
+            } else {
+                format!("是否保存对「{name}」的未保存标注修改？")
+            }
+        } else if is_en {
+            format!(
+                "Save unsaved annotation changes across {} document(s)?",
+                doc_names.len()
+            )
+        } else {
+            format!(
+                "以下 {} 个文档有尚未写入磁盘的标注修改，是否先保存？",
+                doc_names.len()
+            )
         };
 
-        let mut action: Option<u8> = None; // 0=cancel, 1=discard, 2=save
+        let mut action: Option<u8> = None; // 0=cancel, 1=discard, 2=save/retry, 3=save_backup_copy
         egui::Area::new(Id::new("close_confirm_modal"))
             .order(Order::Foreground)
             .fixed_pos(pos)
@@ -328,36 +374,76 @@ impl TocoReaderApp {
                     .show(ui, |ui| {
                         ui.set_min_size(Vec2::new(w - 44.0, h - 44.0));
                         ui.set_max_size(Vec2::new(w - 44.0, h - 44.0));
-                        ui.spacing_mut().item_spacing.y = 10.0;
+                        ui.spacing_mut().item_spacing.y = 8.0;
                         ui.label(
-                            RichText::new(t.save_changes_title)
+                            RichText::new(title_str)
                                 .font(heading(16.0))
                                 .color(pal.ink_primary),
                         );
                         ui.label(RichText::new(&msg).font(body()).color(pal.ink_secondary));
-                        ui.add_space(10.0);
+
+                        if has_errors {
+                            for (_, name, err) in save_errors.iter().take(4) {
+                                ui.label(
+                                    RichText::new(format!("• {name}：{err}"))
+                                        .font(caption())
+                                        .color(Color32::from_rgb(212, 76, 76)),
+                                );
+                            }
+                        } else if doc_names.len() > 1 {
+                            for name in doc_names.iter().take(5) {
+                                ui.label(
+                                    RichText::new(format!("• {name}"))
+                                        .font(caption())
+                                        .color(pal.ink_muted),
+                                );
+                            }
+                        }
+
+                        ui.add_space(6.0);
 
                         let measure = |lbl: &str| {
                             (ui.painter()
                                 .layout_no_wrap(lbl.to_owned(), body(), pal.ink_primary)
                                 .size()
                                 .x
-                                + 32.0)
-                                .max(84.0)
+                                + 28.0)
+                                .max(78.0)
                         };
-                        let w_save = measure(t.save);
-                        let w_dont = measure(t.dont_save);
-                        let w_cancel = measure(t.cancel);
+                        let save_lbl = if has_errors {
+                            if is_en { "Retry" } else { "重试" }
+                        } else {
+                            t.save
+                        };
+                        let cancel_lbl = if has_errors {
+                            if is_en { "Keep Editing" } else { "继续编辑" }
+                        } else {
+                            t.cancel
+                        };
+                        let discard_lbl = if has_errors {
+                            if is_en { "Discard & Close" } else { "放弃修改" }
+                        } else {
+                            t.dont_save
+                        };
+                        let backup_lbl = if is_en { "Save Backup" } else { "另存副本" };
+
+                        let w_save = measure(save_lbl);
+                        let w_backup = measure(backup_lbl);
+                        let w_discard = measure(discard_lbl);
+                        let w_cancel = measure(cancel_lbl);
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            if dialog_button(ui, pal, t.save, true, w_save) {
+                            if dialog_button(ui, pal, save_lbl, true, w_save) {
                                 action = Some(2);
                             }
-                            if dialog_button(ui, pal, t.dont_save, false, w_dont) {
+                            if has_errors && dialog_button(ui, pal, backup_lbl, false, w_backup) {
+                                action = Some(3);
+                            }
+                            if dialog_button(ui, pal, discard_lbl, false, w_discard) {
                                 action = Some(1);
                             }
-                            if dialog_button(ui, pal, t.cancel, false, w_cancel) {
+                            if dialog_button(ui, pal, cancel_lbl, false, w_cancel) {
                                 action = Some(0);
                             }
                         });
@@ -366,29 +452,38 @@ impl TocoReaderApp {
 
         match action {
             Some(0) => self.pending_close = None,
-            Some(1) => {
-                self.pending_close = None;
-                match pending {
-                    PendingClose::Tab(idx) => self.close_tab_now(idx, false),
-                    PendingClose::Window => {
-                        for tab in &mut self.tabs {
-                            tab.discard_session_edits();
+            Some(1) => self.resolve_pending_close_discard(ctx, doc_ids, close_window_after),
+            Some(2) => self.resolve_pending_close_save(ctx, doc_ids, close_window_after),
+            Some(3) => {
+                if let Some(&first_id) = doc_ids.first()
+                    && let Some(pos) = self.tabs.iter().position(|tb| tb.doc_id == first_id)
+                {
+                    let name = self.tabs[pos].display_name().to_owned();
+                    let doc_path = self.tabs[pos].meta.as_ref().and_then(|m| m.path.clone());
+                    let store = self.tabs[pos].annotations.clone();
+                    if let Some(out) = rfd::FileDialog::new()
+                        .set_file_name(format!("{name}.tocoreader-backup.json"))
+                        .add_filter("TocoReader Backup", &["json"])
+                        .save_file()
+                    {
+                        match crate::persistence::export_single_book_backup(
+                            doc_path.as_deref(),
+                            &name,
+                            &store,
+                            &out,
+                        ) {
+                            Ok((assets, _)) => {
+                                self.show_toast(
+                                    ctx,
+                                    if is_en {
+                                        format!("Saved verifiable backup ({assets} assets)")
+                                    } else {
+                                        format!("已另存可恢复备份副本（含 {assets} 张附件）")
+                                    },
+                                );
+                            }
+                            Err(e) => self.show_toast(ctx, e),
                         }
-                        self.allow_window_close = true;
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
-                    }
-                }
-            }
-            Some(2) => {
-                self.pending_close = None;
-                match pending {
-                    PendingClose::Tab(idx) => self.close_tab_now(idx, true),
-                    PendingClose::Window => {
-                        for tab in &mut self.tabs {
-                            tab.force_save();
-                        }
-                        self.allow_window_close = true;
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
                     }
                 }
             }
@@ -1192,6 +1287,1275 @@ impl TocoReaderApp {
             self.cancel_password_prompt();
         } else if submit {
             self.submit_password_prompt(ctx);
+        }
+    }
+
+    /// Quiet inline status banner (P0-01 & P0-05): ONLY shown when the current document has an
+    /// active save warning/error, a read-only recovery notice (corrupt/mirror/diverged/draft),
+    /// or an incomplete staged PDF write-back. Never interrupts normal clean reading!
+    pub(super) fn show_doc_status_banner(&mut self, ui: &mut Ui, pal: &ThemePalette) {
+        let idx = self.active_tab;
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
+        if tab.is_blank || tab.is_note_wall || tab.is_recent || tab.save_banner_dismissed {
+            return;
+        }
+        let has_save_issue = tab.save_status.has_warning_or_error();
+        let has_inspect = tab.inspect_notice.is_some();
+        let has_staged = tab.staged_op_notice.is_some();
+        if !has_save_issue && !has_inspect && !has_staged {
+            return;
+        }
+
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let (msg, accent_col, show_retry, show_link_mirror) = if has_staged {
+            (
+                if is_en {
+                    "PDF file was updated, but annotation linkage did not finish — click Retry or inspect backup."
+                } else {
+                    "PDF 已更新，但批注关联尚未完成 — 可点击「修复关联」或查看原件备份。"
+                }
+                .to_owned(),
+                Color32::from_rgb(214, 148, 36),
+                true,
+                false,
+            )
+        } else if has_save_issue {
+            match &tab.save_status {
+                DocSaveStatus::Saved {
+                    mirror_warning: Some(_),
+                    ..
+                } => (
+                    if is_en {
+                        "Annotations saved · Local backup did not update."
+                    } else {
+                        "批注已保存 · 本机备份未更新。"
+                    }
+                    .to_owned(),
+                    Color32::from_rgb(214, 148, 36),
+                    true,
+                    false,
+                ),
+                DocSaveStatus::DraftOnly { primary_error, .. } => (
+                    if is_en {
+                        format!("Saved to local draft only ({primary_error})")
+                    } else {
+                        format!("仅保存在本机草稿（{primary_error}）")
+                    },
+                    Color32::from_rgb(214, 148, 36),
+                    true,
+                    false,
+                ),
+                DocSaveStatus::Conflict { reason, .. } => (
+                    if is_en {
+                        format!("Sidecar changed externally — edits kept in local draft ({reason})")
+                    } else {
+                        format!("随书批注已有外部更新，当前修改已保全至本机草稿（{reason}）")
+                    },
+                    Color32::from_rgb(214, 148, 36),
+                    false,
+                    false,
+                ),
+                DocSaveStatus::Error { reason } => (
+                    if is_en {
+                        format!("Cannot write to folder — notes are kept in this window ({reason})")
+                    } else {
+                        format!("无法写入当前文件夹，笔记仍保留在此窗口（{reason}）")
+                    },
+                    Color32::from_rgb(216, 72, 72),
+                    true,
+                    false,
+                ),
+                _ => return,
+            }
+        } else {
+            match tab.inspect_notice.as_ref().unwrap() {
+                InspectResult::CorruptOrUnreadable {
+                    recoverable_mirror,
+                    history_count,
+                    ..
+                } => {
+                    let hint = if recoverable_mirror.is_some() || *history_count > 0 {
+                        if is_en {
+                            "Annotation file could not be read (original preserved). Recoverable local backup found."
+                        } else {
+                            "这本书的批注文件无法读取，原文件已保留。检测到可恢复的本机备份。"
+                        }
+                    } else if is_en {
+                        "Annotation file could not be read or uses a newer version. Original file preserved read-only."
+                    } else {
+                        "这本书的批注文件无法读取或来自较新版本，原文件已保留为只读。"
+                    };
+                    (hint.to_owned(), Color32::from_rgb(216, 72, 72), false, false)
+                }
+                InspectResult::RecoverableFromMirror { candidate, .. } => (
+                    if is_en {
+                        format!(
+                            "Found {} note(s) and {} bookmark(s) in local backup for this document (read-only preview).",
+                            candidate.item_count, candidate.bookmark_count
+                        )
+                    } else {
+                        format!(
+                            "从本机历史中找到匹配此书的 {} 条批注与 {} 个书签（当前只读预览，未改动磁盘）。",
+                            candidate.item_count, candidate.bookmark_count
+                        )
+                    },
+                    pal.brand_accent,
+                    false,
+                    true,
+                ),
+                InspectResult::Diverged { reason, .. } => (
+                    if is_en {
+                        format!("Annotation versions diverged ({reason}). Open Notes & Backups to compare.")
+                    } else {
+                        format!("{reason}，可在「批注与备份」中选择版本。")
+                    },
+                    Color32::from_rgb(214, 148, 36),
+                    false,
+                    false,
+                ),
+                InspectResult::EditionMismatch { sidecar_store, .. } => (
+                    if is_en {
+                        format!(
+                            "Document content changed — {} previous note(s) isolated read-only. Open Notes & Backups to review.",
+                            sidecar_store.items.len()
+                        )
+                    } else {
+                        format!(
+                            "当前文档内容已变化，已隔离 {} 条旧版批注（未写入磁盘）。可在「批注与备份」中查看或迁移。",
+                            sidecar_store.items.len()
+                        )
+                    },
+                    Color32::from_rgb(214, 148, 36),
+                    false,
+                    false,
+                ),
+                InspectResult::Loaded {
+                    newer_draft: Some(d),
+                    ..
+                } => (
+                    if is_en {
+                        format!(
+                            "Found an uncommitted local draft ({} notes). Open Notes & Backups to restore or discard.",
+                            d.item_count
+                        )
+                    } else {
+                        format!(
+                            "检测到一份未提交的本机草稿（{} 条批注），可在「批注与备份」中恢复或忽略。",
+                            d.item_count
+                        )
+                    },
+                    Color32::from_rgb(214, 148, 36),
+                    false,
+                    false,
+                ),
+                _ => return,
+            }
+        };
+
+        let ctx = ui.ctx().clone();
+        let mut do_retry = false;
+        let mut do_link_mirror = false;
+        let mut do_open_backup = false;
+        let mut do_dismiss = false;
+
+        egui::Panel::top("tocoreader_doc_status_banner")
+            .exact_size(34.0)
+            .show_separator_line(true)
+            .frame(
+                Frame::NONE
+                    .fill(with_alpha_factor(accent_col, if pal.dark { 0.14 } else { 0.09 }))
+                    .inner_margin(Margin::symmetric(14, 5)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(RichText::new(&msg).font(caption()).color(pal.ink_primary));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button_sized(
+                            ui,
+                            pal,
+                            Icon::Close,
+                            Vec2::splat(22.0),
+                            11.0,
+                            false,
+                            true,
+                            if is_en { "Dismiss" } else { "收起提示" },
+                        )
+                        .clicked()
+                        {
+                            do_dismiss = true;
+                        }
+                        if inline_pill_button(
+                            ui,
+                            pal,
+                            if is_en { "Notes & Backups" } else { "批注与备份" },
+                            false,
+                        ) {
+                            do_open_backup = true;
+                        }
+                        if show_link_mirror
+                            && inline_pill_button(
+                                ui,
+                                pal,
+                                if is_en { "Link to This Book" } else { "关联到这本书" },
+                                true,
+                            )
+                        {
+                            do_link_mirror = true;
+                        }
+                        if show_retry
+                            && inline_pill_button(
+                                ui,
+                                pal,
+                                if is_en { "Retry" } else { "重试" },
+                                true,
+                            )
+                        {
+                            do_retry = true;
+                        }
+                    });
+                });
+            });
+
+        if do_retry {
+            if self.save_tab_explicit(&ctx, idx)
+                && let Some(mut j) = self.tabs[idx].staged_op_notice.take()
+            {
+                j.complete_and_cleanup();
+            }
+        } else if do_link_mirror {
+            if self.save_tab_explicit(&ctx, idx) {
+                self.tabs[idx].inspect_notice = None;
+            }
+        } else if do_open_backup {
+            self.backup_modal_open = true;
+        } else if do_dismiss {
+            self.tabs[idx].save_banner_dismissed = true;
+        }
+    }
+
+    /// User-facing "批注与备份" Recovery & Migration Modal (P0-05 Section 7.5).
+    pub(super) fn show_backup_recovery_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        if !self.backup_modal_open {
+            return;
+        }
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let screen = ctx.content_rect();
+        egui::Area::new(Id::new("backup_modal_backdrop"))
+            .order(Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(r, CornerRadius::ZERO, pal.modal_backdrop);
+                if resp.clicked() {
+                    self.backup_modal_open = false;
+                }
+            });
+
+        let w = 520.0f32.min(screen.width() - 48.0);
+        let max_h = (screen.height() - 80.0).clamp(320.0, 560.0);
+        let pos = Pos2::new(
+            (screen.center().x - w * 0.5).round(),
+            (screen.center().y - max_h * 0.5).round(),
+        );
+
+        let idx = self.active_tab;
+        let doc_path = self
+            .tabs
+            .get(idx)
+            .and_then(|tb| tb.meta.as_ref().and_then(|m| m.path.clone()));
+        let doc_name = self
+            .tabs
+            .get(idx)
+            .map(|tb| tb.display_name().to_owned())
+            .unwrap_or_default();
+        let save_status = self
+            .tabs
+            .get(idx)
+            .map(|tb| tb.save_status.clone())
+            .unwrap_or_default();
+        let inspect_notice = self
+            .tabs
+            .get(idx)
+            .and_then(|tb| tb.inspect_notice.clone());
+        let missing_assets = self
+            .tabs
+            .get(idx)
+            .map(|tb| tb.missing_assets.clone())
+            .unwrap_or_default();
+        let history = doc_path
+            .as_deref()
+            .map(crate::persistence::list_history_snapshots)
+            .unwrap_or_default();
+
+        let mut close_modal = false;
+        let mut do_export_book = false;
+        let mut do_export_lib = false;
+        let mut do_import_backup = false;
+        let mut do_confirm_import: Option<bool> = None; // Some(allow_cross_book_override)
+        let mut do_cancel_import = false;
+        let mut do_restore_history: Option<PathBuf> = None;
+        let mut do_use_mirror_store: Option<AnnotationStore> = None;
+        let mut do_use_draft_store: Option<AnnotationStore> = None;
+        let mut do_discard_draft = false;
+        let pending_plan_snap = self.pending_backup_import.clone();
+
+        egui::Area::new(Id::new("backup_recovery_modal"))
+            .order(Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(pal.bg_popover)
+                    .corner_radius(MODAL_RADIUS)
+                    .stroke(Stroke::new(1.0, pal.line_hair))
+                    .shadow(pal.popover_shadow)
+                    .inner_margin(Margin::same(22))
+                    .show(ui, |ui| {
+                        ui.set_width(w - 44.0);
+                        ui.spacing_mut().item_spacing.y = 10.0;
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(if is_en {
+                                    "Notes, Recovery & Backups"
+                                } else {
+                                    "批注与备份"
+                                })
+                                .font(heading(16.0))
+                                .color(pal.ink_primary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon_button_sized(
+                                    ui,
+                                    pal,
+                                    Icon::Close,
+                                    Vec2::splat(24.0),
+                                    12.0,
+                                    false,
+                                    true,
+                                    self.tr().close,
+                                )
+                                .clicked()
+                                {
+                                    close_modal = true;
+                                }
+                            });
+                        });
+
+                        ScrollArea::vertical()
+                            .max_height(max_h - 110.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 10.0;
+
+                                // 1) Current document persistence status
+                                if let Some(ref p) = doc_path {
+                                    let sidecar = AnnotationStore::sidecar_path(p);
+                                    let sidecar_name = sidecar
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_default();
+                                    ui.label(
+                                        RichText::new(&doc_name)
+                                            .font(body())
+                                            .color(pal.ink_primary),
+                                    );
+                                    let st_line = match &save_status {
+                                        DocSaveStatus::Clean => if is_en {
+                                            format!("Synced with {sidecar_name}")
+                                        } else {
+                                            format!("已与随书批注同步 · {sidecar_name}")
+                                        },
+                                        DocSaveStatus::Saved {
+                                            mirror_warning: None,
+                                            ..
+                                        } => if is_en {
+                                            format!("Saved & verified · {sidecar_name}")
+                                        } else {
+                                            format!("已安全保存 · {sidecar_name}")
+                                        },
+                                        DocSaveStatus::Saved {
+                                            mirror_warning: Some(w),
+                                            ..
+                                        } => if is_en {
+                                            format!("Saved · Local backup pending ({w})")
+                                        } else {
+                                            format!("已保存（本机备份待重试：{w}）")
+                                        },
+                                        DocSaveStatus::DraftOnly { primary_error, .. } => if is_en {
+                                            format!("Saved to local draft only ({primary_error})")
+                                        } else {
+                                            format!("仅保存在本机草稿（{primary_error}）")
+                                        },
+                                        DocSaveStatus::Conflict { reason, .. } => if is_en {
+                                            format!("Version conflict — edits kept in local draft ({reason})")
+                                        } else {
+                                            format!("版本冲突，修改已暂存本机草稿（{reason}）")
+                                        },
+                                        DocSaveStatus::Error { reason } => if is_en {
+                                            format!("Unable to write to disk ({reason})")
+                                        } else {
+                                            format!("未能写入磁盘（{reason}）")
+                                        },
+                                    };
+                                    ui.label(
+                                        RichText::new(st_line)
+                                            .font(caption())
+                                            .color(pal.ink_secondary),
+                                    )
+                                    .on_hover_text(sidecar.display().to_string());
+                                    if !missing_assets.is_empty() {
+                                        ui.label(
+                                            RichText::new(if is_en {
+                                                format!(
+                                                    "Missing {} attached image(s): {}",
+                                                    missing_assets.len(),
+                                                    missing_assets.join(", ")
+                                                )
+                                            } else {
+                                                format!(
+                                                    "缺少 {} 张批注附件图片：{}（文本笔记仍可正常阅读与编辑）",
+                                                    missing_assets.len(),
+                                                    missing_assets.join("、")
+                                                )
+                                            })
+                                            .font(caption())
+                                            .color(Color32::from_rgb(214, 148, 36)),
+                                        );
+                                    }
+                                }
+
+                                // 2) Contextual Recovery Card (Corrupt / Mirror / Diverged / Draft)
+                                if let Some(ref notice) = inspect_notice {
+                                    hairline_h(ui, pal);
+                                    match notice {
+                                        InspectResult::CorruptOrUnreadable {
+                                            detail,
+                                            recoverable_mirror,
+                                            newer_draft,
+                                            ..
+                                        } => {
+                                            ui.label(
+                                                RichText::new(if is_en {
+                                                    format!("Sidecar unreadable (original preserved): {detail}")
+                                                } else {
+                                                    format!("原批注文件无法读取（已保留原件）：{detail}")
+                                                })
+                                                .font(caption())
+                                                .color(Color32::from_rgb(216, 72, 72)),
+                                            );
+                                            if let Some(mc) = recoverable_mirror {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "本机备份含 {} 条批注、{} 个书签",
+                                                            mc.item_count, mc.bookmark_count
+                                                        ))
+                                                        .font(caption())
+                                                        .color(pal.ink_secondary),
+                                                    );
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            if inline_pill_button(
+                                                                ui,
+                                                                pal,
+                                                                if is_en {
+                                                                    "Load Backup"
+                                                                } else {
+                                                                    "加载本机备份"
+                                                                },
+                                                                true,
+                                                            ) {
+                                                                do_use_mirror_store =
+                                                                    Some(mc.store.clone());
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            }
+                                            if let Some(dc) = newer_draft {
+                                                let lbl = if is_en {
+                                                    format!("Restore Draft ({} notes)", dc.item_count)
+                                                } else {
+                                                    format!("恢复本机草稿（{} 条批注）", dc.item_count)
+                                                };
+                                                if inline_pill_button(ui, pal, &lbl, true) {
+                                                    do_use_draft_store = Some(dc.store.clone());
+                                                }
+                                            }
+                                        }
+                                        InspectResult::Diverged {
+                                            mirror_candidate,
+                                            reason,
+                                            ..
+                                        } => {
+                                            ui.label(
+                                                RichText::new(reason)
+                                                    .font(caption())
+                                                    .color(Color32::from_rgb(214, 148, 36)),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                let lbl = if is_en {
+                                                    format!(
+                                                        "Merge Backup ({} notes)",
+                                                        mirror_candidate.item_count
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "合并本机备份（{} 条批注）",
+                                                        mirror_candidate.item_count
+                                                    )
+                                                };
+                                                if inline_pill_button(ui, pal, &lbl, true) {
+                                                    do_use_mirror_store =
+                                                        Some(mirror_candidate.store.clone());
+                                                }
+                                            });
+                                        }
+                                        InspectResult::EditionMismatch {
+                                            sidecar_store,
+                                            ..
+                                        } => {
+                                            ui.label(
+                                                RichText::new(if is_en {
+                                                    format!(
+                                                        "File content changed at this path ({} note(s) from prior edition isolated read-only).",
+                                                        sidecar_store.items.len()
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "当前路径的文件内容已变更，已隔离旧版批注（{} 条）避免误绑。",
+                                                        sidecar_store.items.len()
+                                                    )
+                                                })
+                                                .font(caption())
+                                                .color(Color32::from_rgb(214, 148, 36)),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                if inline_pill_button(
+                                                    ui,
+                                                    pal,
+                                                    if is_en {
+                                                        "Relocate Old Notes"
+                                                    } else {
+                                                        "迁移旧版批注到当前文档"
+                                                    },
+                                                    true,
+                                                ) {
+                                                    do_use_mirror_store = Some(sidecar_store.clone());
+                                                }
+                                            });
+                                        }
+                                        InspectResult::Loaded {
+                                            newer_draft: Some(dc),
+                                            ..
+                                        } => {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "未提交本机草稿（{} 条批注）",
+                                                        dc.item_count
+                                                    ))
+                                                    .font(caption())
+                                                    .color(pal.ink_primary),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if inline_pill_button_danger(
+                                                            ui,
+                                                            pal,
+                                                            if is_en {
+                                                                "Discard"
+                                                            } else {
+                                                                "丢弃草稿"
+                                                            },
+                                                        ) {
+                                                            do_discard_draft = true;
+                                                        }
+                                                        if inline_pill_button(
+                                                            ui,
+                                                            pal,
+                                                            if is_en {
+                                                                "Restore Draft"
+                                                            } else {
+                                                                "恢复草稿"
+                                                            },
+                                                            true,
+                                                        ) {
+                                                            do_use_draft_store =
+                                                                Some(dc.store.clone());
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        }
+                                        _ => {}
+                                    }
+                                }
+
+                                // 3) Local version history snapshots
+                                if !history.is_empty() {
+                                    hairline_h(ui, pal);
+                                    ui.label(
+                                        RichText::new(if is_en {
+                                            format!("Local Version History ({})", history.len())
+                                        } else {
+                                            format!("本机版本历史（最近 {} 份）", history.len())
+                                        })
+                                        .font(body())
+                                        .color(pal.ink_primary),
+                                    );
+                                    for entry in history.iter().take(8) {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} · {} 条批注 / {} 书签",
+                                                    entry.label,
+                                                    entry.item_count,
+                                                    entry.bookmark_count
+                                                ))
+                                                .font(caption())
+                                                .color(pal.ink_secondary),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if inline_pill_button(
+                                                        ui,
+                                                        pal,
+                                                        if is_en {
+                                                            "Restore"
+                                                        } else {
+                                                            "恢复此版本"
+                                                        },
+                                                        false,
+                                                    ) {
+                                                        do_restore_history =
+                                                            Some(entry.path.clone());
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    }
+                                }
+
+                                // 4) Verifiable Single-Book & Full-Library Backup Export / Import
+                                hairline_h(ui, pal);
+                                ui.label(
+                                    RichText::new(if is_en {
+                                        "Verifiable Backup Packages (SHA-256 + Embedded Images)"
+                                    } else {
+                                        "可校验备份包（含 SHA-256 完整性校验与内嵌图片，与 Markdown 导出分离）"
+                                    })
+                                    .font(caption())
+                                    .color(pal.ink_muted),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                                    if doc_path.is_some()
+                                        && dialog_button(
+                                            ui,
+                                            pal,
+                                            if is_en {
+                                                "Export Book Backup"
+                                            } else {
+                                                "导出本书备份包"
+                                            },
+                                            false,
+                                            132.0,
+                                        )
+                                    {
+                                        do_export_book = true;
+                                    }
+                                    if dialog_button(
+                                        ui,
+                                        pal,
+                                        if is_en {
+                                            "Export Library Backup"
+                                        } else {
+                                            "导出整库备份包"
+                                        },
+                                        false,
+                                        132.0,
+                                    ) {
+                                        do_export_lib = true;
+                                    }
+                                    if dialog_button(
+                                        ui,
+                                        pal,
+                                        if is_en {
+                                            "Import Backup…"
+                                        } else {
+                                            "导入备份包…"
+                                        },
+                                        true,
+                                        118.0,
+                                    ) {
+                                        do_import_backup = true;
+                                    }
+                                });
+
+                                // 5) Read-only Backup Import Preview & Explicit Confirmation (P0-05 §changes)
+                                if let Some(ref plan) = pending_plan_snap {
+                                    hairline_h(ui, pal);
+                                    let is_mismatch = matches!(
+                                        plan.target_status,
+                                        crate::persistence::BackupTargetStatus::Mismatch { .. }
+                                    );
+                                    let border_col = if is_mismatch
+                                        || plan.target_sidecar_corrupt_or_diverged.is_some()
+                                    {
+                                        Color32::from_rgb(214, 148, 36)
+                                    } else {
+                                        pal.brand_accent
+                                    };
+                                    Frame::NONE
+                                        .fill(with_alpha_factor(
+                                            border_col,
+                                            if pal.dark { 0.12 } else { 0.07 },
+                                        ))
+                                        .corner_radius(CONTROL_RADIUS)
+                                        .stroke(Stroke::new(1.0, with_alpha_factor(border_col, 0.55)))
+                                        .inner_margin(Margin::same(10))
+                                        .show(ui, |ui| {
+                                            ui.spacing_mut().item_spacing.y = 6.0;
+                                            let src_label = plan
+                                                .bundle
+                                                .documents
+                                                .first()
+                                                .map(|d| d.display_name.as_str())
+                                                .unwrap_or("Backup");
+                                            ui.label(
+                                                RichText::new(if is_en {
+                                                    format!(
+                                                        "Import Preview ({} book(s), {} notes, {} bookmarks, {} images)",
+                                                        plan.bundle.documents.len(),
+                                                        plan.total_incoming_annotations,
+                                                        plan.total_incoming_bookmarks,
+                                                        plan.total_incoming_assets
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "导入预览（含 {} 本书，{} 条批注、{} 书签、{} 张图片）",
+                                                        plan.bundle.documents.len(),
+                                                        plan.total_incoming_annotations,
+                                                        plan.total_incoming_bookmarks,
+                                                        plan.total_incoming_assets
+                                                    )
+                                                })
+                                                .font(body())
+                                                .color(pal.ink_primary),
+                                            );
+                                            match &plan.target_status {
+                                                crate::persistence::BackupTargetStatus::ExactMatch => {
+                                                    let conflict_note = if plan.estimated_conflicts > 0 {
+                                                        if is_en {
+                                                            format!(" · {} edited conflict(s) (keep both)", plan.estimated_conflicts)
+                                                        } else {
+                                                            format!(" · {} 处修订冲突（保留两份）", plan.estimated_conflicts)
+                                                        }
+                                                    } else {
+                                                        String::new()
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(if is_en {
+                                                            format!(
+                                                                "Matched \"{src_label}\": +{} notes, +{} bookmarks ({} unchanged){conflict_note}",
+                                                                plan.estimated_new_annotations,
+                                                                plan.estimated_new_bookmarks,
+                                                                plan.estimated_duplicates
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "目标核对一致：「{src_label}」→ 预计新增 {} 条批注、{} 个书签（跳过 {} 条相同）{conflict_note}",
+                                                                plan.estimated_new_annotations,
+                                                                plan.estimated_new_bookmarks,
+                                                                plan.estimated_duplicates
+                                                            )
+                                                        })
+                                                        .font(caption())
+                                                        .color(pal.ink_secondary),
+                                                    );
+                                                }
+                                                crate::persistence::BackupTargetStatus::Mismatch {
+                                                    backup_book,
+                                                    target_book,
+                                                } => {
+                                                    ui.label(
+                                                        RichText::new(if is_en {
+                                                            format!(
+                                                                "Mismatch: backup is from \"{backup_book}\", but current document is \"{target_book}\". Blocked by default."
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "注意：备份来自「{backup_book}」，与当前打开的「{target_book}」内容身份不一致！默认不会写入当前书。"
+                                                            )
+                                                        })
+                                                        .font(caption())
+                                                        .color(Color32::from_rgb(216, 72, 72)),
+                                                    );
+                                                }
+                                                crate::persistence::BackupTargetStatus::MirrorOnly => {
+                                                    let matched_n = plan
+                                                        .doc_plans
+                                                        .iter()
+                                                        .filter(|d| d.resolved_path.is_some())
+                                                        .count();
+                                                    let unbound_n = plan.doc_plans.len().saturating_sub(matched_n);
+                                                    ui.label(
+                                                        RichText::new(if is_en {
+                                                            format!(
+                                                                "{matched_n} book(s) matched locally, {unbound_n} pending binding (+{} notes, +{} bookmarks).",
+                                                                plan.estimated_new_annotations,
+                                                                plan.estimated_new_bookmarks
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "已定位 {matched_n} 本书将直接写回，{unbound_n} 本将暂存为待绑定材料（预计新增 {} 条批注、{} 书签）。",
+                                                                plan.estimated_new_annotations,
+                                                                plan.estimated_new_bookmarks
+                                                            )
+                                                        })
+                                                        .font(caption())
+                                                        .color(pal.ink_secondary),
+                                                    );
+                                                }
+                                            }
+                                            if let Some(ref warn) =
+                                                plan.target_sidecar_corrupt_or_diverged
+                                            {
+                                                ui.label(
+                                                    RichText::new(warn)
+                                                        .font(caption())
+                                                        .color(Color32::from_rgb(214, 148, 36)),
+                                                );
+                                            }
+                                            if plan.target_has_unsaved_edits {
+                                                ui.label(
+                                                    RichText::new(if is_en {
+                                                        "Unsaved edits in window will be preserved via 3-way merge on top of the imported notes."
+                                                    } else {
+                                                        "当前文档有未保存修改：导入后将保留未提交笔记并与导入内容合并，不会丢失。"
+                                                    })
+                                                    .font(caption())
+                                                    .color(Color32::from_rgb(214, 148, 36)),
+                                                );
+                                            }
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                if inline_pill_button(
+                                                    ui,
+                                                    pal,
+                                                    if is_en { "Cancel" } else { "取消" },
+                                                    false,
+                                                ) {
+                                                    do_cancel_import = true;
+                                                }
+                                                if !is_mismatch
+                                                    && inline_pill_button(
+                                                        ui,
+                                                        pal,
+                                                        if is_en {
+                                                            "Confirm Import"
+                                                        } else {
+                                                            "确认导入"
+                                                        },
+                                                        true,
+                                                    )
+                                                {
+                                                    do_confirm_import = Some(false);
+                                                }
+                                                if is_mismatch
+                                                    && inline_pill_button_danger(
+                                                        ui,
+                                                        pal,
+                                                        if is_en {
+                                                            "Force Cross-Book Import"
+                                                        } else {
+                                                            "强制迁移到当前书"
+                                                        },
+                                                    )
+                                                {
+                                                    do_confirm_import = Some(true);
+                                                }
+                                            });
+                                        });
+                                }
+                            });
+                    });
+            });
+
+        if close_modal {
+            self.backup_modal_open = false;
+            self.pending_backup_import = None;
+        }
+        if do_cancel_import {
+            self.pending_backup_import = None;
+        }
+        if let Some(hist_path) = do_restore_history {
+            match crate::persistence::load_history_snapshot(&hist_path) {
+                Ok(restored) => {
+                    if let Some(tab) = self.tabs.get_mut(idx) {
+                        // A02: Preserve the session's confirmed on-disk baseline token when loading history!
+                        tab.annotations
+                            .replace_working_content_preserving_baseline(restored);
+                        tab.save_banner_dismissed = false;
+                    }
+                    self.show_toast(
+                        ctx,
+                        if is_en {
+                            "Loaded snapshot into window — press Ctrl+S to save"
+                        } else {
+                            "已加载历史版本到当前窗口，按 Ctrl+S 确认保存"
+                        },
+                    );
+                }
+                Err(e) => self.show_toast(ctx, e),
+            }
+        }
+        if let Some(mirror_st) = do_use_mirror_store
+            && let Some(tab) = self.tabs.get_mut(idx)
+        {
+            // A21: If migrating from `EditionMismatch`, first save a pre-migration backup of the old sidecar
+            // and bind the confirmed new source fingerprint so `force_save()` commits cleanly (and detects later swaps!).
+            if let Some(InspectResult::EditionMismatch {
+                sidecar_store,
+                new_fingerprint,
+                ..
+            }) = &tab.inspect_notice
+            {
+                if let Some(ref p) = doc_path {
+                    let old_snap = sidecar_store
+                        .to_persisted_file(sidecar_store.content_fingerprint.clone());
+                    let _ = crate::persistence::record_history_snapshot(p, &old_snap, "pre_migrate");
+                }
+                tab.annotations.content_fingerprint = Some(new_fingerprint.clone());
+            }
+            let st = crate::persistence::merge_store_semantic(
+                &mut tab.annotations,
+                &mirror_st,
+                crate::persistence::ConflictResolution::KeepBoth,
+            );
+            tab.annotations.read_only_corrupt = false;
+            tab.annotations.dirty = true;
+            tab.inspect_notice = None;
+            self.show_toast(
+                ctx,
+                if is_en {
+                    format!(
+                        "Merged {} notes and {} bookmarks — press Ctrl+S to save",
+                        st.added_annotations, st.added_bookmarks
+                    )
+                } else {
+                    format!(
+                        "已合并 {} 条批注与 {} 个书签，按 Ctrl+S 确认保存",
+                        st.added_annotations, st.added_bookmarks
+                    )
+                },
+            );
+        }
+        if let Some(draft_st) = do_use_draft_store
+            && let Some(tab) = self.tabs.get_mut(idx)
+        {
+            // A01 & A56: Preserve confirmed on-disk `baseline_token` & `save_revision` when restoring draft!
+            tab.annotations
+                .replace_working_content_preserving_baseline(draft_st);
+            tab.inspect_notice = None;
+            self.show_toast(
+                ctx,
+                if is_en {
+                    "Restored local draft — press Ctrl+S to commit"
+                } else {
+                    "已恢复本机草稿，按 Ctrl+S 保存"
+                },
+            );
+        }
+        if do_discard_draft {
+            let target_draft = self.tabs.get(idx).and_then(|tb| {
+                match tb.inspect_notice.as_ref()? {
+                    InspectResult::Loaded { newer_draft, .. }
+                    | InspectResult::RecoverableFromMirror { newer_draft, .. }
+                    | InspectResult::CorruptOrUnreadable { newer_draft, .. }
+                    | InspectResult::EditionMismatch { newer_draft, .. } => {
+                        newer_draft.as_ref().map(|d| d.draft_path.clone())
+                    }
+                    _ => None,
+                }
+            });
+            if let Some(dp) = target_draft {
+                if dp.exists() {
+                    let _ = std::fs::remove_file(&dp);
+                }
+            } else if let Some(ref p) = doc_path {
+                let fp = self
+                    .tabs
+                    .get(idx)
+                    .and_then(|tb| tb.annotations.content_fingerprint.clone());
+                crate::persistence::clear_session_draft(p, fp.as_deref(), None);
+            }
+            if let Some(tab) = self.tabs.get_mut(idx) {
+                tab.inspect_notice = None;
+            }
+        }
+        if do_export_book
+            && let Some(tab) = self.tabs.get(idx)
+            && let Some(out) = rfd::FileDialog::new()
+                .set_file_name(format!("{doc_name}.tocoreader-backup.json"))
+                .add_filter("TocoReader Backup", &["json"])
+                .save_file()
+        {
+            match crate::persistence::export_single_book_backup(
+                doc_path.as_deref(),
+                &doc_name,
+                &tab.annotations,
+                &out,
+            ) {
+                Ok((assets, missing)) => {
+                    self.show_toast(
+                        ctx,
+                        if is_en {
+                            if missing > 0 {
+                                format!("Exported book backup ({assets} images, {missing} missing)")
+                            } else {
+                                format!("Exported book backup ({assets} images, SHA-256 verified)")
+                            }
+                        } else if missing > 0 {
+                            format!("已导出单书备份包（含 {assets} 张图片，缺 {missing} 张）")
+                        } else {
+                            format!("已导出单书备份包（含 {assets} 张图片，已写入 SHA-256 校验）")
+                        },
+                    );
+                }
+                Err(e) => self.show_toast(ctx, e),
+            }
+        }
+        if do_export_lib
+            && let Some(out) = rfd::FileDialog::new()
+                .set_file_name("TocoReader-Library-Backup.json")
+                .add_filter("TocoReader Backup", &["json"])
+                .save_file()
+        {
+            let mut docs: Vec<(Option<PathBuf>, String, AnnotationStore)> = Vec::new();
+            let mut seen: HashSet<PathBuf> = HashSet::new();
+            for tab in &self.tabs {
+                if tab.is_blank || tab.is_note_wall || tab.is_recent {
+                    continue;
+                }
+                let p = tab.meta.as_ref().and_then(|m| m.path.clone());
+                if let Some(ref pb) = p {
+                    seen.insert(pb.clone());
+                }
+                docs.push((p, tab.display_name().to_owned(), tab.annotations.clone()));
+            }
+            for p in self.settings.all_known_file_paths() {
+                if seen.insert(p.clone()) {
+                    let st = AnnotationStore::load_for_pdf(&p);
+                    if !st.items.is_empty() || !st.bookmarks.is_empty() {
+                        let lbl = self.settings.display_label_for_path(&p);
+                        docs.push((Some(p), lbl, st));
+                    }
+                }
+            }
+            match crate::persistence::export_full_library_backup(
+                &docs,
+                &self.settings.collections,
+                &out,
+            ) {
+                Ok((ndocs, nassets, missing)) => {
+                    self.show_toast(
+                        ctx,
+                        if missing > 0 {
+                            format!("已导出整库备份（{ndocs} 本书，{nassets} 张图片，缺 {missing} 张）")
+                        } else {
+                            format!("已导出整库备份（{ndocs} 本书，{nassets} 张图片，不含密码与私人路径）")
+                        },
+                    );
+                }
+                Err(e) => self.show_toast(ctx, e),
+            }
+        }
+        if do_import_backup
+            && let Some(src) = rfd::FileDialog::new()
+                .add_filter("TocoReader Backup", &["json"])
+                .pick_file()
+        {
+            let active_doc_id = self
+                .tabs
+                .get(idx)
+                .and_then(|tb| tb.annotations.document_id.clone());
+            let active_unsaved = self.tabs.get(idx).is_some_and(|tb| tb.has_session_edits());
+            let known_paths = self.settings.all_known_file_paths();
+            let open_ctxs: Vec<crate::persistence::OpenTabImportCtx<'_>> = self
+                .tabs
+                .iter()
+                .filter_map(|tb| {
+                    let p = tb.meta.as_ref().and_then(|m| m.path.clone())?;
+                    Some(crate::persistence::OpenTabImportCtx {
+                        doc_path: p,
+                        document_id: tb.annotations.document_id.as_deref(),
+                        working: &tb.annotations,
+                        committed: &tb.committed,
+                        has_unsaved_edits: tb.has_session_edits(),
+                    })
+                })
+                .collect();
+            match crate::persistence::plan_backup_import_with_context(
+                &src,
+                doc_path.as_deref(),
+                active_doc_id.as_deref(),
+                active_unsaved,
+                &open_ctxs,
+                &known_paths,
+            ) {
+                Ok(plan) => {
+                    self.pending_backup_import = Some(plan);
+                }
+                Err(e) => self.show_toast(ctx, e),
+            }
+        }
+        if let Some(allow_override) = do_confirm_import
+            && let Some(plan) = self.pending_backup_import.take()
+        {
+            let open_ctxs: Vec<crate::persistence::OpenTabImportCtx<'_>> = self
+                .tabs
+                .iter()
+                .filter_map(|tb| {
+                    let p = tb.meta.as_ref().and_then(|m| m.path.clone())?;
+                    Some(crate::persistence::OpenTabImportCtx {
+                        doc_path: p,
+                        document_id: tb.annotations.document_id.as_deref(),
+                        working: &tb.annotations,
+                        committed: &tb.committed,
+                        has_unsaved_edits: tb.has_session_edits(),
+                    })
+                })
+                .collect();
+            match crate::persistence::execute_backup_import_with_context(
+                &plan,
+                allow_override,
+                crate::persistence::ConflictResolution::KeepBoth,
+                &open_ctxs,
+                None,
+            ) {
+                Ok(sum) => {
+                    // Synchronize EVERY affected open tab cleanly with its 3-way merged formal & working state!
+                    for upd in &sum.updated_open_docs {
+                        let key = crate::persistence::canonical_path_key(&upd.doc_path);
+                        for tab in &mut self.tabs {
+                            let tp = tab.meta.as_ref().and_then(|m| m.path.as_ref());
+                            if tp.is_some_and(|p| crate::persistence::canonical_path_key(p) == key) {
+                                tab.committed = upd.new_committed.clone();
+                                tab.annotations = upd.new_working.clone();
+                                tab.annotations.dirty = upd.still_has_unsaved;
+                                tab.save_status = if upd.still_has_unsaved {
+                                    DocSaveStatus::Clean
+                                } else {
+                                    DocSaveStatus::Saved {
+                                        target: AnnotationStore::sidecar_path(&upd.doc_path),
+                                        mirror_warning: None,
+                                    }
+                                };
+                            }
+                        }
+                    }
+                    // Restore portable collection memberships by `member_doc_ids` (never by bare filename!)
+                    if !plan.bundle.collections.is_empty() {
+                        let mut cols_changed = false;
+                        for inc_col in &plan.bundle.collections {
+                            let mut resolved_files: Vec<PathBuf> = Vec::new();
+                            for did in &inc_col.member_doc_ids {
+                                if let Some(p) = sum
+                                    .resolved_doc_paths
+                                    .get(did)
+                                    .cloned()
+                                    .or_else(|| crate::persistence::resolve_doc_binding(did).map(|b| b.path))
+                                    && p.is_file()
+                                    && !resolved_files.contains(&p)
+                                {
+                                    resolved_files.push(p);
+                                }
+                            }
+                            if resolved_files.is_empty() && inc_col.member_doc_ids.is_empty() {
+                                continue;
+                            }
+                            if let Some(existing) = self
+                                .settings
+                                .collections
+                                .iter_mut()
+                                .find(|c| c.id == inc_col.id || c.name == inc_col.name)
+                            {
+                                for f in resolved_files {
+                                    if !existing.files.contains(&f) {
+                                        existing.files.push(f);
+                                        cols_changed = true;
+                                    }
+                                }
+                                for did in &inc_col.member_doc_ids {
+                                    if !existing.member_doc_ids.contains(did) {
+                                        existing.member_doc_ids.push(did.clone());
+                                        cols_changed = true;
+                                    }
+                                }
+                            } else {
+                                let mut new_col = inc_col.clone();
+                                new_col.files = resolved_files;
+                                self.settings.collections.push(new_col);
+                                cols_changed = true;
+                            }
+                        }
+                        if cols_changed {
+                            self.settings.save();
+                        }
+                    }
+                    self.note_wall_cache.dirty = true;
+                    let msg = if is_en {
+                        let mut parts = vec![format!(
+                            "Import done: {} saved, +{} notes, +{} bookmarks",
+                            sum.committed_docs, sum.annotations_added, sum.bookmarks_added
+                        )];
+                        if sum.pending_unbound_docs > 0 {
+                            parts.push(format!("{} pending binding", sum.pending_unbound_docs));
+                        }
+                        if sum.draft_only_docs > 0 {
+                            parts.push(format!("{} draft only", sum.draft_only_docs));
+                        }
+                        if !sum.failed_docs.is_empty() || sum.assets_failed > 0 {
+                            parts.push(format!(
+                                "{} doc / {} image failed",
+                                sum.failed_docs.len(),
+                                sum.assets_failed
+                            ));
+                        }
+                        parts.join(" · ")
+                    } else {
+                        let mut parts = vec![format!(
+                            "导入完成：写回 {} 本（新增 {} 批注、{} 书签）",
+                            sum.committed_docs, sum.annotations_added, sum.bookmarks_added
+                        )];
+                        if sum.pending_unbound_docs > 0 {
+                            parts.push(format!("待绑定 {} 本", sum.pending_unbound_docs));
+                        }
+                        if sum.draft_only_docs > 0 {
+                            parts.push(format!("仅草稿 {} 本", sum.draft_only_docs));
+                        }
+                        if !sum.failed_docs.is_empty() || sum.assets_failed > 0 {
+                            parts.push(format!(
+                                "失败 {} 本 / {} 图",
+                                sum.failed_docs.len(),
+                                sum.assets_failed
+                            ));
+                        }
+                        parts.join(" · ")
+                    };
+                    self.show_toast(ctx, msg);
+                }
+                Err(e) => self.show_toast(ctx, e),
+            }
         }
     }
 

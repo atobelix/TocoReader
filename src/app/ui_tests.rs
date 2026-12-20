@@ -669,9 +669,10 @@ fn native_annotation_merge_delete_undo_redo_and_settings_language_switch() {
 
     // 1) Native annotations merge cleanly without marking session dirty, delete records dismissal, undo/redo restores!
     let mut store = AnnotationStore::default();
-    let mut initial = Vec::new();
+    let mut initial = CommittedSnapshot::default();
     let native = Annotation {
         id: 0,
+        record_uid: String::new(),
         page: 0,
         color: AnnoColor::Sky,
         kind: AnnotationKind::Note {
@@ -683,10 +684,11 @@ fn native_annotation_merge_delete_undo_redo_and_settings_language_switch() {
         images: Vec::new(),
         native_obj: Some((15, 0)),
         flow_span: None,
+        source_range: None,
     };
     assert!(store.merge_native_annotations(vec![native.clone()], &mut initial));
     assert_eq!(store.items.len(), 1);
-    assert_eq!(store.items, initial, "merging native annots must not dirty session");
+    assert_eq!(store.items, initial.items, "merging native annots must not dirty session");
 
     let nid = store.items[0].id;
     assert!(store.remove_by_id(nid));
@@ -1246,6 +1248,7 @@ fn phase1_fingerprint_recovery_in_place_embed_and_session_restore() {
             crop_margins: true,
             rotation_quarters: 1,
             reading_mode: false,
+            locator: None,
         }],
         active_tab: 0,
         split_tab: Some(0),
@@ -1649,7 +1652,7 @@ fn engineering_audit_regressions_all_fixed() {
             text: "TocoReader".into(),
         },
     );
-    let mapping = crate::pdf_export::write_annotations_in_place(
+    let (mapping, _receipt) = crate::pdf_export::write_annotations_in_place(
         &tmp_pdf,
         &st.items,
         &st.dismissed_native_objs,
@@ -1665,7 +1668,7 @@ fn engineering_audit_regressions_all_fixed() {
         .expect("reloaded PDF must parse");
     let native = crate::native_annots::parse_page_native_annotations(&reloaded.pages()[0], 0);
     assert_eq!(native.len(), 1);
-    let mut init_snap = st.items.clone();
+    let mut init_snap = CommittedSnapshot::from_store(&st);
     let added = st.merge_native_annotations(native, &mut init_snap);
     assert!(!added, "re-merging embedded annotation must NOT duplicate it");
     assert_eq!(st.items.len(), 1);
@@ -2187,6 +2190,7 @@ fn multiformat_parsers_and_lossless_pdf_reading_mode_roundtrip() {
             font_size_pt: pt,
             bold,
             italic: false,
+            rotated: false,
         });
     };
     push_line(&mut raw_glyphs, &mut styles, "Main Paper Title", 0.15, 0.85, 0.08, 18.0, true);
@@ -2257,7 +2261,6 @@ fn multiformat_parsers_and_lossless_pdf_reading_mode_roundtrip() {
     app.toggle_reading_mode();
     assert!(app.tabs[0].reading_mode);
     let rm_out = settle(&ctx, &mut app, size);
-    let aa_r = label(&rm_out, "Aa").expect("Reading Mode toolbar must expose Aa typography control");
     assert!(label(&rm_out, "100%").is_some(), "Reading Mode toolbar must expose active text zoom");
     assert!(label(&rm_out, "原版 P.1").is_some(), "Desktop two-column book spread must show original PDF page jump");
     let title_r = label(&rm_out, "Main Paper Title").expect("Main Paper Title must be visible in book spread");
@@ -2316,35 +2319,47 @@ fn multiformat_parsers_and_lossless_pdf_reading_mode_roundtrip() {
         "expected partial word selection, got: {sel_text:?}"
     );
     let sel_bar_out = settle(&ctx, &mut app, size);
-    // Horizontal Selection Capsule shows crisp Icon + Text labels (1 active color + default underline)
-    assert!(label(&sel_bar_out, "高亮").is_some(), "Selection capsule must display text label 高亮");
-    assert!(label(&sel_bar_out, "划线").is_some(), "Selection capsule must display default underline 划线");
+    // Unified 2-Row Orthogonal Selection Capsule shows Row 1 (5 swatches | 高亮/下划线/删除线) + Row 2 (笔记/复制/卡片/看原文)
+    assert!(label(&sel_bar_out, "高亮").is_some(), "Selection capsule must display 高亮");
+    assert!(label(&sel_bar_out, "下划线").is_some(), "Selection capsule must display 下划线");
+    assert!(label(&sel_bar_out, "删除线").is_some(), "Selection capsule must display 删除线");
     assert!(label(&sel_bar_out, "笔记").is_some(), "Selection capsule must display 笔记");
     assert!(label(&sel_bar_out, "复制").is_some(), "Selection capsule must display 复制");
     app.reading_selection = None;
 
-    // 5b) Clicking Aa opens refined Typography & Personalization controls (Font, Spacing, Paragraph, Margins, Layout, Bubble/Margin Notes, Indent, Auto-Immersive, Paper Tiles)
-    click(&ctx, &mut app, size, aa_r.center().x, aa_r.center().y);
+    // 5b) Quiet Bottom Reading Dock exposes spacious cascading Typography & Theme popovers
+    //     (while Column Layout lives cleanly in the invariant top toolbar [View ▾]!)
+    let dock_anchor = Rect::from_min_size(Pos2::new(720.0, 760.0), Vec2::splat(30.0));
+    app.reading_dock_popover = Some(reading_mode::ReadingDockPopover::Typography {
+        anchor: dock_anchor,
+        submenu: reading_mode::ReadingTypoSubmenu::FontFamily,
+    });
     let typo_out = settle(&ctx, &mut app, size);
-    assert!(
-        label(&typo_out, "系统宋体").is_some() || label(&typo_out, "宋体").is_some(),
-        "Aa popover must expose serif font option"
-    );
+    assert!(label(&typo_out, "阅读字体").is_some());
+    assert!(label(&typo_out, "行距").is_some());
     assert!(label(&typo_out, "段距").is_some());
     assert!(label(&typo_out, "页边距").is_some());
-    assert!(label(&typo_out, "双栏").is_some());
-    assert!(label(&typo_out, "气泡显示").is_some());
-    assert!(label(&typo_out, "右侧伴读").is_some());
-    assert!(label(&typo_out, "段落首行缩进").is_some());
-    assert!(label(&typo_out, "自动隐藏顶栏").is_some());
-    assert!(label(&typo_out, "暖纸").is_some());
+    assert!(
+        label(&typo_out, "系统宋体").is_some() || label(&typo_out, "宋体").is_some(),
+        "Cascading font submenu must expose serif font option"
+    );
+    app.reading_dock_popover = Some(reading_mode::ReadingDockPopover::Theme { anchor: dock_anchor });
+    let theme_out = settle(&ctx, &mut app, size);
+    assert!(label(&theme_out, "暖纸").is_some());
+    app.reading_dock_popover = None;
+    // Verify Reading Mode top toolbar [View ▾] exposes reading layout options
+    app.toolbar_dropdown = Some(ToolbarDropdown::View {
+        pos: Pos2::new(560.0, 96.0),
+        trigger: Rect::from_min_size(Pos2::new(520.0, 56.0), Vec2::new(40.0, 32.0)),
+    });
+    let lay_out = settle(&ctx, &mut app, size);
+    assert!(label(&lay_out, "双栏翻页").is_some());
+    app.toolbar_dropdown = None;
 
     // 5c) Switch to Right-Margin Companion Notes mode:
     //     - Empty page shows ZERO right-margin clutter (no header, no empty box)
     //     - Annotated passage on current page appears aligned in right margin with its comment!
-    let margin_btn = label(&typo_out, "右侧伴读").expect("RightMargin toggle");
-    click(&ctx, &mut app, size, margin_btn.center().x, margin_btn.center().y);
-    app.toolbar_dropdown = None;
+    app.settings.reading_typography.note_display = crate::settings::ReadingNoteDisplay::RightMargin;
     let margin_empty = settle(&ctx, &mut app, size);
     assert!(label(&margin_empty, "批注与笔记").is_none(), "Empty page must show zero right-margin clutter");
 
@@ -2359,15 +2374,151 @@ fn multiformat_parsers_and_lossless_pdf_reading_mode_roundtrip() {
     );
     app.tabs[0].annotations.update_comment(ul_id, "这是一条右侧对齐批注".into());
     let margin_with_note = settle(&ctx, &mut app, size);
-    assert!(
-        label(&margin_with_note, "这是一条右侧对齐批注").is_some(),
-        "Annotated passage on current page must display its note in right margin"
+    // Count how many text shapes contain the comment — MUST be strictly 1 (ZERO comment duplication in quote line!)
+    let comment_occurrences = margin_with_note
+        .shapes
+        .iter()
+        .filter(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text().contains("这是一条右侧对齐批注"),
+            _ => false,
+        })
+        .count();
+    assert_eq!(
+        comment_occurrences, 1,
+        "Right-margin note must render the comment ONCE with zero duplicated summary/quote line"
     );
+    // Also verify `excerpt_text()` never prepends the comment
+    let ul_anno = app.tabs[0].annotations.items.iter().find(|a| a.id == ul_id).unwrap();
+    assert_eq!(ul_anno.excerpt_text(), "Main Paper Title");
     // Verify adding a comment to an explicit underline NEVER mutates its solid width (2.0)
     assert!(matches!(
-        app.tabs[0].annotations.items.iter().find(|a| a.id == ul_id).map(|a| &a.kind),
-        Some(AnnotationKind::Underline { width, .. }) if (*width - 2.0).abs() < 0.01
+        &ul_anno.kind,
+        AnnotationKind::Underline { width, .. } if (*width - 2.0).abs() < 0.01
     ));
+
+    // 5c-bis) Switching Two-Column -> Single-Column clears `reading_layout_cache` immediately so toolbar
+    //         `<`/`>` scrolls Single-Column, and Single-Column downward stepping triggers Auto-Immersive!
+    app.settings.reading_typography.layout = crate::settings::ReadingLayout::Single;
+    app.settings.auto_immersive = true;
+    app.immersive_engaged = false;
+    let _ = settle(&ctx, &mut app, size);
+    assert!(
+        app.tabs[0].reading_layout_cache.is_none(),
+        "Entering Single-Column MUST clear stale Two-Column reading_layout_cache"
+    );
+    app.tabs[0].pending_reading_scroll_delta = 300.0;
+    let _ = settle(&ctx, &mut app, size);
+    assert!(
+        app.immersive_engaged,
+        "Scrolling/stepping forward in Single-Column Continuous mode MUST engage Auto-Immersive chrome"
+    );
+    app.immersive_engaged = false;
+    app.settings.reading_typography.layout = crate::settings::ReadingLayout::Auto;
+    let _ = settle(&ctx, &mut app, size);
+
+    // 5c-ter) Drift-proof rapid Reading Mode zoom in/out AND restrained Jump-Return + smart Re-offer!
+    {
+        // Build a multi-paragraph flow document spanning multiple spreads so we can test rapid zoom cycling!
+        let mut long_blocks = Vec::new();
+        for i in 0..48usize {
+            let pg = i / 8;
+            long_blocks.push(FlowBlock::Paragraph {
+                runs: vec![crate::flow_doc::FlowRun::plain(format!(
+                    "Paragraph {i:02} on section {pg}: The crowd psychology and spatial structure of complex systems remains stable under repeated typography zooming cycles without drifting backward."
+                ))],
+                anchor: crate::flow_doc::FlowSourceAnchor::page_only(pg),
+            });
+        }
+        let mut long_doc = FlowDocument {
+            title: Some("Zoom Anchor Stability Book".into()),
+            author: None,
+            blocks: long_blocks,
+            images: HashMap::new(),
+            footnotes: HashMap::new(),
+            outlines: Vec::new(),
+            page_count: 6,
+            page_to_block: Vec::new(),
+        };
+        long_doc.rebuild_page_index();
+        app.tabs[0].flow_doc = Some(Arc::new(long_doc));
+        app.tabs[0].flow_doc_rev = app.tabs[0].flow_doc_rev.wrapping_add(1);
+        app.tabs[0].reading_layout_cache = None;
+        app.tabs[0].single_col_heights = None;
+        app.tabs[0].reading_zoom_anchor = None;
+        app.settings.reading_typography.layout = crate::settings::ReadingLayout::TwoColumn;
+        app.settings.reading_typography.font_size = 18.0;
+        let _ = settle(&ctx, &mut app, size);
+
+        // Move to spread 2 (mid-book), record exact starting spread & top locator
+        let start_sp = 2usize.min(
+            app.tabs[0]
+                .reading_layout_cache
+                .as_ref()
+                .map_or(0, |c| c.spread_count().saturating_sub(1)),
+        );
+        app.tabs[0].reading_spread_idx = start_sp;
+        let _ = settle(&ctx, &mut app, size);
+        let orig_spread = app.tabs[0].reading_spread_idx;
+        let orig_loc = app.tabs[0].current_locator.clone().expect("locator captured");
+
+        // Rapidly zoom IN and OUT 6 times back to 18.0pt — MUST land back on EXACT same spread with ZERO ratchet drift!
+        for fs in [22.0f32, 26.0, 20.0, 28.0, 14.0, 18.0] {
+            app.settings.reading_typography.font_size = fs;
+            let _ = frame(&ctx, &mut app, size, vec![]);
+        }
+        assert_eq!(
+            app.tabs[0].reading_spread_idx, orig_spread,
+            "Rapid zoom-in / zoom-out back to 18pt MUST return to exact original spread without ratcheting"
+        );
+        assert_eq!(
+            app.tabs[0].current_locator,
+            Some(orig_loc),
+            "Sticky zoom anchor must protect current_locator from backward ratcheting during zoom burst"
+        );
+
+        // Test restrained Jump-Return state machine: InitialVisible -> Dormant -> local scroll + pause -> Reoffered (ONCE) -> None
+        let t0 = 100.0;
+        app.tabs[0].current_page = 1;
+        app.tabs[0].arm_return_prompt(ReturnPromptKind::JumpOrigin, 5, t0, false);
+        app.tabs[0].current_page = 5;
+        assert!(matches!(
+            app.tabs[0].return_prompt.as_ref().map(|r| r.phase),
+            Some(ReturnPromptPhase::InitialVisible { .. })
+        ));
+        // Simulate auto-hide timeout into Dormant
+        if let Some(ref mut rp) = app.tabs[0].return_prompt {
+            rp.phase = ReturnPromptPhase::Dormant {
+                hidden_at: t0 + 6.0,
+                scroll_gestures: 0,
+                travel_px: 0.0,
+                spread_turns: 0,
+                last_gesture_at: 0.0,
+                saw_down: false,
+                saw_up: false,
+            };
+        }
+        // User scrolls locally 3 times around the footnote/reference destination
+        app.tabs[0].observe_return_prompt_activity(90.0, 0, t0 + 8.0);
+        app.tabs[0].observe_return_prompt_activity(80.0, 0, t0 + 8.8);
+        app.tabs[0].observe_return_prompt_activity(-60.0, 0, t0 + 9.5);
+        // Should still be Dormant while gesturing (no interruption mid-scroll) and transition on pause >= 0.55s
+        assert!(matches!(
+            app.tabs[0].return_prompt.as_ref().map(|r| r.phase),
+            Some(ReturnPromptPhase::Dormant {
+                saw_down: true,
+                saw_up: true,
+                ..
+            })
+        ));
+        // If user wanders > 6 pages away from destination, it silently expires forever (zero nagging!)
+        app.tabs[0].current_page = 15;
+        app.tabs[0].observe_return_prompt_activity(80.0, 0, t0 + 11.0);
+        assert!(
+            app.tabs[0].return_prompt.is_none(),
+            "Wandering far away from jump destination must silently expire return prompt without nagging"
+        );
+        app.settings.reading_typography.layout = crate::settings::ReadingLayout::Auto;
+    }
 
     // Faithful TXT parsing: keeps distinct lines separate and turns Unicode divider rules into Divider blocks
     let txt_sample = "Title\n\n────────────\n01 文件与导航\n\n第1行 缩略图\n第2行 目录\n第3行 笔记\n";
@@ -2385,17 +2536,17 @@ fn multiformat_parsers_and_lossless_pdf_reading_mode_roundtrip() {
     app.immersive_engaged = true;
     app.immersive_peek = false;
     let imm_hidden = settle(&ctx, &mut app, size);
-    assert!(label(&imm_hidden, "Aa").is_none(), "Auto-Immersive must hide top toolbar when reading");
+    assert!(label(&imm_hidden, "100%").is_none(), "Auto-Immersive must hide top toolbar when reading");
     let _ = frame(&ctx, &mut app, size, vec![egui::Event::PointerMoved(Pos2::new(640.0, 8.0))]);
     let imm_peek = settle(&ctx, &mut app, size);
-    let peek_aa = label(&imm_peek, "Aa").expect("Auto-Immersive must smoothly reveal top toolbar on top hover");
+    let peek_zoom = label(&imm_peek, "100%").expect("Auto-Immersive must smoothly reveal top toolbar on top hover");
     assert!(
-        peek_aa.top() >= TITLEBAR_HEIGHT - 2.0,
-        "Revealed reader bar must sit strictly below full 40px titlebar (got {peek_aa:?})"
+        peek_zoom.top() >= TITLEBAR_HEIGHT - 2.0,
+        "Revealed reader bar must sit strictly below full 40px titlebar (got {peek_zoom:?})"
     );
     app.immersive_engaged = false;
 
-    // 5e) Toggle back to Original PDF cleanly
+    // 5e) Toggle back to Original PDF cleanly & verify invariant toolbar geometry
     app.toggle_reading_mode();
     assert!(!app.tabs[0].reading_mode);
 
@@ -2446,7 +2597,8 @@ fn multiformat_parsers_and_lossless_pdf_reading_mode_roundtrip() {
         assert!(md_out.contains("Important Proof"), "bookmarks must be exported");
         assert!(md_out.contains("> Line one\n> Line two"), "multiline quote must be preserved");
         assert!(md_out.contains("First line\n- bullet item"), "multiline comment must not be flattened");
-        assert!(md_out.contains("tocoreader://C:/docs/Paper.pdf#page=1"), "page backlink must be exported");
+        assert!(md_out.contains("tocoreader://open?doc=") && md_out.contains("&page=1"), "clickable opaque page backlink must be exported");
+        assert!(!md_out.contains("C:/docs/"), "opaque backlink must not expose raw local directory path");
 
         // Recent files now holds up to 50 items (not capped at 8)
         let mut s = AppSettings::default();
@@ -2522,3 +2674,820 @@ fn multiformat_parsers_and_lossless_pdf_reading_mode_roundtrip() {
         );
     }
 }
+
+// =========================================================================
+// P0-01 .. P0-05 & Review §10.2 End-to-End Acceptance Suite (Scenarios A/B/C/D)
+// =========================================================================
+#[test]
+fn p0_review_acceptance_scenarios_a_b_c_d() {
+        use crate::annotation_resolver::{
+            build_source_range_from_selection, AnnoResolutionStatus, AnnotationResolverCache,
+        };
+        use crate::flow_doc::epub::parse_epub_bytes;
+        use crate::flow_doc::markdown::parse_markdown;
+        use crate::locator::{
+            find_all_normalized_matches, resolve_locator_in_flow, ContentLocator,
+            NavigationPriority,
+        };
+        use crate::persistence::{
+            export_single_book_backup, import_backup_bundle, inspect_document_annotations,
+            InspectResult, LoadFailureReason, SaveOutcome,
+        };
+        use crate::search_index::LibrarySearchIndex;
+
+        let tmp = std::env::temp_dir().join(format!("tocoreader_p0_suite_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // ---------------------------------------------------------------------
+        // SCENARIO A (P0-02): Same-chapter multi-bookmark + exact sentence resume + session index map
+        // ---------------------------------------------------------------------
+        let long_md = "# Chapter 3\n\nDefinition paragraph about survivor bias in statistics.\n\nMiddle filler paragraph one.\n\nMiddle filler paragraph two.\n\nExample paragraph showing sample selection error.\n";
+        let flow_a = parse_markdown(long_md, None, None);
+        let def_bi = flow_a
+            .blocks
+            .iter()
+            .position(|b| b.plain_text().contains("Definition paragraph"))
+            .unwrap();
+        let ex_bi = flow_a
+            .blocks
+            .iter()
+            .position(|b| b.plain_text().contains("Example paragraph"))
+            .unwrap();
+        let loc_def = ContentLocator::from_flow_position(&flow_a, def_bi, 0).unwrap();
+        let loc_ex = ContentLocator::from_flow_position(&flow_a, ex_bi, 0).unwrap();
+        assert_eq!(loc_def.page, loc_ex.page, "both blocks share chapter 0");
+
+        let mut bm_store = AnnotationStore::empty_clean();
+        assert!(bm_store.toggle_bookmark_at_locator(loc_def.clone(), loc_def.default_bookmark_label(false)));
+        assert!(bm_store.toggle_bookmark_at_locator(loc_ex.clone(), loc_ex.default_bookmark_label(false)));
+        assert_eq!(
+            bm_store.bookmarks.len(),
+            2,
+            "two bookmarks in the same long chapter must coexist without deleting the first"
+        );
+        // Re-toggling exact same spot removes only that bookmark
+        assert!(!bm_store.toggle_bookmark_at_locator(loc_def.clone(), "dup".into()));
+        assert_eq!(bm_store.bookmarks.len(), 1);
+        assert_eq!(
+            resolve_locator_in_flow(&flow_a, &loc_ex),
+            Some((ex_bi, 0)),
+            "locator must resolve back to the exact Example paragraph"
+        );
+
+        // Priority arbitration: explicit bookmark/search jump beats doc_view restore!
+        let ctx = egui::Context::default();
+        let mut app = fixture(&ctx);
+        let mut tab = document(&mut app, 5);
+        tab.request_navigation(
+            ContentLocator::from_page_y(3, 0.45),
+            NavigationPriority::ExplicitUserJump,
+            false,
+        );
+        tab.request_navigation(
+            ContentLocator::from_page_y(1, 0.1),
+            NavigationPriority::DocViewRestore,
+            false,
+        );
+        assert_eq!(
+            tab.pending_nav.as_ref().map(|n| n.destination.page),
+            Some(3),
+            "lower-priority DocViewRestore must never overwrite ExplicitUserJump"
+        );
+
+        // ---------------------------------------------------------------------
+        // SCENARIO B (P0-03 & §8.1): Late-arriving earlier PDF pages NEVER drift highlights;
+        // ambiguous repeated phrase & deleted text enter Ambiguous / NeedsRelocation safely!
+        // ---------------------------------------------------------------------
+        let mut flow_v1 = FlowDocument {
+            title: Some("Paper".into()),
+            author: None,
+            blocks: vec![
+                FlowBlock::PageMarker { page: 0 }, // Page 0 NOT yet reflowed!
+                FlowBlock::PageMarker { page: 1 },
+                FlowBlock::Paragraph {
+                    runs: vec![crate::flow_doc::FlowRun::plain(
+                        "Alpha sentence on page 2 with 12% gain.",
+                    )],
+                    anchor: crate::flow_doc::FlowSourceAnchor::page_only(1),
+                },
+            ],
+            images: HashMap::new(),
+            footnotes: HashMap::new(),
+            outlines: Vec::new(),
+            page_count: 2,
+            page_to_block: Vec::new(),
+        };
+        flow_v1.rebuild_page_index();
+
+        let mut st_b = AnnotationStore::empty_clean();
+        let hid = st_b.add(
+            1,
+            AnnoColor::Amber,
+            AnnotationKind::Highlight {
+                rects: vec![NormRect {
+                    x0: 0.1,
+                    y0: 0.2,
+                    x1: 0.5,
+                    y1: 0.22,
+                }],
+                text: "12% gain".into(),
+            },
+        );
+        st_b.set_flow_span(
+            hid,
+            crate::annotations::FlowSpan {
+                start_block: 2,
+                start_char: 30,
+                end_block: 2,
+                end_char: 38,
+            },
+        );
+        let sr = build_source_range_from_selection(
+            &flow_v1,
+            2,
+            30,
+            2,
+            38,
+            &HashMap::new(),
+            None,
+            None,
+        );
+        st_b.set_source_range(hid, sr);
+
+        // Now page 0 arrives asynchronously and expands into 5 blocks, shifting target block from 2 -> 6!
+        let mut flow_v2 = FlowDocument {
+            title: Some("Paper".into()),
+            author: None,
+            blocks: vec![
+                FlowBlock::PageMarker { page: 0 },
+                FlowBlock::Paragraph {
+                    runs: vec![crate::flow_doc::FlowRun::plain("Late page 0 para A.")],
+                    anchor: crate::flow_doc::FlowSourceAnchor::page_only(0),
+                },
+                FlowBlock::Paragraph {
+                    runs: vec![crate::flow_doc::FlowRun::plain("Late page 0 para B (shifted index 2!).")],
+                    anchor: crate::flow_doc::FlowSourceAnchor::page_only(0),
+                },
+                FlowBlock::Paragraph {
+                    runs: vec![crate::flow_doc::FlowRun::plain("Late page 0 para C.")],
+                    anchor: crate::flow_doc::FlowSourceAnchor::page_only(0),
+                },
+                FlowBlock::Paragraph {
+                    runs: vec![crate::flow_doc::FlowRun::plain("Late page 0 para D.")],
+                    anchor: crate::flow_doc::FlowSourceAnchor::page_only(0),
+                },
+                FlowBlock::PageMarker { page: 1 },
+                FlowBlock::Paragraph {
+                    runs: vec![crate::flow_doc::FlowRun::plain(
+                        "Alpha sentence on page 2 with 12% gain.",
+                    )],
+                    anchor: crate::flow_doc::FlowSourceAnchor::page_only(1),
+                },
+            ],
+            images: HashMap::new(),
+            footnotes: HashMap::new(),
+            outlines: Vec::new(),
+            page_count: 2,
+            page_to_block: Vec::new(),
+        };
+        flow_v2.rebuild_page_index();
+
+        let mut resolver = AnnotationResolverCache::default();
+        let reflowed: HashSet<usize> = [0usize, 1usize].into_iter().collect();
+        resolver.ensure_resolved(&flow_v2, 2, &st_b.items, st_b.revision, true, &reflowed);
+        assert!(
+            resolver.spans_for_block(2).is_empty(),
+            "stale global block index 2 on page 0 MUST NOT receive page 1's highlight!"
+        );
+        assert_eq!(
+            resolver.spans_for_block(6).len(),
+            1,
+            "highlight must track exact original sentence on shifted block 6!"
+        );
+
+        // Deleted sentence -> NeedsRelocation, zero false painting
+        let mut flow_deleted = flow_v2.clone();
+        flow_deleted.blocks[6] = FlowBlock::Paragraph {
+            runs: vec![crate::flow_doc::FlowRun::plain("Completely rewritten sentence.")],
+            anchor: crate::flow_doc::FlowSourceAnchor::page_only(1),
+        };
+        resolver.ensure_resolved(&flow_deleted, 3, &st_b.items, st_b.revision, true, &reflowed);
+        assert!(resolver.spans_for_block(6).is_empty());
+        assert!(matches!(
+            resolver.status_by_anno.get(&hid),
+            Some(AnnoResolutionStatus::NeedsRelocation(_))
+        ));
+
+        // Repeated identical phrase without unique context -> Ambiguous (never guesses!)
+        let mut flow_dup = FlowDocument {
+            title: None,
+            author: None,
+            blocks: vec![FlowBlock::Paragraph {
+                runs: vec![crate::flow_doc::FlowRun::plain("same phrase and same phrase again")],
+                anchor: crate::flow_doc::FlowSourceAnchor::page_only(0),
+            }],
+            images: HashMap::new(),
+            footnotes: HashMap::new(),
+            outlines: Vec::new(),
+            page_count: 1,
+            page_to_block: Vec::new(),
+        };
+        flow_dup.rebuild_page_index();
+        let mut st_dup = AnnotationStore::empty_clean();
+        let dup_id = st_dup.add(
+            0,
+            AnnoColor::Sky,
+            AnnotationKind::Highlight {
+                rects: Vec::new(),
+                text: "same phrase".into(),
+            },
+        );
+        resolver.ensure_resolved(&flow_dup, 4, &st_dup.items, st_dup.revision, false, &HashSet::new());
+        assert!(resolver.spans_for_block(0).is_empty());
+        assert!(matches!(
+            resolver.status_by_anno.get(&dup_id),
+            Some(AnnoResolutionStatus::Ambiguous(c)) if c.len() == 2
+        ));
+
+        // ---------------------------------------------------------------------
+        // SCENARIO C (P0-01 & P0-05): Corrupt sidecar strictly preserved read-only;
+        // future schema version read-only; bookmark-only save doesn't commit pending notes;
+        // explicit clear tombstone prevents resurrection; backup export/import is idempotent!
+        // ---------------------------------------------------------------------
+        let make_unique_pdf = |tag: &str| {
+            let mut b = build_demo_pdf();
+            b.extend_from_slice(format!("\n% unique_fixture_{tag}\n").as_bytes());
+            b
+        };
+        let book_c = tmp.join("corrupt_book.pdf");
+        std::fs::write(&book_c, make_unique_pdf("corrupt_c")).unwrap();
+        let sidecar_c = AnnotationStore::sidecar_path(&book_c);
+        let corrupt_payload = "{ truncated_json_not_valid";
+        std::fs::write(&sidecar_c, corrupt_payload).unwrap();
+
+        assert!(matches!(
+            inspect_document_annotations(&book_c),
+            InspectResult::CorruptOrUnreadable {
+                reason: LoadFailureReason::CorruptJson,
+                ..
+            }
+        ));
+        // Read-only scan (Note Wall) & clean open/close MUST leave corrupt file untouched!
+        let scanned = AnnotationStore::load_for_pdf(&book_c);
+        assert!(scanned.read_only_corrupt);
+        assert_eq!(std::fs::read_to_string(&sidecar_c).unwrap(), corrupt_payload);
+
+        // Future schema version v99 must also be preserved read-only
+        let future_book = tmp.join("future_book.pdf");
+        std::fs::write(&future_book, make_unique_pdf("future_v99")).unwrap();
+        let future_sidecar = AnnotationStore::sidecar_path(&future_book);
+        std::fs::write(&future_sidecar, r#"{"version":99,"next_id":2,"items":[]}"#).unwrap();
+        assert!(matches!(
+            inspect_document_annotations(&future_book),
+            InspectResult::CorruptOrUnreadable {
+                reason: LoadFailureReason::FutureVersion(99),
+                ..
+            }
+        ));
+
+        // Bookmark-only save when auto_save is OFF must NOT commit pending note edits!
+        let book_bm = tmp.join("manual_bm.pdf");
+        std::fs::write(&book_bm, make_unique_pdf("manual_bm")).unwrap();
+        let mut st_bm = AnnotationStore::empty_clean();
+        let committed_empty = CommittedSnapshot::from_store(&st_bm);
+        let _uncommitted_note = st_bm.add(
+            0,
+            AnnoColor::Rose,
+            AnnotationKind::Note {
+                pos: [0.3, 0.3],
+                content: "未确认草稿笔记".into(),
+            },
+        );
+        st_bm.add_bookmark(0, 0.2, "重要书签".into());
+        assert!(matches!(
+            crate::persistence::commit_document_annotations(
+                &book_bm,
+                &mut st_bm,
+                &committed_empty,
+                crate::persistence::CommitIntent::BookmarksOnly,
+                "bookmark",
+                None,
+            ),
+            SaveOutcome::Saved { .. }
+        ));
+        let reloaded_bm = AnnotationStore::load_for_pdf(&book_bm);
+        assert_eq!(reloaded_bm.bookmarks.len(), 1, "bookmark must be persisted");
+        assert!(
+            reloaded_bm.items.is_empty(),
+            "uncommitted annotation must NOT be silently committed by adding a bookmark!"
+        );
+
+        // Verifiable single-book backup export + idempotent double import
+        let book_bak = tmp.join("backup_src.pdf");
+        std::fs::write(&book_bak, make_unique_pdf("backup_src")).unwrap();
+        let mut st_bak = AnnotationStore::empty_clean();
+        st_bak.add(
+            0,
+            AnnoColor::Sage,
+            AnnotationKind::Note {
+                pos: [0.5, 0.5],
+                content: "可验证备份笔记".into(),
+            },
+        );
+        st_bak.add_bookmark(0, 0.1, "第 1 页".into());
+        let bundle_file = tmp.join("book.tocoreader-backup.json");
+        export_single_book_backup(Some(&book_bak), "backup_src.pdf", &st_bak, &bundle_file)
+            .expect("backup export");
+        let (_, sum1) = import_backup_bundle(&bundle_file, Some(&book_bak)).expect("import 1");
+        assert_eq!(sum1.annotations_added, 1);
+        assert_eq!(sum1.bookmarks_added, 1);
+        let (_, sum2) = import_backup_bundle(&bundle_file, Some(&book_bak)).expect("import 2");
+        assert_eq!(sum2.annotations_added, 0, "re-importing same backup must be idempotent");
+        assert_eq!(sum2.bookmarks_added, 0);
+        assert_eq!(sum2.skipped_duplicates, 2);
+
+        // Explicit clearing writes tombstone so old mirror never resurrects deleted notes
+        let mut st_clear = AnnotationStore::load_for_pdf(&book_bak);
+        let aid_c = st_clear.items[0].id;
+        let bid_c = st_clear.bookmarks[0].id;
+        st_clear.remove_by_id(aid_c);
+        st_clear.remove_bookmark(bid_c);
+        assert!(matches!(
+            st_clear.save_for_pdf_verified(&book_bak, "clear"),
+            SaveOutcome::Saved { .. }
+        ));
+        let after_clear = AnnotationStore::load_for_pdf(&book_bak);
+        assert!(after_clear.items.is_empty() && after_clear.bookmarks.is_empty());
+
+        // ---------------------------------------------------------------------
+        // SCENARIO D (§8.2 & §8.3): Closed-book Chinese cross-style library search +
+        // Personal vs Shareable Markdown export (no private disk paths in shareable!)
+        // ---------------------------------------------------------------------
+        let closed_md = tmp.join("survivor_bias.md");
+        std::fs::write(
+            &closed_md,
+            "# 统计学笔记\n\n这段话讨论了**机器**学习中的幸存者偏差问题。\n",
+        )
+        .unwrap();
+        let mut lib_idx = LibrarySearchIndex::default();
+        let indexed = lib_idx.index_file_now(&closed_md).expect("index closed md");
+        assert!(!indexed.is_scanned && !indexed.pages.is_empty());
+        let hits = lib_idx.search_closed_books(
+            "机器学习中的幸存者偏差",
+            &HashSet::new(),
+            |p| p.file_name().unwrap().to_string_lossy().to_string(),
+            10,
+        );
+        assert_eq!(
+            hits.len(),
+            1,
+            "closed book library index must match cross-style Chinese phrase (**机器**学习)"
+        );
+        assert!(!find_all_normalized_matches("讨论了机器学习", "机器学习").is_empty());
+
+        let personal_md = st_bak.export_markdown_with_source(
+            "讲义.pdf",
+            Some(&book_bak),
+            ResolvedLang::ZhCn,
+        );
+        let share_md = st_bak.export_markdown_shareable("讲义.pdf", ResolvedLang::ZhCn);
+        assert!(
+            personal_md.contains("tocoreader://open?doc="),
+            "personal export must contain clickable opaque tocoreader:// backlink"
+        );
+        assert!(
+            !personal_md.contains(&tmp.to_string_lossy().to_string()),
+            "even personal export must not leak raw local directory paths inside opaque links"
+        );
+        assert!(
+            !share_md.contains("tocoreader://"),
+            "shareable export must strip local app links"
+        );
+
+        // EPUB missing chapter produces visible placeholder instead of silently skipping (§8.4)
+        let broken_epub = crate::formats::build_test_zip(&[
+            ("META-INF/container.xml", br#"<?xml version="1.0"?><container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#.as_slice()),
+            ("OEBPS/content.opf", br#"<?xml version="1.0"?><package><metadata><dc:title>Broken</dc:title></metadata><manifest><item id="c1" href="missing.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="ok.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>"#.as_slice()),
+            ("OEBPS/ok.xhtml", br#"<html><body><p>Chapter 2 intact.</p></body></html>"#.as_slice()),
+        ]);
+        let parsed_broken = parse_epub_bytes(&broken_epub).expect("parse broken epub");
+        assert!(
+            parsed_broken.blocks.iter().any(|b| matches!(b, FlowBlock::Callout { title, .. } if title.contains("本章未能读取"))),
+            "missing EPUB chapter must leave an explicit placeholder instead of silently vanishing"
+        );
+        assert!(
+            parsed_broken.blocks.iter().any(|b| b.plain_text().contains("Chapter 2 intact")),
+            "remaining intact chapters must continue loading normally"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // =========================================================================
+    // Second Review Acceptance Suite (§changes + P1-02/05/06/07/08/11/12/13/15/17/18/20/22/24/27)
+    // =========================================================================
+    #[test]
+    fn second_review_workspace_fixes_and_p1_acceptance() {
+        use crate::flow_doc::epub::parse_epub_bytes;
+        use crate::flow_doc::markdown::parse_markdown;
+        use crate::flow_doc::FlowLinkTarget;
+        use crate::persistence::{
+            execute_backup_import_plan, export_single_book_backup, plan_backup_import,
+            BackupTargetStatus,
+        };
+
+        let tmp = std::env::temp_dir().join(format!("tocoreader_rev2_suite_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1) §changes Backup Import Guard: Book B's single-book backup MUST be flagged Mismatch
+        //    against Book A and rejected unless explicitly overridden; corrupt target stays untouched!
+        let book_a = tmp.join("book_a.pdf");
+        let book_b = tmp.join("book_b.pdf");
+        let bytes_a = build_demo_pdf();
+        let mut bytes_b = build_demo_pdf();
+        bytes_b.extend_from_slice(b"\n% distinct book B trailer\n");
+        std::fs::write(&book_a, &bytes_a).unwrap();
+        std::fs::write(&book_b, &bytes_b).unwrap();
+
+        let mut st_b = AnnotationStore::empty_clean();
+        st_b.add(
+            0,
+            AnnoColor::Amber,
+            AnnotationKind::Note {
+                pos: [0.4, 0.4],
+                content: "仅属于书 B 的笔记".into(),
+            },
+        );
+        let bak_b = tmp.join("book_b.tocoreader-backup.json");
+        export_single_book_backup(Some(&book_b), "book_b.pdf", &st_b, &bak_b).unwrap();
+
+        let mismatch_plan =
+            plan_backup_import(&bak_b, Some(&book_a), None, true).expect("plan must succeed");
+        assert!(
+            matches!(mismatch_plan.target_status, BackupTargetStatus::Mismatch { .. }),
+            "single-book backup for B MUST be flagged Mismatch when A is open"
+        );
+        assert!(
+            execute_backup_import_plan(&mismatch_plan, false).is_err(),
+            "cross-book import without explicit override must be refused"
+        );
+        assert!(
+            !AnnotationStore::sidecar_path(&book_a).exists(),
+            "refused import must leave Book A untouched on disk"
+        );
+
+        // Corrupt target sidecar on Book B must stay read-only when importing backup B!
+        let sidecar_b = AnnotationStore::sidecar_path(&book_b);
+        let corrupt_b = "{ broken_sidecar_b";
+        std::fs::write(&sidecar_b, corrupt_b).unwrap();
+        let corrupt_plan =
+            plan_backup_import(&bak_b, Some(&book_b), None, false).expect("plan corrupt B");
+        assert_eq!(corrupt_plan.target_status, BackupTargetStatus::ExactMatch);
+        assert!(corrupt_plan.target_sidecar_corrupt_or_diverged.is_some());
+        let sum_corrupt = execute_backup_import_plan(&corrupt_plan, false).expect("exec corrupt B");
+        assert_eq!(
+            sum_corrupt.committed_docs, 0,
+            "corrupt target must NOT be counted as committed to primary sidecar"
+        );
+        assert_eq!(sum_corrupt.draft_only_docs, 1, "should fall back to local draft safely");
+        assert_eq!(
+            std::fs::read_to_string(&sidecar_b).unwrap(),
+            corrupt_b,
+            "original corrupt sidecar must remain byte-for-byte untouched"
+        );
+
+        // 2) P1-07: Active outline key distinguishes multiple subsections on the same chapter/page!
+        let outlines = vec![
+            OutlineItem {
+                title: "第 3 章".into(),
+                page: Some(0),
+                y_norm: Some(0.05),
+                children: vec![
+                    OutlineItem {
+                        title: "3.1 定义".into(),
+                        page: Some(0),
+                        y_norm: Some(0.20),
+                        children: Vec::new(),
+                    },
+                    OutlineItem {
+                        title: "3.2 例题".into(),
+                        page: Some(0),
+                        y_norm: Some(0.65),
+                        children: Vec::new(),
+                    },
+                ],
+            },
+        ];
+        assert_eq!(doc_panels::compute_active_outline_key(&outlines, 0, 0.30).as_deref(), Some("0.0"));
+        assert_eq!(doc_panels::compute_active_outline_key(&outlines, 0, 0.72).as_deref(), Some("0.1"));
+
+        // 3) P1-08: CJK & technical word selection stops at particles/clauses & preserves C++ / HTTP/2!
+        let zh = "实验结果表明幸存者偏差会改变结论";
+        let click_idx = zh.chars().position(|c| c == '存').unwrap();
+        let (w0, w1) = reading_mode::expand_word_bounds(zh, click_idx);
+        let picked: String = zh.chars().skip(w0).take(w1 - w0).collect();
+        assert!(
+            picked.chars().count() <= 4 && picked.contains('存'),
+            "CJK double-click must select a concise 2-4 char word instead of whole clause: {picked}"
+        );
+        let tech = "Use C++ and HTTP/2. Done.";
+        let cpp_i = tech.find("C++").unwrap();
+        let (c0, c1) = reading_mode::expand_word_bounds(tech, cpp_i);
+        assert_eq!(&tech[c0..c1], "C++");
+        let http_i = tech.find("HTTP").unwrap();
+        let (h0, h1) = reading_mode::expand_word_bounds(tech, http_i);
+        assert_eq!(&tech[h0..h1], "HTTP/2");
+
+        // 4) P1-20: EPUB inline images inside `<p>` stay strictly in document order (text -> fig -> text)
+        //    and plain `<td>` tables are NOT falsely promoted to headers!
+        let tiny_png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let epub_order_zip = crate::formats::build_test_zip(&[
+            ("META-INF/container.xml", br#"<?xml version="1.0"?><container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#.as_slice()),
+            ("OEBPS/content.opf", br#"<?xml version="1.0"?><package><metadata><dc:title>Chem</dc:title></metadata><manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="img1" href="eq1.png" media-type="image/png"/></manifest><spine><itemref idref="c1"/></spine></package>"#.as_slice()),
+            ("OEBPS/eq1.png", tiny_png),
+            ("OEBPS/ch1.xhtml", r#"<html><body><p>由下式可得 <img src="eq1.png" alt="eq1"/> 进而推导出结论。</p><table><tr><td>A1</td><td>B1</td></tr><tr><td>A2</td><td>B2</td></tr></table></body></html>"#.as_bytes()),
+        ]);
+        let epub_doc = parse_epub_bytes(&epub_order_zip).expect("parse ordered epub");
+        let idx_before = epub_doc.blocks.iter().position(|b| b.plain_text().contains("由下式可得")).unwrap();
+        let idx_fig = epub_doc.blocks.iter().position(|b| matches!(b, FlowBlock::Figure { .. })).unwrap();
+        let idx_after = epub_doc.blocks.iter().position(|b| b.plain_text().contains("进而推导出结论")).unwrap();
+        assert!(
+            idx_before < idx_fig && idx_fig < idx_after,
+            "inline formula image must stay strictly between preceding and following clauses ({idx_before} < {idx_fig} < {idx_after})"
+        );
+        let tbl = epub_doc.blocks.iter().find(|b| matches!(b, FlowBlock::Table { .. })).unwrap();
+        if let FlowBlock::Table { headers, rows, .. } = tbl {
+            assert!(headers.is_empty(), "plain <td> row must NOT be promoted to fake header");
+            assert_eq!(rows.len(), 2);
+        }
+
+        // 5) P1-22: Markdown `#fragment` & `file.md#fragment` heading anchor links resolve cleanly!
+        let target_md = tmp.join("guide.md");
+        std::fs::write(&target_md, "# 指南\n\n## 安装说明\n\n运行安装包即可。\n").unwrap();
+        let src_md = "# README\n\n查看 [本页附录](#附录) 与 [安装指南](guide.md#安装说明)。\n\n## 附录\n\n细节内容。\n";
+        let md_doc = parse_markdown(src_md, Some(&tmp), None);
+        let all_links: Vec<&FlowLinkTarget> = md_doc
+            .blocks
+            .iter()
+            .filter_map(FlowBlock::runs)
+            .flatten()
+            .filter_map(|r| r.link.as_ref())
+            .collect();
+        assert!(
+            all_links.iter().any(|l| matches!(l, FlowLinkTarget::HeadingFragment(f) if f == "附录")),
+            "same-doc #fragment link must be parsed"
+        );
+        assert!(
+            all_links.iter().any(|l| matches!(l, FlowLinkTarget::LocalFileWithFragment { fragment, .. } if fragment == "安装说明")),
+            "cross-file #fragment link must preserve fragment"
+        );
+        let appendix_bi = reading_mode::find_heading_block_by_fragment(&md_doc, "附录");
+        assert!(appendix_bi.is_some(), "#附录 must resolve to heading block");
+
+        // 6) P1-02: Format-aware error messages never tell EPUB/CBZ users their "PDF is corrupt"
+        let ctx = egui::Context::default();
+        let app = fixture(&ctx);
+        let cbz_err = app.format_load_error("PARSE_ERROR: empty", Some(std::path::Path::new("comic.cbz")));
+        assert!(!cbz_err.contains("PDF"), "CBZ error must not mention PDF: {cbz_err}");
+        let epub_err = app.format_load_error("PARSE_ERROR: bad zip", Some(std::path::Path::new("novel.epub")));
+        assert!(epub_err.contains("EPUB"), "EPUB error must name EPUB: {epub_err}");
+
+        // 7) Architectural polish checks:
+        //    - `tocoreader://` deep-link parser accepts opaque tokens & rejects raw paths/traversal
+        assert_eq!(
+            parse_tocoreader_deep_link("tocoreader://open?doc=doc_0123456789abcdef&page=7"),
+            Some(("doc_0123456789abcdef".into(), 7, None))
+        );
+        assert!(
+            parse_tocoreader_deep_link("tocoreader://open?doc=C:/Windows/win.ini&page=1").is_none(),
+            "deep link MUST reject arbitrary paths"
+        );
+        //    - `open_file_in_split` keeps `active_tab` unchanged while pointing right split pane at the target book!
+        let mut split_app = fixture(&ctx);
+        let tab_left = document(&mut split_app, 3);
+        split_app.tabs = vec![tab_left];
+        split_app.active_tab = 0;
+        let left_doc_id = split_app.tabs[0].doc_id;
+        split_app.open_file_in_split(book_b.clone());
+        assert_eq!(split_app.active_tab, 0, "open_file_in_split must NOT switch away from active left tab");
+        assert_eq!(split_app.tabs[split_app.active_tab].doc_id, left_doc_id);
+        let sp = split_app.split_pane.as_ref().expect("split pane should be open");
+        assert_eq!(sp.tab_idx, 1, "right split pane must point to the newly opened second book");
+
+        // 8) Word-grade PDF Reflow regression checks (Wiley vertical watermark, font-metric spacing,
+        //    continuous multi-line & cross-page paragraphs, and deduplicated running header):
+        {
+            use crate::flow_doc::pdf_reflow::{
+                merge_cross_page_paragraphs, reflow_pdf_page, GlyphStyle, PdfPageLayout,
+            };
+            let mut raw = Vec::new();
+            let mut styles = Vec::new();
+            let push_str_glyphs = |raw: &mut Vec<(String, NormRect)>,
+                                   styles: &mut Vec<GlyphStyle>,
+                                   s: &str,
+                                   x0: f32,
+                                   y0: f32,
+                                   pt: f32,
+                                   rotated: bool| {
+                let mut cx = x0;
+                let char_w = (pt / 612.0) * 0.50;
+                let space_w = (pt / 612.0) * 0.28;
+                let h = pt / 792.0;
+                for ch in s.chars() {
+                    if ch == ' ' {
+                        cx += space_w;
+                        continue;
+                    }
+                    let w = if ch == '-' { char_w * 0.45 } else { char_w };
+                    raw.push((
+                        ch.to_string(),
+                        NormRect {
+                            x0: cx,
+                            y0,
+                            x1: cx + w,
+                            y1: y0 + h,
+                        },
+                    ));
+                    styles.push(GlyphStyle {
+                        font_size_pt: pt,
+                        bold: false,
+                        italic: false,
+                        rotated,
+                    });
+                    cx += w + 0.0005;
+                }
+            };
+            // Real 3-line continuous paragraph with hyphens & tight punctuation spacing
+            push_str_glyphs(
+                &mut raw,
+                &mut styles,
+                "modeled error corrects ScanSAR strips simultaneously. Each orbit strip covers",
+                0.10,
+                0.20,
+                10.0,
+                false,
+            );
+            push_str_glyphs(
+                &mut raw,
+                &mut styles,
+                "approximately 225 km in the across-track direction and 1,000 km along-track",
+                0.10,
+                0.222,
+                10.0,
+                false,
+            );
+            push_str_glyphs(
+                &mut raw,
+                &mut styles,
+                "with 30 m resolution, ensuring ample GCPs to calibrate the model.",
+                0.10,
+                0.244,
+                10.0,
+                false,
+            );
+            // Rotated 90° Wiley/AGU vertical margin watermark interleaved at the EXACT same Y bands!
+            push_str_glyphs(&mut raw, &mut styles, "agupubs", 0.96, 0.210, 7.5, true);
+            push_str_glyphs(&mut raw, &mut styles, "onlinelibrary", 0.96, 0.232, 7.5, true);
+            push_str_glyphs(&mut raw, &mut styles, "wiley.com", 0.96, 0.252, 7.5, true);
+
+            let layout = PdfPageLayout {
+                page_text: crate::pdf_engine::PageText::from_raw_glyphs(raw, false),
+                glyph_styles: styles,
+                image_rects: Vec::new(),
+                vector_rects: Vec::new(),
+            };
+            let blocks = reflow_pdf_page(0, 612.0, 792.0, &layout, true);
+            let paras: Vec<String> = blocks
+                .iter()
+                .filter(|b| matches!(b, FlowBlock::Paragraph { .. }))
+                .map(|b| b.plain_text())
+                .collect();
+            assert_eq!(
+                paras.len(),
+                1,
+                "rotated vertical watermark MUST be dropped and all 3 lines MUST form 1 cohesive paragraph, got: {paras:?}"
+            );
+            assert!(!paras[0].contains("agupubs"), "vertical watermark must be stripped");
+            assert!(
+                paras[0].contains("across-track") && !paras[0].contains("across - track"),
+                "hyphenated compound word must NOT get spurious spaces: {}",
+                paras[0]
+            );
+            assert!(
+                paras[0].contains("ScanSAR strips") && paras[0].contains("simultaneously. Each"),
+                "normal English word spaces must be preserved: {}",
+                paras[0]
+            );
+
+            // Cross-page mid-sentence paragraph continuation merges cleanly!
+            let mut cross_blocks = vec![
+                FlowBlock::PageMarker { page: 0 },
+                FlowBlock::Paragraph {
+                    runs: vec![crate::flow_doc::FlowRun::plain(
+                        "For the rest of this paper and analyses, we use the floating-point heights in",
+                    )],
+                    anchor: crate::flow_doc::FlowSourceAnchor::page_only(0),
+                },
+                FlowBlock::PageMarker { page: 1 },
+                FlowBlock::Paragraph {
+                    runs: vec![crate::flow_doc::FlowRun::plain(
+                        "the EGM96 geoid reference frame across all coastal basins.",
+                    )],
+                    anchor: crate::flow_doc::FlowSourceAnchor::page_only(1),
+                },
+            ];
+            merge_cross_page_paragraphs(&mut cross_blocks);
+            let merged_paras: Vec<String> = cross_blocks
+                .iter()
+                .filter(|b| matches!(b, FlowBlock::Paragraph { .. }))
+                .map(|b| b.plain_text())
+                .collect();
+            assert_eq!(
+                merged_paras.len(),
+                1,
+                "mid-sentence paragraph split across page break must merge into 1 continuous paragraph"
+            );
+            assert!(merged_paras[0].contains("heights in the EGM96 geoid"));
+
+            // Running header never repeats book title on both left and right sides
+            let mut dup_title_flow = FlowDocument {
+                title: Some("A Global Evaluation of Radar-Derived DEM".into()),
+                author: None,
+                blocks: Vec::new(),
+                images: HashMap::new(),
+                footnotes: HashMap::new(),
+                outlines: vec![OutlineItem {
+                    title: "A Global Evaluation of Radar-Derived DEM".into(),
+                    page: Some(0),
+                    y_norm: Some(0.0),
+                    children: Vec::new(),
+                }],
+                page_count: 20,
+                page_to_block: Vec::new(),
+            };
+            dup_title_flow.rebuild_page_index();
+            let right_hdr = reading_mode::resolve_running_header_right(
+                &dup_title_flow,
+                "A Global Evaluation of Radar-Derived DEM",
+                3,
+                true,
+                false,
+            );
+            assert_eq!(right_hdr, "第 4 / 20 页");
+
+            // Asymmetric Wiley Page 1 (narrow left metadata sidebar x=0.06..0.28 + wide body x=0.34..0.92)
+            // MUST NOT interleave sidebar license lines with main prose, and Unicode hyphen `\u{2010}` stays tight!
+            let mut asym_raw = Vec::new();
+            let mut asym_st = Vec::new();
+            for (li, (side_txt, body_txt)) in [
+                ("permits use,", "Most notably, the TerraSAR\u{2010}X add\u{2010}on mission"),
+                ("distribution and", "produced a new radar\u{2010}derived DEM across"),
+                ("reproduction in", "global coastal watersheds and river basins"),
+                ("any medium.", "with state\u{2010}of\u{2010}the\u{2010}art vertical accuracy."),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let y = 0.25 + li as f32 * 0.024;
+                push_str_glyphs(&mut asym_raw, &mut asym_st, side_txt, 0.06, y, 7.5, false);
+                push_str_glyphs(&mut asym_raw, &mut asym_st, body_txt, 0.35, y, 10.0, false);
+            }
+            let asym_layout = PdfPageLayout {
+                page_text: crate::pdf_engine::PageText::from_raw_glyphs(asym_raw, false),
+                glyph_styles: asym_st,
+                image_rects: Vec::new(),
+                vector_rects: Vec::new(),
+            };
+            let asym_blocks = reflow_pdf_page(0, 612.0, 792.0, &asym_layout, true);
+            let asym_paras: Vec<String> = asym_blocks
+                .iter()
+                .filter(|b| matches!(b, FlowBlock::Paragraph { .. }))
+                .map(|b| b.plain_text())
+                .collect();
+            assert_eq!(
+                asym_paras.len(),
+                2,
+                "asymmetric Page 1 must emit 1 clean body paragraph + 1 separate sidebar block, got: {asym_paras:?}"
+            );
+            assert!(
+                asym_paras[0].contains("TerraSAR\u{2010}X")
+                    && asym_paras[0].contains("state\u{2010}of\u{2010}the\u{2010}art")
+                    && !asym_paras[0].contains("permits use"),
+                "main body paragraph must come first with zero sidebar interleaving & zero spaces around Unicode hyphens: {}",
+                asym_paras[0]
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+#[path = "quality_acceptance_tests.rs"]
+mod quality_acceptance_tests;

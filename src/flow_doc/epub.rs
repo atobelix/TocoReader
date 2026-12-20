@@ -116,6 +116,16 @@ pub fn parse_epub_bytes(bytes: &[u8]) -> Result<FlowDocument, String> {
         path_to_page.insert(chapter_path.clone(), chapter_idx);
         path_to_page.insert(chapter_path.to_ascii_lowercase(), chapter_idx);
         let Ok(raw_bytes) = zip.read_entry(bytes, chapter_path) else {
+            // §8.4 / §9.5: NEVER silently skip an unreadable EPUB chapter — preserve chapter slot
+            // and TOC position with an explicit placeholder callout!
+            doc.blocks.push(FlowBlock::Callout {
+                kind: "warning".into(),
+                title: format!("本章未能读取（第 {} 章）", chapter_idx + 1),
+                runs: vec![FlowRun::plain(format!(
+                    "EPUB 资源 `{chapter_path}` 缺失或无法解压，其他章节仍可正常阅读。"
+                ))],
+                anchor: FlowSourceAnchor::page_only(chapter_idx),
+            });
             continue;
         };
         let html = super::markdown::decode_text_bytes(&raw_bytes);
@@ -345,19 +355,16 @@ impl XhtmlExtractCtx<'_> {
                         }
                         "p" => {
                             flush_loose(&mut loose_runs, self.blocks, self.chapter_idx);
-                            // Extract standalone images inside `<p>` cleanly as figures
+                            // P1-20: Preserve exact in-paragraph reading order of text & inline images
+                            // (e.g. formula images stay right between their surrounding clauses!).
                             let mut runs = Vec::new();
-                            let mut figs = Vec::new();
-                            self.collect_inline_and_images(el, InlineStyle::default(), None, &mut runs, &mut figs);
+                            self.extract_paragraph_ordered(el, InlineStyle::default(), None, &mut runs);
                             let runs = trim_runs(runs);
                             if !runs.is_empty() {
                                 self.blocks.push(FlowBlock::Paragraph {
                                     runs,
                                     anchor: FlowSourceAnchor::page_only(self.chapter_idx),
                                 });
-                            }
-                            for fig in figs {
-                                self.blocks.push(fig);
                             }
                         }
                         "blockquote" => {
@@ -544,7 +551,14 @@ impl XhtmlExtractCtx<'_> {
             if ri > 0 {
                 is_header_row = false;
             }
-            if is_header_row && (saw_th || trs.len() > 1) {
+            // P1-20: Only promote row 0 to header if it explicitly uses `<th>` or sits inside `<thead>`;
+            // NEVER falsely promote ordinary `<td>` data rows into headers!
+            let in_thead = table_el.find_first("thead").is_some_and(|th| {
+                let mut thead_trs = Vec::new();
+                th.collect_all("tr", &mut thead_trs);
+                !thead_trs.is_empty() && ri == 0
+            });
+            if is_header_row && (saw_th || in_thead) {
                 headers = cells;
             } else {
                 rows.push(cells);
@@ -573,6 +587,54 @@ impl XhtmlExtractCtx<'_> {
         }
     }
 
+    /// Walk a `<p>` element in exact document order: whenever an `<img>`/`<image>` is encountered,
+    /// flush accumulated preceding text runs as a Paragraph, emit the Figure right in place, and
+    /// continue collecting subsequent text runs (P1-20).
+    fn extract_paragraph_ordered(
+        &mut self,
+        el: &XmlElement,
+        style: InlineStyle,
+        href: Option<&str>,
+        runs: &mut Vec<FlowRun>,
+    ) {
+        for node in &el.children {
+            match node {
+                XmlNode::Element(child) if matches!(child.tag.as_str(), "img" | "image") => {
+                    let flushed = trim_runs(std::mem::take(runs));
+                    if !flushed.is_empty() {
+                        self.blocks.push(FlowBlock::Paragraph {
+                            runs: flushed,
+                            anchor: FlowSourceAnchor::page_only(self.chapter_idx),
+                        });
+                    }
+                    if let Some(fig) = self.make_figure(child, None) {
+                        self.blocks.push(fig);
+                    }
+                }
+                XmlNode::Element(child)
+                    if matches!(child.tag.as_str(), "span" | "a" | "em" | "strong" | "b" | "i")
+                        && child.find_first("img").is_some() =>
+                {
+                    let mut next_style = style;
+                    let mut next_href = href;
+                    match child.tag.as_str() {
+                        "b" | "strong" => next_style.bold = true,
+                        "i" | "em" => next_style.italic = true,
+                        "a" => {
+                            if let Some(h) = child.attr("href") {
+                                next_href = Some(h);
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.extract_paragraph_ordered(child, next_style, next_href, runs);
+                }
+                other => self.collect_inline_node(other, style, href, runs),
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     fn collect_inline_and_images(
         &mut self,
         el: &XmlElement,

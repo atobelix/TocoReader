@@ -26,6 +26,8 @@ pub(super) struct MiniPdfViewer {
     pub column_x_bounds: [f32; 2],
     /// Current visible region in normalized page space `[0..1]^2`.
     pub view_rect: NormRect,
+    /// Optional exact normalized highlight box of the peeked excerpt (drawn over the preview image).
+    pub highlight_rect: Option<NormRect>,
     /// Normalized region currently covered by `texture` (for instant 60fps pan/zoom projection).
     pub rendered_rect: Option<NormRect>,
     pub texture: Option<(TextureHandle, [usize; 2])>,
@@ -76,6 +78,7 @@ impl MiniPdfViewer {
                 x1: 0.96,
                 y1: ((y_norm - 0.14).clamp(0.0, 0.66) + 0.34).min(1.0),
             },
+            highlight_rect: None,
             rendered_rect: None,
             texture: None,
             needs_auto_frame: true,
@@ -114,6 +117,7 @@ struct ViewerAction {
     promote_pin: bool,
     unpin: bool,
     jump_to: Option<(u64, usize, f32)>,
+    dock_split: Option<(u64, usize, f32)>,
 }
 
 impl TocoReaderApp {
@@ -206,6 +210,70 @@ impl TocoReaderApp {
         }
     }
 
+    /// Explicit "看原文" (Peek Original PDF) floating viewer from PDF Reading Mode selection (§8.1):
+    /// opens immediately beside the selection WITHOUT exiting Reading Mode, altering main progress,
+    /// or clearing the active selection. Can be zoomed, scrolled, or pinned to stay side-by-side!
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_peek_original_pdf(
+        &mut self,
+        doc_id: u64,
+        target_page: usize,
+        norm_rect: NormRect,
+        anchor_pos: Pos2,
+        hint_text: Option<String>,
+        now: f64,
+    ) {
+        let id = self.next_link_preview_id;
+        self.next_link_preview_id = self.next_link_preview_id.wrapping_add(1).max(1);
+        let cx = ((norm_rect.x0 + norm_rect.x1) * 0.5).clamp(0.05, 0.95);
+        let cy = ((norm_rect.y0 + norm_rect.y1) * 0.5).clamp(0.0, 1.0);
+        let link_rect = Rect::from_center_size(anchor_pos, Vec2::new(24.0, 20.0));
+        let mut viewer = MiniPdfViewer::new(
+            id,
+            doc_id,
+            target_page,
+            Some(cx),
+            cy,
+            hint_text,
+            link_rect,
+            now,
+            self.frame_counter,
+        );
+        // Immediate display (no hover delay) & gently pinned beside selection with exact excerpt highlight box!
+        viewer.highlight_rect = Some(norm_rect);
+        viewer.shown = true;
+        viewer.pinned = true;
+        // A26: Reuse existing peek slot ONLY when the passage selection genuinely overlaps the
+        // existing pin (or matches the exact same hint & tight vertical band) — NEVER swallow
+        // adjacent distinct non-overlapping lines/formulas with wide geometric padding!
+        let same_passage = |v: &MiniPdfViewer| -> bool {
+            if v.doc_id != doc_id || v.initial_page != target_page {
+                return false;
+            }
+            if let Some(prev_r) = v.highlight_rect {
+                let strict_overlap = prev_r.x0 < norm_rect.x1
+                    && norm_rect.x0 < prev_r.x1
+                    && prev_r.y0 < norm_rect.y1
+                    && norm_rect.y0 < prev_r.y1;
+                let near_identical = (prev_r.x0 - norm_rect.x0).abs() < 0.008
+                    && (prev_r.x1 - norm_rect.x1).abs() < 0.008
+                    && (prev_r.y0 - norm_rect.y0).abs() < 0.005
+                    && (prev_r.y1 - norm_rect.y1).abs() < 0.005;
+                strict_overlap || near_identical
+            } else {
+                (v.initial_y_norm - cy).abs() < 0.005 && v.hint_text == viewer.hint_text
+            }
+        };
+        if let Some(existing) = self.pinned_link_previews.iter_mut().find(|v| same_passage(v)) {
+            *existing = viewer;
+            return;
+        }
+        if self.pinned_link_previews.len() >= 4 {
+            self.pinned_link_previews.remove(0);
+        }
+        self.pinned_link_previews.push(viewer);
+    }
+
     /// Hover-trigger entry called from `canvas_input.rs` when pointer hovers an internal PDF link.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn notify_hover_internal_link(
@@ -273,6 +341,7 @@ impl TocoReaderApp {
 
         // 1) Render pinned floating mini-viewers first (Order::Foreground so they stay beneath modals)
         let mut jump_req: Option<(u64, usize, f32)> = None;
+        let mut dock_split_req: Option<(u64, usize, f32)> = None;
         let mut unpinned_for_next_frame: Option<MiniPdfViewer> = None;
         let mut pinned_idx = 0;
         while pinned_idx < self.pinned_link_previews.len() {
@@ -281,8 +350,11 @@ impl TocoReaderApp {
             if let Some(j) = act.jump_to {
                 jump_req = Some(j);
             }
-            if act.close {
-                // dropped
+            if let Some(d) = act.dock_split {
+                dock_split_req = Some(d);
+            }
+            if act.close || act.dock_split.is_some() {
+                // dropped or docked into right split pane
             } else if act.unpin {
                 viewer.pinned = false;
                 viewer.dragging_move = None;
@@ -373,11 +445,11 @@ impl TocoReaderApp {
             if let Some(j) = act.jump_to {
                 jump_req = Some(j);
             }
-            if let Some(edge) = lp.dragging_resize {
-                let _ = edge;
+            if let Some(d) = act.dock_split {
+                dock_split_req = Some(d);
             }
-            if act.close {
-                // closed
+            if act.close || act.dock_split.is_some() {
+                // closed or docked
             } else if act.promote_pin {
                 lp.pinned = true;
                 if self.pinned_link_previews.len() >= 4 {
@@ -389,11 +461,19 @@ impl TocoReaderApp {
             }
         }
 
-        if let Some((doc_id, pg, y_norm)) = jump_req {
-            if let Some(tab_idx) = self.tabs.iter().position(|t| t.doc_id == doc_id) {
-                self.active_tab = tab_idx;
-                self.tabs[tab_idx].jump_to_target_with_history(pg, y_norm);
-            }
+        if let Some((doc_id, pg, y_norm)) = dock_split_req
+            && let Some(tab_idx) = self.tabs.iter().position(|t| t.doc_id == doc_id)
+        {
+            let mut sp = SplitPaneState::new(tab_idx, pg, None);
+            sp.pending_scroll_target = Some((pg, y_norm.clamp(0.0, 1.0)));
+            self.split_pane = Some(sp);
+        }
+
+        if let Some((doc_id, pg, y_norm)) = jump_req
+            && let Some(tab_idx) = self.tabs.iter().position(|t| t.doc_id == doc_id)
+        {
+            self.active_tab = tab_idx;
+            self.tabs[tab_idx].jump_to_target_with_history(pg, y_norm);
         }
     }
 
@@ -410,6 +490,7 @@ impl TocoReaderApp {
             promote_pin: false,
             unpin: false,
             jump_to: None,
+            dock_split: None,
         };
         let is_en = self.lang() == ResolvedLang::EnUs;
         let screen = ctx.content_rect();
@@ -571,6 +652,12 @@ impl TocoReaderApp {
                         rx -= 24.0;
                         // Jump button
                         let jump_r = Rect::from_center_size(
+                            Pos2::new(rx - 11.0, hdr_r.center().y),
+                            btn_sz,
+                        );
+                        rx -= 24.0;
+                        // Dock to Right Split View button (§3.1 Step 2)
+                        let split_r = Rect::from_center_size(
                             Pos2::new(rx - 11.0, hdr_r.center().y),
                             btn_sz,
                         );
@@ -811,6 +898,28 @@ impl TocoReaderApp {
                             }
                         }
 
+                        // Dock to Right Split View button
+                        if paint_mini_btn(
+                            ui,
+                            "dock_split",
+                            split_r,
+                            Icon::SplitView,
+                            false,
+                            true,
+                            if is_en {
+                                "Dock to right split view"
+                            } else {
+                                "固定到右侧分屏对照"
+                            },
+                        ) {
+                            let cy = if lp.page == lp.initial_page {
+                                lp.focus_y_norm
+                            } else {
+                                ((lp.view_rect.y0 + lp.view_rect.y1) * 0.5).clamp(0.0, 1.0)
+                            };
+                            action.dock_split = Some((lp.doc_id, lp.page, cy));
+                        }
+
                         // Jump button
                         if paint_mini_btn(
                             ui,
@@ -883,12 +992,39 @@ impl TocoReaderApp {
                             );
                         }
 
-                        // Subtle target citation indicator pill along left edge on initial target page
+                        // Subtle target citation indicator pill + exact excerpt highlight box on initial target page
                         if lp.page == lp.initial_page && !lp.needs_auto_frame {
                             let vr = lp.view_rect;
+                            let vw = vr.width().max(1e-4);
+                            let vh = vr.height().max(1e-4);
+                            if let Some(hr) = lp.highlight_rect
+                                && hr.width() > 0.002
+                                && hr.height() > 0.002
+                            {
+                                let hx0 = vp_rect.left() + ((hr.x0 - vr.x0) / vw) * vp_rect.width();
+                                let hy0 = vp_rect.top() + ((hr.y0 - vr.y0) / vh) * vp_rect.height();
+                                let hx1 = vp_rect.left() + ((hr.x1 - vr.x0) / vw) * vp_rect.width();
+                                let hy1 = vp_rect.top() + ((hr.y1 - vr.y0) / vh) * vp_rect.height();
+                                let box_r = Rect::from_min_max(
+                                    Pos2::new(hx0 - 2.0, hy0 - 2.0),
+                                    Pos2::new(hx1 + 2.0, hy1 + 2.0),
+                                );
+                                let cp = p.with_clip_rect(vp_rect);
+                                cp.rect_filled(
+                                    box_r,
+                                    MICRO_RADIUS,
+                                    with_alpha_factor(pal.brand_accent, 0.14),
+                                );
+                                cp.rect_stroke(
+                                    box_r,
+                                    MICRO_RADIUS,
+                                    Stroke::new(1.2, with_alpha_factor(pal.brand_accent, 0.72)),
+                                    StrokeKind::Outside,
+                                );
+                            }
                             let anchor_y = lp.focus_y_norm + 0.008;
                             if anchor_y >= vr.y0 && anchor_y <= vr.y1 {
-                                let rel_y = (anchor_y - vr.y0) / vr.height().max(1e-4);
+                                let rel_y = (anchor_y - vr.y0) / vh;
                                 let sy = vp_rect.top() + rel_y * vp_rect.height();
                                 let marker = Rect::from_center_size(
                                     Pos2::new(vp_rect.left() + 4.0, sy),

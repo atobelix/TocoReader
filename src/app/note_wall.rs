@@ -10,6 +10,8 @@ use std::collections::HashSet;
 #[derive(Clone, Debug)]
 pub(super) struct CrossDocNoteEntry {
     pub path: Option<PathBuf>,
+    pub document_id: Option<String>,
+    pub record_uid: String,
     pub open_tab_idx: Option<usize>,
     pub doc_title: String,
     pub page: usize,
@@ -53,6 +55,8 @@ pub(super) fn collect_notes_from_store(
         let anchor = a.anchor_norm();
         entries.push(CrossDocNoteEntry {
             path: path.clone(),
+            document_id: store.document_id.clone(),
+            record_uid: a.record_uid.clone(),
             open_tab_idx,
             doc_title: doc_title.clone(),
             page: a.page,
@@ -222,39 +226,166 @@ impl TocoReaderApp {
         }
     }
 
-    /// Export all cross-document notes & highlights currently shown on the Note Wall into one Markdown file.
-    pub(super) fn export_cross_doc_notes_markdown(&mut self, ctx: &egui::Context, entries: &[CrossDocNoteEntry]) {
-        let lang = self.lang();
+    /// Self-contained Note Wall Markdown + verified image bundle writer (A59):
+    /// Reuses real document identity bindings (`document_id` / `ensure_doc_binding` + `&uid=`)
+    /// and writes/verifies every referenced image into a fresh sibling `<stem>.assets` dir
+    /// BEFORE atomically publishing the Markdown file!
+    pub(super) fn write_cross_doc_notes_deliverable(
+        entries: &[CrossDocNoteEntry],
+        save_path: &std::path::Path,
+        lang: ResolvedLang,
+    ) -> Result<usize, String> {
         let is_en = lang == ResolvedLang::EnUs;
         if entries.is_empty() {
-            self.show_toast(
-                ctx,
-                if is_en { "No notes to export" } else { "当前没有可导出的笔记或高亮" },
-            );
-            return;
+            return Err(if is_en {
+                "No notes to export".into()
+            } else {
+                "当前没有可导出的笔记或高亮".into()
+            });
         }
+        let md_stem = save_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("TocoReader-All-Notes");
+        let parent = save_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let mut asset_rel_dir = format!("{md_stem}.assets");
+
+        // 1) Collect unique image attachments across all entries and pre-flight verify decodability
+        let mut img_sources: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut seen_imgs: HashSet<String> = HashSet::new();
+        let mut missing_imgs: Vec<String> = Vec::new();
+        for e in entries {
+            for img in &e.images {
+                if !seen_imgs.insert(img.clone()) {
+                    continue;
+                }
+                if let Some(src_p) = crate::annotations::resolve_note_image_path(e.path.as_deref(), img)
+                    && let Ok(bytes) = std::fs::read(&src_p)
+                    && image::load_from_memory(&bytes).is_ok()
+                {
+                    img_sources.push((img.clone(), bytes));
+                } else {
+                    missing_imgs.push(img.clone());
+                }
+            }
+        }
+        if !missing_imgs.is_empty() {
+            return Err(format!(
+                "Missing or unreadable note image(s): {}",
+                missing_imgs.join(", ")
+            ));
+        }
+
+        // 2) Prepare a fresh unused assets directory before touching `.md`
+        let mut created_dir: Option<PathBuf> = None;
+        if !img_sources.is_empty() {
+            let mut assets_dir = parent.join(&asset_rel_dir);
+            if assets_dir.exists() {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                asset_rel_dir = format!("{md_stem}.assets_{:x}", stamp & 0xFFFF_FFFF);
+                assets_dir = parent.join(&asset_rel_dir);
+            }
+            std::fs::create_dir_all(&assets_dir)
+                .map_err(|e| format!("Failed to create export assets directory: {e}"))?;
+            for (img, bytes) in &img_sources {
+                let dst = assets_dir.join(img);
+                if let Err(e) = crate::persistence::write_atomic_verified(&dst, bytes).and_then(|()| {
+                    image::image_dimensions(&dst)
+                        .map(|_| ())
+                        .map_err(|de| format!("Exported image verification failed ({img}): {de}"))
+                }) {
+                    let _ = std::fs::remove_dir_all(&assets_dir);
+                    return Err(e);
+                }
+            }
+            created_dir = Some(assets_dir);
+        }
+
+        // 3) Build Markdown grouped by unique document identity using real resolvable doc tokens & record UIDs
         let mut md = format!(
             "# {}\n\n",
             if is_en { "TocoReader — Collected Reading Notes" } else { "TocoReader — 跨文档阅读笔记汇总" }
         );
-        let mut by_doc: Vec<(String, Vec<&CrossDocNoteEntry>)> = Vec::new();
+        type DocNoteGroup<'a> = (
+            String,
+            String,
+            Option<PathBuf>,
+            Option<String>,
+            Vec<&'a CrossDocNoteEntry>,
+        );
+        let mut by_doc: Vec<DocNoteGroup<'_>> = Vec::new();
         for e in entries {
-            if let Some(group) = by_doc.iter_mut().find(|(t, _)| t == &e.doc_title) {
-                group.1.push(e);
+            let identity = e
+                .path
+                .as_ref()
+                .map(|p| crate::persistence::canonical_path_key(p))
+                .unwrap_or_else(|| format!("tab:{:?}:{}", e.open_tab_idx, e.doc_title));
+            if let Some(group) = by_doc.iter_mut().find(|(id, _, _, _, _)| id == &identity) {
+                if group.3.is_none() && e.document_id.is_some() {
+                    group.3 = e.document_id.clone();
+                }
+                group.4.push(e);
             } else {
-                by_doc.push((e.doc_title.clone(), vec![e]));
+                by_doc.push((
+                    identity,
+                    e.doc_title.clone(),
+                    e.path.clone(),
+                    e.document_id.clone(),
+                    vec![e],
+                ));
             }
         }
-        for (doc_title, mut items) in by_doc {
+        let mut title_counts: HashMap<String, usize> = HashMap::new();
+        for (_, t, _, _, _) in &by_doc {
+            *title_counts.entry(t.clone()).or_insert(0) += 1;
+        }
+        for (identity, doc_title, doc_path, doc_id_opt, mut items) in by_doc {
             items.sort_by_key(|e| (e.page, e.anno_id));
-            md.push_str(&format!("## {doc_title}\n\n"));
+            let heading = if title_counts.get(&doc_title).copied().unwrap_or(0) > 1 {
+                let parent_hint = doc_path
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| identity.chars().take(8).collect());
+                format!("{doc_title} ({parent_hint})")
+            } else {
+                doc_title
+            };
+            let doc_token = doc_id_opt
+                .or_else(|| {
+                    doc_path.as_deref().and_then(|p| {
+                        let fp = crate::annotations::compute_pdf_fingerprint(p);
+                        crate::persistence::ensure_doc_binding(p, fp.as_deref()).ok()
+                    })
+                })
+                .unwrap_or_else(|| {
+                    format!(
+                        "doc_{}",
+                        &crate::persistence::sha256_hex(identity.as_bytes())[..16]
+                    )
+                });
+            md.push_str(&format!("## {heading}\n\n"));
             for e in items {
                 let pg_lbl = if is_en {
                     format!("Page {}", e.page + 1)
                 } else {
                     format!("第 {} 页", e.page + 1)
                 };
-                md.push_str(&format!("### {pg_lbl} · {}\n\n", e.color.name_for(lang)));
+                let open_lbl = if is_en { "Open in TocoReader" } else { "在 TocoReader 打开" };
+                let uid_param = if e.record_uid.is_empty() {
+                    String::new()
+                } else {
+                    format!("&uid={}", e.record_uid)
+                };
+                md.push_str(&format!(
+                    "### {pg_lbl} · {} · [{open_lbl}](tocoreader://open?doc={doc_token}&page={}{uid_param})\n\n",
+                    e.color.name_for(lang),
+                    e.page + 1
+                ));
                 if !e.quote.trim().is_empty() {
                     for line in e.quote.trim().lines() {
                         md.push_str(&format!("> {}\n", line.trim_end()));
@@ -265,11 +396,37 @@ impl TocoReaderApp {
                     md.push_str(e.note.trim());
                     md.push_str("\n\n");
                 }
+                if !e.images.is_empty() {
+                    for img in &e.images {
+                        md.push_str(&format!("![{img}](./{asset_rel_dir}/{img})\n\n"));
+                    }
+                }
                 if !e.tags.is_empty() {
                     let ts = e.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ");
                     md.push_str(&format!("{ts}\n\n"));
                 }
             }
+        }
+
+        if let Err(e) = crate::persistence::write_atomic_verified(save_path, md.as_bytes()) {
+            if let Some(ref d) = created_dir {
+                let _ = std::fs::remove_dir_all(d);
+            }
+            return Err(e);
+        }
+        Ok(img_sources.len())
+    }
+
+    /// Export all cross-document notes & highlights currently shown on the Note Wall into one Markdown bundle.
+    pub(super) fn export_cross_doc_notes_markdown(&mut self, ctx: &egui::Context, entries: &[CrossDocNoteEntry]) {
+        let lang = self.lang();
+        let is_en = lang == ResolvedLang::EnUs;
+        if entries.is_empty() {
+            self.show_toast(
+                ctx,
+                if is_en { "No notes to export" } else { "当前没有可导出的笔记或高亮" },
+            );
+            return;
         }
         let default_name = if is_en {
             "TocoReader-All-Notes.md"
@@ -281,10 +438,20 @@ impl TocoReaderApp {
             .add_filter("Markdown", &["md"])
             .save_file()
         {
-            match std::fs::write(&save_path, md) {
-                Ok(_) => self.show_toast(
+            match Self::write_cross_doc_notes_deliverable(entries, &save_path, lang) {
+                Ok(n_imgs) => self.show_toast(
                     ctx,
-                    if is_en { "Exported collected notes to Markdown" } else { "已导出跨文档 Markdown 笔记汇总" },
+                    if is_en {
+                        if n_imgs > 0 {
+                            format!("Exported collected notes with {n_imgs} image(s)")
+                        } else {
+                            "Exported collected notes to Markdown".into()
+                        }
+                    } else if n_imgs > 0 {
+                        format!("已导出跨文档笔记汇总与 {n_imgs} 张图片")
+                    } else {
+                        "已导出跨文档 Markdown 笔记汇总".into()
+                    },
                 ),
                 Err(e) => self.show_toast(ctx, format!("Export failed: {e}")),
             }
@@ -292,19 +459,19 @@ impl TocoReaderApp {
     }
 
     fn jump_to_cross_doc_note(&mut self, entry: &CrossDocNoteEntry) {
+        let loc = ContentLocator::from_page_y(entry.page, entry.y_norm);
         if let Some(ti) = entry.open_tab_idx
             && ti < self.tabs.len()
         {
             self.switch_to_tab(ti);
             let tab = &mut self.tabs[self.active_tab];
             tab.selected_anno_id = Some(entry.anno_id);
-            tab.jump_to_target_with_history(entry.page, entry.y_norm);
+            tab.request_navigation(loc, NavigationPriority::ExplicitUserJump, true);
         } else if let Some(path) = &entry.path {
             self.open_file_path(path.clone());
             if let Some(tab) = self.current_tab_mut() {
                 tab.selected_anno_id = Some(entry.anno_id);
-                tab.pending_scroll_target = Some((entry.page, entry.y_norm));
-                tab.pending_scroll_to_page = Some(entry.page);
+                tab.request_navigation(loc, NavigationPriority::ExplicitUserJump, false);
             }
         }
     }
@@ -725,7 +892,9 @@ impl TocoReaderApp {
                             return;
                         }
                         if export_all_clicked {
-                            let export_list = self.collect_cross_doc_notes(ctx, now);
+                            // P1-17: Export the EXACT currently filtered result snapshot (never silently ignore active filters!)
+                            let export_list: Vec<CrossDocNoteEntry> =
+                                filtered.iter().map(|e| (*e).clone()).collect();
                             self.export_cross_doc_notes_markdown(ctx, &export_list);
                         }
 
@@ -842,62 +1011,73 @@ impl TocoReaderApp {
                                             if !all_tags.is_empty() {
                                                 hairline_h(ui, pal);
                                                 ui.label(
-                                                    RichText::new(if is_en { "By Tag" } else { "按标签筛选" })
-                                                        .font(caption())
-                                                        .color(pal.ink_muted),
+                                                    RichText::new(if is_en {
+                                                        format!("By Tag ({})", all_tags.len())
+                                                    } else {
+                                                        format!("按标签筛选（共 {} 个）", all_tags.len())
+                                                    })
+                                                    .font(caption())
+                                                    .color(pal.ink_muted),
                                                 );
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                                    for tg in all_tags.iter().take(16) {
-                                                        let active = self
-                                                            .note_wall_tag
-                                                            .as_deref()
-                                                            .is_some_and(|x| x.eq_ignore_ascii_case(tg));
-                                                        let lbl = format!("#{tg}");
-                                                        let tw = ui
-                                                            .painter()
-                                                            .layout_no_wrap(
-                                                                lbl.clone(),
-                                                                caption(),
-                                                                pal.ink_primary,
-                                                            )
-                                                            .size()
-                                                            .x;
-                                                        let (tr, resp) = ui.allocate_exact_size(
-                                                            Vec2::new(tw + 16.0, 22.0),
-                                                            Sense::click(),
-                                                        );
-                                                        let resp = resp
-                                                            .on_hover_cursor(CursorIcon::PointingHand);
-                                                        ui.painter().rect_filled(
-                                                            tr,
-                                                            CONTROL_RADIUS,
-                                                            if active {
-                                                                pal.brand_accent_soft
-                                                            } else {
-                                                                pal.bg_subtle
-                                                            },
-                                                        );
-                                                        ui.painter().text(
-                                                            tr.center(),
-                                                            Align2::CENTER_CENTER,
-                                                            lbl,
-                                                            caption(),
-                                                            if active {
-                                                                pal.accent_ink
-                                                            } else {
-                                                                pal.ink_secondary
-                                                            },
-                                                        );
-                                                        if resp.clicked() {
-                                                            self.note_wall_tag = if active {
-                                                                None
-                                                            } else {
-                                                                Some(tg.clone())
-                                                            };
-                                                        }
-                                                    }
-                                                });
+                                                // P1-18: Scrollable full tag cloud — NEVER truncate tags at 16!
+                                                ScrollArea::vertical()
+                                                    .id_salt("nw_filter_tags_scroll")
+                                                    .max_height(150.0)
+                                                    .auto_shrink([false, true])
+                                                    .show(ui, |ui| {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                                            for tg in &all_tags {
+                                                                let active = self
+                                                                    .note_wall_tag
+                                                                    .as_deref()
+                                                                    .is_some_and(|x| x.eq_ignore_ascii_case(tg));
+                                                                let lbl = format!("#{tg}");
+                                                                let tw = ui
+                                                                    .painter()
+                                                                    .layout_no_wrap(
+                                                                        lbl.clone(),
+                                                                        caption(),
+                                                                        pal.ink_primary,
+                                                                    )
+                                                                    .size()
+                                                                    .x;
+                                                                let (tr, resp) = ui.allocate_exact_size(
+                                                                    Vec2::new(tw + 16.0, 22.0),
+                                                                    Sense::click(),
+                                                                );
+                                                                let resp = resp
+                                                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                                                ui.painter().rect_filled(
+                                                                    tr,
+                                                                    CONTROL_RADIUS,
+                                                                    if active {
+                                                                        pal.brand_accent_soft
+                                                                    } else {
+                                                                        pal.bg_subtle
+                                                                    },
+                                                                );
+                                                                ui.painter().text(
+                                                                    tr.center(),
+                                                                    Align2::CENTER_CENTER,
+                                                                    lbl,
+                                                                    caption(),
+                                                                    if active {
+                                                                        pal.accent_ink
+                                                                    } else {
+                                                                        pal.ink_secondary
+                                                                    },
+                                                                );
+                                                                if resp.clicked() {
+                                                                    self.note_wall_tag = if active {
+                                                                        None
+                                                                    } else {
+                                                                        Some(tg.clone())
+                                                                    };
+                                                                }
+                                                            }
+                                                        });
+                                                    });
                                             }
                                         });
                                 });

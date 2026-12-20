@@ -3,7 +3,9 @@
 
 use crate::annotations::NormRect;
 use crate::flow_doc::epub::{extract_epub_cover_bytes, parse_epub_bytes};
-use crate::flow_doc::markdown::{decode_text_bytes, parse_markdown, parse_plain_text};
+use crate::flow_doc::markdown::{
+    decode_text_bytes_with_override, parse_markdown, parse_plain_text,
+};
 use crate::flow_doc::FlowDocument;
 use crate::formats::{
     decode_raster_image, natural_cmp, prepare_page_image_for_canvas, probe_image_dimensions,
@@ -411,14 +413,15 @@ pub(crate) fn flow_doc_worker_loop(
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned());
 
+    let enc_choice = crate::settings::AppSettings::load().encoding_for_path(&path);
     let parsed: Result<FlowDocument, String> = match kind {
         DocumentKind::Epub => parse_epub_bytes(bytes),
         DocumentKind::Markdown => {
-            let text = decode_text_bytes(bytes);
+            let text = decode_text_bytes_with_override(bytes, enc_choice);
             Ok(parse_markdown(&text, path.parent(), stem))
         }
         DocumentKind::PlainText => {
-            let text = decode_text_bytes(bytes);
+            let text = decode_text_bytes_with_override(bytes, enc_choice);
             Ok(parse_plain_text(&text, stem))
         }
         _ => Err("Unsupported flow document format".into()),
@@ -445,10 +448,23 @@ pub(crate) fn flow_doc_worker_loop(
     }
     .to_owned();
 
-    // Keep lightweight plain-text copy per chapter/section for Global Search (`ExtractAllText`)
-    let page_plain_texts: Vec<String> = (0..page_count)
-        .map(|pg| flow_doc.plain_text_for_page(pg))
-        .collect();
+    // Single-pass O(blocks) grouping of plain text per chapter/section (eliminates O(pages * blocks) scan!)
+    let mut page_plain_texts: Vec<String> = vec![String::new(); page_count];
+    for blk in &flow_doc.blocks {
+        let pg = blk.anchor().page;
+        if pg >= page_count {
+            continue;
+        }
+        let t = blk.plain_text();
+        let tr = t.trim();
+        if !tr.is_empty() {
+            let slot = &mut page_plain_texts[pg];
+            if !slot.is_empty() {
+                slot.push('\n');
+            }
+            slot.push_str(tr);
+        }
+    }
 
     let _ = evt_tx.send(EngineEvent::Loaded(DocumentMeta {
         doc_id,

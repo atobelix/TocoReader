@@ -237,10 +237,34 @@ fn default_font_size() -> f32 {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UserBookmark {
     pub id: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub record_uid: String,
     pub page: usize,
     #[serde(default)]
     pub y_norm: f32,
     pub label: String,
+    /// Optional fine-grained sentence/paragraph locator (EPUB/MD/TXT/PDF) so multiple bookmarks
+    /// in one long chapter coexist cleanly and jump back to the exact line (P0-02).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<crate::locator::ContentLocator>,
+}
+
+impl UserBookmark {
+    /// Semantic equality across all persistent fields (excludes local numeric `id` and `record_uid`).
+    pub fn semantically_equal(&self, other: &Self) -> bool {
+        self.page == other.page
+            && (self.y_norm - other.y_norm).abs() < 0.001
+            && self.label == other.label
+            && self.locator == other.locator
+    }
+
+    pub fn semantic_hash(&self) -> String {
+        let mut copy = self.clone();
+        copy.id = 0;
+        copy.record_uid.clear();
+        let bytes = serde_json::to_vec(&copy).unwrap_or_default();
+        crate::persistence::sha256_hex(&bytes)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -309,6 +333,8 @@ pub struct FlowSpan {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Annotation {
     pub id: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub record_uid: String,
     pub page: usize,
     pub color: AnnoColor,
     pub kind: AnnotationKind,
@@ -325,9 +351,35 @@ pub struct Annotation {
     /// Exact character-range span when created inside Reading Mode (`FlowDocument`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow_span: Option<FlowSpan>,
+    /// Drift-proof source-level multi-segment anchor + surrounding quote context (P0-03).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_range: Option<crate::locator::SourceRange>,
 }
 
 impl Annotation {
+    /// Semantic equality across all persistent business fields (excludes local numeric `id` and `record_uid`).
+    pub fn semantically_equal(&self, other: &Self) -> bool {
+        self.page == other.page
+            && self.color == other.color
+            && self.kind == other.kind
+            && self.comment == other.comment
+            && self.tags == other.tags
+            && self.images == other.images
+            && self.native_obj == other.native_obj
+            && self.flow_span == other.flow_span
+            && self.source_range == other.source_range
+    }
+
+    /// Deterministic SHA-256 over persistent semantic content (used for deterministic UID migration
+    /// and idempotent `KeepBoth` conflict branch naming).
+    pub fn semantic_hash(&self) -> String {
+        let mut copy = self.clone();
+        copy.id = 0;
+        copy.record_uid.clear();
+        let bytes = serde_json::to_vec(&copy).unwrap_or_default();
+        crate::persistence::sha256_hex(&bytes)
+    }
+
     #[allow(dead_code)]
     pub fn category_tag(&self) -> &'static str {
         self.category_tag_for(ResolvedLang::ZhCn)
@@ -351,52 +403,52 @@ impl Annotation {
         self.summary_for(ResolvedLang::ZhCn)
     }
 
+    /// Pure source passage excerpt text (NEVER prepends `self.comment` — prevents comment duplication!).
+    pub fn excerpt_text(&self) -> String {
+        match &self.kind {
+            AnnotationKind::Highlight { text, .. }
+            | AnnotationKind::Underline { text, .. }
+            | AnnotationKind::Strikeout { text, .. } => clean_single_line(text),
+            AnnotationKind::Note { content, .. } | AnnotationKind::FreeText { content, .. } => {
+                clean_single_line(content)
+            }
+            AnnotationKind::RectBox { .. }
+            | AnnotationKind::Freehand { .. }
+            | AnnotationKind::Signature { .. } => String::new(),
+        }
+    }
+
     pub fn summary_for(&self, lang: ResolvedLang) -> String {
         let is_en = lang == ResolvedLang::EnUs;
-        let primary = match &self.kind {
-            AnnotationKind::Highlight { text, .. } => {
-                if text.trim().is_empty() {
+        let raw = self.excerpt_text();
+        let primary = if !raw.is_empty() {
+            raw
+        } else {
+            match &self.kind {
+                AnnotationKind::Highlight { .. } => {
                     if is_en { "Highlighted area" } else { "高亮区域" }.to_owned()
-                } else {
-                    clean_single_line(text)
                 }
-            }
-            AnnotationKind::Underline { text, .. } => {
-                if text.trim().is_empty() {
+                AnnotationKind::Underline { .. } => {
                     if is_en { "Underlined text" } else { "下划线标注" }.to_owned()
-                } else {
-                    clean_single_line(text)
                 }
-            }
-            AnnotationKind::Strikeout { text, .. } => {
-                if text.trim().is_empty() {
+                AnnotationKind::Strikeout { .. } => {
                     if is_en { "Strikethrough" } else { "删除线标注" }.to_owned()
-                } else {
-                    clean_single_line(text)
                 }
-            }
-            AnnotationKind::RectBox { .. } => {
-                if is_en { "Rectangle box" } else { "矩形框选" }.to_owned()
-            }
-            AnnotationKind::Freehand { .. } => {
-                if is_en { "Freehand stroke" } else { "手绘线条" }.to_owned()
-            }
-            AnnotationKind::Note { content, .. } => {
-                if content.trim().is_empty() {
+                AnnotationKind::RectBox { .. } => {
+                    if is_en { "Rectangle box" } else { "矩形框选" }.to_owned()
+                }
+                AnnotationKind::Freehand { .. } => {
+                    if is_en { "Freehand stroke" } else { "手绘线条" }.to_owned()
+                }
+                AnnotationKind::Note { .. } => {
                     if is_en { "Empty note" } else { "空白便签" }.to_owned()
-                } else {
-                    clean_single_line(content)
                 }
-            }
-            AnnotationKind::FreeText { content, .. } => {
-                if content.trim().is_empty() {
+                AnnotationKind::FreeText { .. } => {
                     if is_en { "Empty text" } else { "空白文字" }.to_owned()
-                } else {
-                    clean_single_line(content)
                 }
-            }
-            AnnotationKind::Signature { .. } => {
-                if is_en { "Signature" } else { "电子签名" }.to_owned()
+                AnnotationKind::Signature { .. } => {
+                    if is_en { "Signature" } else { "电子签名" }.to_owned()
+                }
             }
         };
         if !self.comment.trim().is_empty()
@@ -604,9 +656,7 @@ pub fn smart_clean_copied_text(raw: &str) -> String {
         }
 
         // Join CJK seamlessly without extra spaces; join Latin words with a single space
-        if is_cjk(prev_char) && is_cjk(next_char) {
-            out.push_str(trimmed);
-        } else if prev_char.is_whitespace() {
+        if (is_cjk(prev_char) && is_cjk(next_char)) || prev_char.is_whitespace() {
             out.push_str(trimmed);
         } else {
             out.push(' ');
@@ -633,17 +683,55 @@ fn point_to_segment_dist(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     ((p[0] - px).powi(2) + (p[1] - py).powi(2)).sqrt()
 }
 
+pub const CURRENT_SCHEMA_VERSION: u32 = 6;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct PersistedFile {
-    version: u32,
-    next_id: u64,
-    items: Vec<Annotation>,
+pub struct PersistedFile {
+    pub version: u32,
+    pub next_id: u64,
+    pub items: Vec<Annotation>,
     #[serde(default)]
-    bookmarks: Vec<UserBookmark>,
+    pub bookmarks: Vec<UserBookmark>,
     #[serde(default)]
-    dismissed_native_objs: Vec<(u32, u16)>,
+    pub dismissed_native_objs: Vec<(u32, u16)>,
     #[serde(default)]
-    content_fingerprint: Option<String>,
+    pub content_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_id: Option<String>,
+    #[serde(default)]
+    pub save_revision: u64,
+    #[serde(default)]
+    pub last_saved_at: u64,
+    #[serde(default)]
+    pub explicitly_cleared: bool,
+}
+
+/// Immutable snapshot of the last successfully persisted annotation state (P0-01 committed baseline).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CommittedSnapshot {
+    pub items: Vec<Annotation>,
+    pub bookmarks: Vec<UserBookmark>,
+    pub dismissed_native_objs: Vec<(u32, u16)>,
+}
+
+impl CommittedSnapshot {
+    pub fn from_store(store: &AnnotationStore) -> Self {
+        Self {
+            items: store.items.clone(),
+            bookmarks: store.bookmarks.clone(),
+            dismissed_native_objs: store.dismissed_native_objs.clone(),
+        }
+    }
+}
+
+fn generate_record_uid(prefix: &str, id: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seed = format!("{prefix}:{id}:{}:{now}", std::process::id());
+    let h = crate::persistence::sha256_hex(seed.as_bytes());
+    format!("{prefix}_{}", &h[..16])
 }
 
 /// Fast, deterministic PDF content fingerprint (file size + head 64KB + tail 64KB -> 32-char SHA-256 prefix)
@@ -691,36 +779,83 @@ pub fn note_assets_sidecar_dir(pdf_path: &Path) -> PathBuf {
 
 /// Save a pasted RGBA image as a compressed PNG in both the sibling `<pdf>.tocoreader_assets/`
 /// directory and the central `TocoReader/note_assets/` mirror so moved PDFs never lose pasted figures.
+/// Content-addressed over `(pixel_format, width, height, rgba_bytes)` so identical raw bytes with
+/// different dimensions (e.g. 2×3 vs 3×2) NEVER collide or overwrite each other!
 pub fn save_note_image_asset(
     pdf_path: Option<&Path>,
     width: usize,
     height: usize,
     rgba: &[u8],
 ) -> Result<String, String> {
-    let digest = crate::pdf_crypto::sha256(rgba);
+    let expected_len = width
+        .checked_mul(height)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "图像尺寸溢出".to_owned())?;
+    if width == 0 || height == 0 || rgba.len() != expected_len {
+        return Err(format!(
+            "图像缓冲区长度不匹配（期望 {width}x{height} RGBA = {expected_len} 字节，实际 {} 字节）",
+            rgba.len()
+        ));
+    }
+
+    let mut hash_input = Vec::with_capacity(24 + rgba.len());
+    hash_input.extend_from_slice(b"rgba8\0");
+    hash_input.extend_from_slice(&(width as u64).to_le_bytes());
+    hash_input.extend_from_slice(&(height as u64).to_le_bytes());
+    hash_input.extend_from_slice(rgba);
+    let digest = crate::pdf_crypto::sha256(&hash_input);
     let mut name = String::from("img_");
-    for b in &digest[..8] {
+    for b in &digest[..12] {
         use std::fmt::Write as _;
         let _ = write!(&mut name, "{b:02x}");
     }
     name.push_str(".png");
 
+    let write_verified = |dst: &Path| -> Result<(), String> {
+        if dst.is_file() {
+            if let Ok(existing) = image::open(dst) {
+                let existing_rgba = existing.to_rgba8();
+                if existing_rgba.width() as usize == width
+                    && existing_rgba.height() as usize == height
+                    && existing_rgba.as_raw().as_slice() == rgba
+                {
+                    return Ok(());
+                }
+            }
+            return Err(format!(
+                "Existing asset at {} does not match requested image pixels; refusing to overwrite or reuse",
+                dst.display()
+            ));
+        }
+        crate::sys_integration::save_rgba_as_png(dst, width, height, rgba)
+    };
+
     let mut wrote_any = false;
+    let mut primary_err: Option<String> = None;
     if let Some(p) = pdf_path {
         let dst = note_assets_sidecar_dir(p).join(&name);
-        crate::sys_integration::save_rgba_as_png(&dst, width, height, rgba)?;
-        wrote_any = true;
-    }
-    if let Some(mirror_dir) = note_assets_mirror_dir() {
-        let dst = mirror_dir.join(&name);
-        if crate::sys_integration::save_rgba_as_png(&dst, width, height, rgba).is_ok() {
-            wrote_any = true;
+        match write_verified(&dst) {
+            Ok(()) => wrote_any = true,
+            Err(e) => primary_err = Some(e),
         }
     }
-    if wrote_any {
+    if primary_err.is_none()
+        && let Some(mirror_dir) = note_assets_mirror_dir()
+    {
+        let dst = mirror_dir.join(&name);
+        match write_verified(&dst) {
+            Ok(()) => wrote_any = true,
+            Err(e) => {
+                if !wrote_any {
+                    primary_err = Some(e);
+                }
+            }
+        }
+    }
+    if wrote_any && primary_err.is_none() {
         Ok(name)
     } else {
-        Err("Failed to write note image cache".into())
+        Err(primary_err.unwrap_or_else(|| "Failed to write note image cache".into()))
     }
 }
 
@@ -756,44 +891,7 @@ pub fn toggle_checkbox_on_line(text: &str, line_idx: usize) -> Option<String> {
     Some(lines.join("\n"))
 }
 
-fn note_index_dir() -> Option<PathBuf> {
-    Some(crate::paths::note_index_dir())
-}
-
-fn write_text_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp = path.with_file_name(format!(
-        ".{}.tmp_{}_{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("sidecar"),
-        std::process::id(),
-        stamp
-    ));
-    let mut file = std::fs::File::create(&tmp)?;
-    let write_res = file.write_all(bytes).and_then(|_| file.sync_all());
-    drop(file);
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        // Windows rename onto an existing read-only/locked file can fail; attempt replace fallback cleanly
-        if std::fs::copy(&tmp, path).is_ok() {
-            let _ = std::fs::remove_file(&tmp);
-            return Ok(());
-        }
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
-}
-
-#[derive(Default)]
+#[derive(Clone, Default, Debug)]
 pub struct AnnotationStore {
     pub items: Vec<Annotation>,
     pub bookmarks: Vec<UserBookmark>,
@@ -810,9 +908,42 @@ pub struct AnnotationStore {
     page_revisions: HashMap<usize, u64>,
     /// Non-zero when annotations/bookmarks were automatically recovered by content fingerprint after move/rename.
     pub recovered_from_fingerprint: usize,
+    /// Persistent document identity across renames, backups, and `tocoreader://` deep links.
+    pub document_id: Option<String>,
+    /// Last known file content fingerprint at load/save time.
+    pub content_fingerprint: Option<String>,
+    /// Monotonic persisted revision counter (incremented on every confirmed write).
+    pub save_revision: u64,
+    /// Unix timestamp (secs) of last confirmed persistence.
+    pub last_saved_at: u64,
+    /// True when the user explicitly deleted the final annotation/bookmark so older mirrors won't resurrect it.
+    pub explicitly_cleared: bool,
+    /// True when the on-disk sidecar was corrupted, unreadable, or a future schema version.
+    /// While true, TocoReader strictly refuses to overwrite or delete the original sidecar file!
+    pub read_only_corrupt: bool,
+    /// Last confirmed disk baseline token (existence, document_id, save_revision, content SHA-256).
+    /// Used by the single commit engine to detect concurrent external writes before replacing disk!
+    pub baseline_token: Option<crate::persistence::DiskBaselineToken>,
 }
 
 impl AnnotationStore {
+    pub fn empty_clean() -> Self {
+        Self {
+            next_id: 1,
+            ..Self::default()
+        }
+    }
+
+    pub fn alloc_next_id(&mut self) -> u64 {
+        let id = self.next_id.max(1);
+        self.next_id = id + 1;
+        id
+    }
+
+    pub fn next_id_floor(&self) -> u64 {
+        self.next_id.max(1)
+    }
+
     pub fn page_revision(&self, page: usize) -> u64 {
         self.page_revisions.get(&page).copied().unwrap_or(0)
     }
@@ -845,16 +976,103 @@ impl AnnotationStore {
         crate::paths::sidecar_for(pdf_path)
     }
 
-    fn parse_persisted_json(text: &str) -> Option<Self> {
-        let data = serde_json::from_str::<PersistedFile>(text.trim_start_matches('\u{feff}')).ok()?;
+    /// Replace working content from a restored candidate (history snapshot, session draft, or mirror)
+    /// while strictly preserving this session's confirmed on-disk `baseline_token`, `document_id`,
+    /// `content_fingerprint`, and monotonic `save_revision` floor (A01 / A02 / A21 / A56).
+    pub fn replace_working_content_preserving_baseline(&mut self, cand: AnnotationStore) {
+        self.items = cand.items;
+        self.bookmarks = cand.bookmarks;
+        self.dismissed_native_objs = cand.dismissed_native_objs;
+        self.next_id = self.next_id.max(cand.next_id).max(1);
+        if self.document_id.is_none() {
+            self.document_id = cand.document_id;
+        }
+        if self.content_fingerprint.is_none() {
+            self.content_fingerprint = cand.content_fingerprint;
+        }
+        self.explicitly_cleared = false;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.active_text_undo_target = None;
+        self.dirty = true;
+        self.bump_all_page_revisions();
+    }
+
+    /// Deterministic hash over current working semantic content (items, bookmarks, dismissed native objs)
+    /// used to detect post-preview edits in open tabs (B11).
+    pub fn working_semantic_hash(&self) -> String {
+        let mut seed = Vec::new();
+        for a in &self.items {
+            seed.extend_from_slice(a.record_uid.as_bytes());
+            seed.push(b':');
+            seed.extend_from_slice(a.semantic_hash().as_bytes());
+            seed.push(b';');
+        }
+        seed.push(b'|');
+        for b in &self.bookmarks {
+            seed.extend_from_slice(b.record_uid.as_bytes());
+            seed.push(b':');
+            seed.extend_from_slice(b.semantic_hash().as_bytes());
+            seed.push(b';');
+        }
+        seed.push(b'|');
+        for (o, g) in &self.dismissed_native_objs {
+            seed.extend_from_slice(&o.to_le_bytes());
+            seed.extend_from_slice(&g.to_le_bytes());
+        }
+        crate::persistence::sha256_hex(&seed)
+    }
+
+    /// Compare two stores by semantic persistent content (ignoring local IDs and transient UI state).
+    pub fn semantically_equal(&self, other: &Self) -> bool {
+        if self.items.len() != other.items.len()
+            || self.bookmarks.len() != other.bookmarks.len()
+            || self.dismissed_native_objs != other.dismissed_native_objs
+        {
+            return false;
+        }
+        self.items
+            .iter()
+            .zip(&other.items)
+            .all(|(a, b)| a.record_uid == b.record_uid && a.semantically_equal(b))
+            && self
+                .bookmarks
+                .iter()
+                .zip(&other.bookmarks)
+                .all(|(a, b)| a.record_uid == b.record_uid && a.semantically_equal(b))
+    }
+
+    pub fn from_persisted_file(mut data: PersistedFile) -> Self {
         let max_anno = data.items.iter().map(|a| a.id).max().unwrap_or(0);
         let max_bm = data.bookmarks.iter().map(|b| b.id).max().unwrap_or(0);
         let max_id = max_anno.max(max_bm);
         let mut page_revisions = HashMap::new();
-        for a in &data.items {
+        // Deterministic UID migration for legacy records lacking `record_uid` (F06):
+        // re-reading the same legacy file ALWAYS yields identical UIDs, preserving duplicates via occurrence index!
+        let mut seen_anno_hashes: HashMap<String, usize> = HashMap::new();
+        for a in &mut data.items {
+            if a.record_uid.is_empty() {
+                let h = a.semantic_hash();
+                let occ = seen_anno_hashes.entry(h.clone()).or_insert(0);
+                let idx = *occ;
+                *occ += 1;
+                let uid_seed = format!("mig_a:{h}:{idx}");
+                a.record_uid = format!("a_{}", &crate::persistence::sha256_hex(uid_seed.as_bytes())[..16]);
+            }
             page_revisions.insert(a.page, 1);
         }
-        Some(Self {
+        let mut seen_bm_hashes: HashMap<String, usize> = HashMap::new();
+        for b in &mut data.bookmarks {
+            if b.record_uid.is_empty() {
+                let h = b.semantic_hash();
+                let occ = seen_bm_hashes.entry(h.clone()).or_insert(0);
+                let idx = *occ;
+                *occ += 1;
+                let uid_seed = format!("mig_b:{h}:{idx}");
+                b.record_uid = format!("b_{}", &crate::persistence::sha256_hex(uid_seed.as_bytes())[..16]);
+            }
+        }
+        Self {
             items: data.items,
             bookmarks: data.bookmarks,
             dismissed_native_objs: data.dismissed_native_objs,
@@ -866,35 +1084,55 @@ impl AnnotationStore {
             revision: 1,
             page_revisions,
             recovered_from_fingerprint: 0,
-        })
+            document_id: data.document_id,
+            content_fingerprint: data.content_fingerprint,
+            save_revision: data.save_revision,
+            last_saved_at: data.last_saved_at,
+            explicitly_cleared: data.explicitly_cleared,
+            read_only_corrupt: false,
+            baseline_token: None,
+        }
     }
 
+    pub fn to_persisted_file(&self, fp: Option<String>) -> PersistedFile {
+        let is_empty_all = self.items.is_empty()
+            && self.bookmarks.is_empty()
+            && self.dismissed_native_objs.is_empty();
+        PersistedFile {
+            version: CURRENT_SCHEMA_VERSION,
+            next_id: self.next_id.max(1),
+            items: self.items.clone(),
+            bookmarks: self.bookmarks.clone(),
+            dismissed_native_objs: self.dismissed_native_objs.clone(),
+            content_fingerprint: fp.or_else(|| self.content_fingerprint.clone()),
+            document_id: self.document_id.clone(),
+            save_revision: self.save_revision,
+            last_saved_at: self.last_saved_at,
+            explicitly_cleared: is_empty_all && self.explicitly_cleared,
+        }
+    }
+
+    /// Strictly READ-ONLY loader for background scans (Note Wall, Global Search) and quick lookups.
+    /// NEVER writes, creates, modifies, or deletes any file on disk!
     pub fn load_for_pdf(pdf_path: &Path) -> Self {
-        let sidecar = Self::sidecar_path(pdf_path);
-        if let Ok(text) = std::fs::read_to_string(&sidecar)
-            && let Some(store) = Self::parse_persisted_json(&text)
-        {
-            return store;
-        }
-        // Fallback: recover sidecar automatically by PDF content fingerprint if the file was moved or renamed!
-        if let Some(fp) = compute_pdf_fingerprint(pdf_path)
-            && let Some(dir) = note_index_dir()
-        {
-            let mirror = dir.join(format!("{fp}.json"));
-            if let Ok(text) = std::fs::read_to_string(&mirror)
-                && let Some(mut store) = Self::parse_persisted_json(&text)
-            {
-                let recovered = store.items.len() + store.bookmarks.len();
-                if recovered > 0 {
-                    store.recovered_from_fingerprint = recovered;
-                    let _ = store.save_for_pdf(pdf_path);
-                    return store;
-                }
+        match crate::persistence::inspect_document_annotations(pdf_path) {
+            crate::persistence::InspectResult::Loaded { store, .. } => store,
+            crate::persistence::InspectResult::Diverged { sidecar_store, .. } => sidecar_store,
+            crate::persistence::InspectResult::EditionMismatch { .. } => {
+                // Never silently bind annotations from a different document edition!
+                Self::empty_clean()
             }
-        }
-        Self {
-            next_id: 1,
-            ..Self::default()
+            crate::persistence::InspectResult::RecoverableFromMirror { candidate, .. } => {
+                let mut store = candidate.store;
+                store.recovered_from_fingerprint = candidate.item_count + candidate.bookmark_count;
+                store
+            }
+            crate::persistence::InspectResult::CorruptOrUnreadable { .. } => {
+                let mut s = Self::empty_clean();
+                s.read_only_corrupt = true;
+                s
+            }
+            crate::persistence::InspectResult::CleanNew => Self::empty_clean(),
         }
     }
 
@@ -903,7 +1141,7 @@ impl AnnotationStore {
     pub fn merge_native_annotations(
         &mut self,
         incoming: Vec<Annotation>,
-        initial_snapshot: &mut Vec<Annotation>,
+        committed: &mut CommittedSnapshot,
     ) -> bool {
         let mut added = false;
         let mut touched_pages = Vec::new();
@@ -920,8 +1158,11 @@ impl AnnotationStore {
             let id = self.next_id.max(1);
             self.next_id = id + 1;
             anno.id = id;
+            if anno.record_uid.is_empty() {
+                anno.record_uid = format!("nat_{}_{}", oid.0, oid.1);
+            }
             let page = anno.page;
-            initial_snapshot.push(anno.clone());
+            committed.items.push(anno.clone());
             self.items.push(anno);
             touched_pages.push(page);
             added = true;
@@ -949,64 +1190,102 @@ impl AnnotationStore {
         self.active_text_undo_target = None;
     }
 
-    pub fn save_for_pdf(&mut self, pdf_path: &Path) -> Result<(), String> {
-        let sidecar = Self::sidecar_path(pdf_path);
-        let fp = compute_pdf_fingerprint(pdf_path);
-        let mirror = fp
-            .as_deref()
-            .and_then(|hash| note_index_dir().map(|d| d.join(format!("{hash}.json"))));
+    /// Single delegated full-save helper (routes strictly through `persistence::commit_document_annotations`).
+    pub fn save_for_pdf_verified(
+        &mut self,
+        pdf_path: &Path,
+        history_label: &str,
+    ) -> crate::persistence::SaveOutcome {
+        let base = CommittedSnapshot::from_store(self);
+        crate::persistence::commit_document_annotations(
+            pdf_path,
+            self,
+            &base,
+            crate::persistence::CommitIntent::FullSave,
+            history_label,
+            None,
+        )
+    }
 
-        if self.items.is_empty()
-            && self.bookmarks.is_empty()
-            && self.dismissed_native_objs.is_empty()
-        {
-            if sidecar.exists() {
-                let _ = std::fs::remove_file(&sidecar);
-            }
-            if let Some(m) = mirror
-                && m.exists()
-            {
-                let _ = std::fs::remove_file(&m);
-            }
-            self.dirty = false;
-            return Ok(());
+    /// Convenience wrapper for callers expecting `Result<(), String>`.
+    #[allow(dead_code)]
+    pub fn save_for_pdf(&mut self, pdf_path: &Path) -> Result<(), String> {
+        match self.save_for_pdf_verified(pdf_path, "save") {
+            crate::persistence::SaveOutcome::Saved { .. } => Ok(()),
+            crate::persistence::SaveOutcome::DraftOnly { primary_error, .. } => Err(primary_error),
+            crate::persistence::SaveOutcome::Conflict { reason, .. } => Err(reason),
+            crate::persistence::SaveOutcome::Failed { reason } => Err(reason),
         }
-        let payload = PersistedFile {
-            version: 5,
-            next_id: self.next_id,
-            items: self.items.clone(),
-            bookmarks: self.bookmarks.clone(),
-            dismissed_native_objs: self.dismissed_native_objs.clone(),
-            content_fingerprint: fp,
-        };
-        let json = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-        write_text_atomic(&sidecar, json.as_bytes()).map_err(|e| e.to_string())?;
-        if let Some(m) = mirror {
-            if let Some(parent) = m.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = write_text_atomic(&m, json.as_bytes());
-        }
-        self.dirty = false;
-        Ok(())
     }
 
     pub fn add_bookmark(&mut self, page: usize, y_norm: f32, label: String) -> u64 {
         let id = self.next_id.max(1);
         self.next_id = id + 1;
+        let uid = generate_record_uid("b", id);
         self.bookmarks.push(UserBookmark {
             id,
+            record_uid: uid,
             page,
             y_norm: y_norm.clamp(0.0, 1.0),
             label,
+            locator: None,
         });
         self.bookmarks.sort_by_key(|b| (b.page, b.id));
+        self.revision = self.revision.wrapping_add(1);
         id
+    }
+
+    pub fn add_bookmark_at_locator(
+        &mut self,
+        locator: crate::locator::ContentLocator,
+        label: String,
+    ) -> u64 {
+        let id = self.next_id.max(1);
+        self.next_id = id + 1;
+        let uid = generate_record_uid("b", id);
+        let page = locator.page;
+        let y_norm = locator.y_norm.clamp(0.0, 1.0);
+        self.bookmarks.push(UserBookmark {
+            id,
+            record_uid: uid,
+            page,
+            y_norm,
+            label,
+            locator: Some(locator),
+        });
+        self.bookmarks.sort_by_key(|b| (b.page, b.id));
+        self.revision = self.revision.wrapping_add(1);
+        id
+    }
+
+    /// Toggle a fine-grained bookmark at `locator`: ONLY removes an existing bookmark if it points
+    /// to the exact same paragraph/spot (`matches_same_spot`), allowing multiple bookmarks inside
+    /// a single long EPUB/Markdown/TXT chapter!
+    pub fn toggle_bookmark_at_locator(
+        &mut self,
+        locator: crate::locator::ContentLocator,
+        default_label: String,
+    ) -> bool {
+        if let Some(pos) = self.bookmarks.iter().position(|b| {
+            if let Some(ref existing_loc) = b.locator {
+                existing_loc.matches_same_spot(&locator)
+            } else {
+                b.page == locator.page && (b.y_norm - locator.y_norm).abs() < 0.04
+            }
+        }) {
+            self.bookmarks.remove(pos);
+            self.revision = self.revision.wrapping_add(1);
+            false
+        } else {
+            self.add_bookmark_at_locator(locator, default_label);
+            true
+        }
     }
 
     pub fn remove_bookmark(&mut self, id: u64) -> bool {
         if let Some(pos) = self.bookmarks.iter().position(|b| b.id == id) {
             self.bookmarks.remove(pos);
+            self.revision = self.revision.wrapping_add(1);
             true
         } else {
             false
@@ -1018,6 +1297,7 @@ impl AnnotationStore {
             && bm.label != new_label
         {
             bm.label = new_label;
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -1028,6 +1308,7 @@ impl AnnotationStore {
     pub fn toggle_page_bookmark(&mut self, page: usize, y_norm: f32, default_label: String) -> bool {
         if let Some(pos) = self.bookmarks.iter().position(|b| b.page == page) {
             self.bookmarks.remove(pos);
+            self.revision = self.revision.wrapping_add(1);
             false
         } else {
             self.add_bookmark(page, y_norm, default_label);
@@ -1035,16 +1316,17 @@ impl AnnotationStore {
         }
     }
 
-    pub fn restore_items_and_persist(&mut self, items: Vec<Annotation>, pdf_path: Option<&Path>) {
-        self.items = items;
+    /// Roll back in-memory annotations, bookmarks, and dismissed native objects to `committed`
+    /// WITHOUT overwriting any valid file on disk (P0-01).
+    pub fn rollback_to_committed(&mut self, committed: &CommittedSnapshot) {
+        self.items = committed.items.clone();
+        self.bookmarks = committed.bookmarks.clone();
+        self.dismissed_native_objs = committed.dismissed_native_objs.clone();
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.active_text_undo_target = None;
         self.dirty = false;
         self.bump_all_page_revisions();
-        if let Some(p) = pdf_path {
-            let _ = self.save_for_pdf(p);
-        }
     }
 
     fn push_undo(&mut self) {
@@ -1208,9 +1490,11 @@ impl AnnotationStore {
         self.push_undo();
         let id = self.next_id.max(1);
         self.next_id = id + 1;
+        let uid = generate_record_uid("a", id);
         let is_hl = matches!(kind, AnnotationKind::Highlight { .. });
         self.items.push(Annotation {
             id,
+            record_uid: uid,
             page,
             color,
             kind,
@@ -1219,6 +1503,7 @@ impl AnnotationStore {
             images: Vec::new(),
             native_obj: None,
             flow_span: None,
+            source_range: None,
         });
         self.dirty = true;
         if is_hl {
@@ -1232,6 +1517,14 @@ impl AnnotationStore {
     pub fn set_flow_span(&mut self, id: u64, span: FlowSpan) {
         if let Some(item) = self.items.iter_mut().find(|a| a.id == id) {
             item.flow_span = Some(span);
+            self.dirty = true;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    pub fn set_source_range(&mut self, id: u64, range: crate::locator::SourceRange) {
+        if let Some(item) = self.items.iter_mut().find(|a| a.id == id) {
+            item.source_range = Some(range);
             self.dirty = true;
             self.revision = self.revision.wrapping_add(1);
         }
@@ -1411,10 +1704,26 @@ impl AnnotationStore {
 
     /// Remap annotation & bookmark page indices after deleting/reordering/inserting PDF pages.
     /// `old_to_new[old_page]` gives `Some(new_page)` if kept, or `None` if that page was deleted.
+    /// Also remaps `source_range` segment pages & clears stale global `flow_span` indices (P0-03)!
     pub fn remap_pages(&mut self, old_to_new: &[Option<usize>]) {
         self.items.retain_mut(|a| {
             if let Some(Some(np)) = old_to_new.get(a.page).copied() {
                 a.page = np;
+                a.flow_span = None;
+                if let Some(ref mut sr) = a.source_range {
+                    // A24: NEVER drop deleted segments (which would shrink the denominator and falsely mark
+                    // remaining segments Verified!). Keep every original segment and mark deleted ones `missing_page`.
+                    for seg in &mut sr.segments {
+                        if seg.missing_page {
+                            continue;
+                        }
+                        if let Some(Some(seg_np)) = old_to_new.get(seg.page).copied() {
+                            seg.page = seg_np;
+                        } else {
+                            seg.missing_page = true;
+                        }
+                    }
+                }
                 true
             } else {
                 false
@@ -1423,12 +1732,20 @@ impl AnnotationStore {
         self.bookmarks.retain_mut(|b| {
             if let Some(Some(np)) = old_to_new.get(b.page).copied() {
                 b.page = np;
+                if let Some(ref mut loc) = b.locator {
+                    loc.page = np;
+                }
                 true
             } else {
                 false
             }
         });
         self.bookmarks.sort_by_key(|b| (b.page, b.id));
+        // Page structure mutation is a hard undo boundary (Q09):
+        // NEVER allow undoing back to stale pre-reorder page numbers!
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.active_text_undo_target = None;
         self.dirty = true;
         self.bump_all_page_revisions();
     }
@@ -1536,23 +1853,102 @@ impl AnnotationStore {
         self.export_markdown_with_source(doc_name, None, lang)
     }
 
+    /// Export annotations and/or bookmarks to Markdown using a single consistent `asset_rel_dir`
+    /// for all image references.
+    pub fn export_markdown_with_asset_dir(
+        &self,
+        doc_name: &str,
+        doc_path: Option<&Path>,
+        lang: ResolvedLang,
+        include_backlinks: bool,
+        asset_rel_dir: &str,
+    ) -> String {
+        self.export_markdown_internal(doc_name, doc_path, lang, include_backlinks, asset_rel_dir)
+    }
+
+    /// True when this document has at least one annotation OR bookmark eligible for export (Q28).
+    pub fn has_exportable_markdown_content(&self) -> bool {
+        !self.items.is_empty() || !self.bookmarks.is_empty()
+    }
+
+    /// Unique referenced image filenames in deterministic export order.
+    pub fn referenced_markdown_images(&self) -> Vec<String> {
+        let mut sorted = self.items.clone();
+        sorted.sort_by_key(|a| (a.page, a.id));
+        let mut out = Vec::new();
+        for item in &sorted {
+            for img in &item.images {
+                if !out.contains(img) {
+                    out.push(img.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Shareable Markdown export (§8.3): strips all private local disk paths & local links
+    /// so excerpts and notes can be safely shared with classmates or published online.
+    #[allow(dead_code)]
+    pub fn export_markdown_shareable(&self, doc_name: &str, lang: ResolvedLang) -> String {
+        self.export_markdown_internal(doc_name, None, lang, false, "assets")
+    }
+
     /// Rich knowledge-base Markdown export: preserves multiline paragraphs, lists, and formulas,
-    /// exports attached image links, bookmarks, and Obsidian/Zotero-friendly page backlinks.
+    /// exports attached image links, bookmarks, and clickable opaque `tocoreader://` backlinks.
     pub fn export_markdown_with_source(
         &self,
         doc_name: &str,
         doc_path: Option<&Path>,
         lang: ResolvedLang,
     ) -> String {
+        self.export_markdown_internal(doc_name, doc_path, lang, true, "assets")
+    }
+
+    fn export_markdown_internal(
+        &self,
+        doc_name: &str,
+        doc_path: Option<&Path>,
+        lang: ResolvedLang,
+        include_backlinks: bool,
+        asset_rel_dir: &str,
+    ) -> String {
         let t = strings(lang);
         let is_en = lang == ResolvedLang::EnUs;
         let mut sorted = self.items.clone();
         sorted.sort_by_key(|a| (a.page, a.id));
 
+        let doc_token = self
+            .document_id
+            .clone()
+            .or_else(|| {
+                if include_backlinks {
+                    doc_path.and_then(|p| {
+                        let fp = self
+                            .content_fingerprint
+                            .clone()
+                            .or_else(|| compute_pdf_fingerprint(p));
+                        crate::persistence::ensure_doc_binding(p, fp.as_deref()).ok()
+                    })
+                } else {
+                    None
+                }
+            })
+            .or_else(|| self.content_fingerprint.clone())
+            .unwrap_or_else(|| {
+                // Only reached for purely in-memory documents without a disk path
+                let seed = format!("mem:{doc_name}:{}", self.next_id);
+                let h = crate::persistence::sha256_hex(seed.as_bytes());
+                format!("doc_{}", &h[..16])
+            });
+
         let mut md = format!("# {} — {}\n\n", doc_name, t.md_notes_heading_suffix);
-        if let Some(p) = doc_path {
+        if include_backlinks && let Some(p) = doc_path {
             let lbl = if is_en { "Source" } else { "来源" };
-            md.push_str(&format!("> {lbl}: `{}`\n\n", p.display()));
+            let fname = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| doc_name.to_owned());
+            md.push_str(&format!("> {lbl}: `{fname}` (`{doc_token}`)\n\n"));
         }
 
         // Export Bookmarks section when present
@@ -1567,7 +1963,21 @@ impl AnnotationStore {
                 } else {
                     format!("第 {} 页", bm.page + 1)
                 };
-                md.push_str(&format!("- **{pg_str}** — {}\n", bm.label.trim()));
+                if include_backlinks {
+                    let open_lbl = if is_en { "Open in TocoReader" } else { "在 TocoReader 打开" };
+                    let uid_param = if bm.record_uid.is_empty() {
+                        String::new()
+                    } else {
+                        format!("&uid={}", bm.record_uid)
+                    };
+                    md.push_str(&format!(
+                        "- **{pg_str}** — {} ([{open_lbl}](tocoreader://open?doc={doc_token}&page={}{uid_param}))\n",
+                        bm.label.trim(),
+                        bm.page + 1
+                    ));
+                } else {
+                    md.push_str(&format!("- **{pg_str}** — {}\n", bm.label.trim()));
+                }
             }
             md.push('\n');
         }
@@ -1576,25 +1986,39 @@ impl AnnotationStore {
         for item in &sorted {
             if cur_page != Some(item.page) {
                 cur_page = Some(item.page);
-                let page_anchor = doc_path
-                    .map(|p| {
-                        let clean = p.to_string_lossy().replace('\\', "/");
-                        format!("  <!-- tocoreader://{clean}#page={} -->", item.page + 1)
-                    })
-                    .unwrap_or_default();
-                if is_en {
-                    md.push_str(&format!("## Page {}{page_anchor}\n\n", item.page + 1));
+                let page_link = if include_backlinks {
+                    let open_lbl = if is_en { "Open in TocoReader" } else { "在 TocoReader 打开" };
+                    format!(
+                        " · [{open_lbl}](tocoreader://open?doc={doc_token}&page={})",
+                        item.page + 1
+                    )
                 } else {
-                    md.push_str(&format!("## 第 {} 页{page_anchor}\n\n", item.page + 1));
+                    String::new()
+                };
+                if is_en {
+                    md.push_str(&format!("## Page {}{page_link}\n\n", item.page + 1));
+                } else {
+                    md.push_str(&format!("## 第 {} 页{page_link}\n\n", item.page + 1));
                 }
             }
             let tag = item.category_tag_for(lang);
             let cname = item.color.name_for(lang);
+            // B12: Every personal-export record carries a unique record-level backlink (`doc` + `page` + `uid`)
+            let item_link_suffix = if include_backlinks && !item.record_uid.is_empty() {
+                let open_lbl = if is_en { "Jump" } else { "定位此条" };
+                format!(
+                    " · [{open_lbl}](tocoreader://open?doc={doc_token}&page={}&uid={})",
+                    item.page + 1,
+                    item.record_uid
+                )
+            } else {
+                String::new()
+            };
             match &item.kind {
                 AnnotationKind::Highlight { text, .. }
                 | AnnotationKind::Underline { text, .. }
                 | AnnotationKind::Strikeout { text, .. } => {
-                    md.push_str(&format!("### [{tag} · {cname}]\n\n"));
+                    md.push_str(&format!("### [{tag} · {cname}]{item_link_suffix}\n\n"));
                     if !text.trim().is_empty() {
                         for line in text.trim().lines() {
                             md.push_str(&format!("> {}\n", line.trim_end()));
@@ -1608,7 +2032,7 @@ impl AnnotationStore {
                 }
                 AnnotationKind::Note { content, .. }
                 | AnnotationKind::FreeText { content, .. } => {
-                    md.push_str(&format!("### [{tag} · {cname}]\n\n"));
+                    md.push_str(&format!("### [{tag} · {cname}]{item_link_suffix}\n\n"));
                     if !content.trim().is_empty() {
                         md.push_str(content.trim());
                         md.push_str("\n\n");
@@ -1617,7 +2041,7 @@ impl AnnotationStore {
                 AnnotationKind::RectBox { .. }
                 | AnnotationKind::Freehand { .. }
                 | AnnotationKind::Signature { .. } => {
-                    md.push_str(&format!("### [{tag} · {cname}]\n\n"));
+                    md.push_str(&format!("### [{tag} · {cname}]{item_link_suffix}\n\n"));
                     if !item.comment.trim().is_empty() {
                         md.push_str(item.comment.trim());
                         md.push_str("\n\n");
@@ -1635,11 +2059,13 @@ impl AnnotationStore {
             }
             if !item.images.is_empty() {
                 for img in &item.images {
-                    let link = doc_path
-                        .and_then(|p| resolve_note_image_path(Some(p), img))
-                        .map(|abs| abs.to_string_lossy().replace('\\', "/"))
-                        .unwrap_or_else(|| img.clone());
-                    md.push_str(&format!("![{img}]({link})\n\n"));
+                    let exists = resolve_note_image_path(doc_path, img).is_some();
+                    if exists || doc_path.is_none() {
+                        md.push_str(&format!("![{img}](./{asset_rel_dir}/{img})\n\n"));
+                    } else {
+                        let miss = if is_en { "missing image" } else { "缺图" };
+                        md.push_str(&format!("*[{miss}: `{img}`]*\n\n"));
+                    }
                 }
             }
         }

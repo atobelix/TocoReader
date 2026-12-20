@@ -149,6 +149,7 @@ fn stress_signed_electronic_invoice_pdf() {
     // Incremental annotation export on top of a signed invoice must still produce valid PDF bytes
     let anno = Annotation {
         id: 1,
+        record_uid: String::new(),
         page: 0,
         color: AnnoColor::Amber,
         comment: "Reimbursed".into(),
@@ -160,6 +161,7 @@ fn stress_signed_electronic_invoice_pdf() {
         },
         native_obj: None,
         flow_span: None,
+        source_range: None,
     };
     let exported = build_annotated_pdf_bytes(&bytes, &[anno], &[], None)
         .expect("incremental export on signed PDF should succeed");

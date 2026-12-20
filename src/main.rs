@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod annotations;
+mod annotation_resolver;
 mod app;
 mod category_catalog;
 mod cover_cache;
@@ -11,6 +12,7 @@ mod i18n;
 mod icon_anim;
 mod icon_motion_data;
 mod icons;
+mod locator;
 mod logger;
 mod native_annots;
 mod paths;
@@ -20,7 +22,9 @@ mod pdf_export;
 mod pdf_pages;
 #[cfg(test)]
 mod pdf_stress_tests;
+mod persistence;
 mod sample_pdf;
+mod search_index;
 mod settings;
 mod settings_ui;
 mod sys_integration;

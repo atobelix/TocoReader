@@ -204,6 +204,7 @@ pub fn parse_page_native_annotations(page: &Page<'_>, page_idx: usize) -> Vec<An
                 };
                 out.push(Annotation {
                     id: 0,
+                    record_uid: String::new(),
                     page: page_idx,
                     color,
                     kind,
@@ -212,6 +213,7 @@ pub fn parse_page_native_annotations(page: &Page<'_>, page_idx: usize) -> Vec<An
                     images: Vec::new(),
                     native_obj: Some(obj_id_pair),
                     flow_span: None,
+                    source_range: None,
                 });
             }
             b"Square" => {
@@ -223,6 +225,7 @@ pub fn parse_page_native_annotations(page: &Page<'_>, page_idx: usize) -> Vec<An
                 }
                 out.push(Annotation {
                     id: 0,
+                    record_uid: String::new(),
                     page: page_idx,
                     color,
                     kind: AnnotationKind::RectBox {
@@ -234,6 +237,7 @@ pub fn parse_page_native_annotations(page: &Page<'_>, page_idx: usize) -> Vec<An
                     images: Vec::new(),
                     native_obj: Some(obj_id_pair),
                     flow_span: None,
+                    source_range: None,
                 });
             }
             b"Ink" => {
@@ -252,6 +256,7 @@ pub fn parse_page_native_annotations(page: &Page<'_>, page_idx: usize) -> Vec<An
                 }
                 out.push(Annotation {
                     id: 0,
+                    record_uid: String::new(),
                     page: page_idx,
                     color,
                     kind: AnnotationKind::Freehand {
@@ -263,6 +268,7 @@ pub fn parse_page_native_annotations(page: &Page<'_>, page_idx: usize) -> Vec<An
                     images: Vec::new(),
                     native_obj: Some(obj_id_pair),
                     flow_span: None,
+                    source_range: None,
                 });
             }
             b"Text" => {
@@ -272,6 +278,7 @@ pub fn parse_page_native_annotations(page: &Page<'_>, page_idx: usize) -> Vec<An
                 let pos = [(rect.x0 + rect.x1) * 0.5, (rect.y0 + rect.y1) * 0.5];
                 out.push(Annotation {
                     id: 0,
+                    record_uid: String::new(),
                     page: page_idx,
                     color,
                     kind: AnnotationKind::Note {
@@ -283,6 +290,7 @@ pub fn parse_page_native_annotations(page: &Page<'_>, page_idx: usize) -> Vec<An
                     images: Vec::new(),
                     native_obj: Some(obj_id_pair),
                     flow_span: None,
+                    source_range: None,
                 });
             }
             b"FreeText" => {
@@ -297,6 +305,7 @@ pub fn parse_page_native_annotations(page: &Page<'_>, page_idx: usize) -> Vec<An
                 let final_color = da_color.unwrap_or(color);
                 out.push(Annotation {
                     id: 0,
+                    record_uid: String::new(),
                     page: page_idx,
                     color: final_color,
                     kind: AnnotationKind::FreeText {
@@ -309,6 +318,7 @@ pub fn parse_page_native_annotations(page: &Page<'_>, page_idx: usize) -> Vec<An
                     images: Vec::new(),
                     native_obj: Some(obj_id_pair),
                     flow_span: None,
+                    source_range: None,
                 });
             }
             _ => {}

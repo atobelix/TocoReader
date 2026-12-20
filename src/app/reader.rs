@@ -82,37 +82,23 @@ impl Metrics {
         }
     }
 
-    fn nav_width(self, in_reading_mode: bool, has_reading_toggle: bool) -> f32 {
-        if in_reading_mode {
-            let left_controls = if has_reading_toggle {
-                self.side + self.gap + self.picker
-            } else {
-                self.picker
-            };
-            // [Reading?] [Aa v] | [- 100% +] | [< 1 / N >] | [NotesMargin]
-            left_controls
-                + 24.0
-                + 5.0 * self.side
-                + self.percent
-                + self.entry
-                + self.total
-                + 11.0 * self.gap
+    fn nav_width(self, has_reading_toggle: bool) -> f32 {
+        // Strictly identical geometry across Original PDF AND Reading Mode (0.0px shift on toggle!):
+        // [View ▾] | [< Page / N >] | [- 100% +] | [Reading (PDF)] [Markup]
+        let reading_extra = if has_reading_toggle {
+            self.side + self.gap
         } else {
-            let reading_extra = if has_reading_toggle {
-                self.side + self.gap
-            } else {
-                0.0
-            };
-            4.0 * self.side
-                + self.entry
-                + self.total
-                + self.percent
-                + self.picker
-                + reading_extra
-                + self.markup_w
-                + 24.0
-                + 11.0 * self.gap
-        }
+            0.0
+        };
+        4.0 * self.side
+            + self.entry
+            + self.total
+            + self.percent
+            + self.picker
+            + reading_extra
+            + self.markup_w
+            + 24.0
+            + 11.0 * self.gap
     }
 
     fn markup_width(self) -> f32 {
@@ -211,26 +197,62 @@ impl TocoReaderApp {
             return;
         };
         let page = tab.current_page;
-        let default_lbl = if is_en {
-            format!("Page {}", page + 1)
+        let added = if tab.reading_mode {
+            let loc = tab
+                .current_locator
+                .clone()
+                .unwrap_or_else(|| ContentLocator::from_page_y(page, tab.last_flow_anchor.1));
+            let label = loc.default_bookmark_label(is_en);
+            tab.annotations.toggle_bookmark_at_locator(loc, label)
         } else {
-            format!("第 {} 页", page + 1)
+            let default_lbl = if is_en {
+                format!("Page {}", page + 1)
+            } else {
+                format!("第 {} 页", page + 1)
+            };
+            tab.annotations.toggle_page_bookmark(page, 0.0, default_lbl)
         };
-        let added = tab.annotations.toggle_page_bookmark(page, 0.0, default_lbl);
-        tab.save_bookmarks_silently();
+        let save_out = tab.save_bookmarks_silently();
         if added && self.doc_nav_panel.is_none() {
             self.doc_nav_cue_until = ctx.input(|i| i.time) + 1.15;
             ctx.request_repaint();
         }
-        let msg = if is_en {
-            if added {
-                format!("Bookmarked page {}", page + 1)
-            } else {
-                format!("Removed bookmark on page {}", page + 1)
+        let msg = match save_out {
+            SaveOutcome::Failed { reason } => {
+                if is_en {
+                    format!("Bookmark save failed: {reason}")
+                } else {
+                    format!("书签保存失败：{reason}")
+                }
             }
-        } else {
-            let verb = if added { "添加" } else { "移除" };
-            format!("已{verb}第 {} 页书签", page + 1)
+            SaveOutcome::Conflict { .. } => {
+                if is_en {
+                    "Sidecar changed externally — bookmark kept in local draft"
+                } else {
+                    "随书批注已有外部更新，书签已暂存至本机草稿"
+                }
+                .to_owned()
+            }
+            SaveOutcome::DraftOnly { .. } => {
+                if is_en {
+                    "Bookmark saved to local draft only"
+                } else {
+                    "书签已暂存至本机草稿（当前目录不可写）"
+                }
+                .to_owned()
+            }
+            SaveOutcome::Saved { .. } => {
+                if is_en {
+                    if added {
+                        format!("Bookmarked page {}", page + 1)
+                    } else {
+                        format!("Removed bookmark on page {}", page + 1)
+                    }
+                } else {
+                    let verb = if added { "添加" } else { "移除" };
+                    format!("已{verb}第 {} 页书签", page + 1)
+                }
+            }
         };
         self.show_toast(ctx, msg);
     }
@@ -310,7 +332,7 @@ impl TocoReaderApp {
                     return;
                 }
 
-                // Top-left unified document inspector toggle (Pages / Outline / Bookmarks / Annotations)
+                // Top-left invariant document inspector toggle (Pages / Outline / Bookmarks / Annotations)
                 let left_w = m.side;
                 let left = Rect::from_min_size(
                     Pos2::new(row.left() + pad, row.top()),
@@ -502,8 +524,8 @@ impl TocoReaderApp {
                     }
                 });
 
-                // Centered unified reading strip
-                let nav_w = m.nav_width(in_reading_mode, has_reading_toggle);
+                // Centered unified invariant reading strip
+                let nav_w = m.nav_width(has_reading_toggle);
                 let sep_pad = if m.compact { 4.0 } else { 8.0 };
                 let min_cx = left.right() + sep_pad + nav_w * 0.5;
                 let max_cx = right.left() - sep_pad - nav_w * 0.5;
@@ -800,7 +822,7 @@ impl TocoReaderApp {
             (exit_label_w + 52.0).ceil().max(116.0)
         };
         let bar_w = if has_doc {
-            (m.nav_width(in_reading_mode, has_reading_toggle) + extra_tools_w + 24.0)
+            (m.nav_width(has_reading_toggle) + extra_tools_w + 24.0)
                 .max(if expanded { m.markup_width() + 24.0 } else { 0.0 })
                 .min(screen.width() - 24.0)
         } else {
@@ -865,7 +887,7 @@ impl TocoReaderApp {
                         }
 
                         // Left/center: full reading controls
-                        let nav_w = m.nav_width(in_reading_mode, has_reading_toggle);
+                        let nav_w = m.nav_width(has_reading_toggle);
                         let right_w = m.side * 3.0 + m.gap * 3.0 + 8.0;
                         let content_w = nav_w + right_w;
                         let start_x = row_r.center().x - content_w * 0.5;
@@ -951,6 +973,9 @@ impl TocoReaderApp {
             });
     }
 
+    /// Single unified invariant center toolbar for ALL documents & BOTH Original PDF / Reading Mode:
+    /// `[View / 布局 ▾]` | `[< 页码 / 总数 >]` | `[- 100% +]` | `[阅读 (PDF)]` `[标注]`
+    /// Zero button position shift (`0.0px`) when toggling between Original PDF and Reading Mode!
     fn reading_controls(&mut self, ui: &mut Ui, pal: &ThemePalette, m: Metrics, expanded: bool) {
         let t = self.tr();
         let is_en = self.lang() == ResolvedLang::EnUs;
@@ -960,57 +985,151 @@ impl TocoReaderApp {
         let in_reading = tab.reading_mode;
         let is_pdf = tab.meta.as_ref().is_some_and(|mt| mt.kind == DocumentKind::Pdf);
 
-        if in_reading {
-            // Reading Mode strip: [Exit Reading (PDF)] [Aa v] | [- 100% +] | [< 1 / N >] | [NotesMargin]
-            if is_pdf {
-                let tip = if is_en {
-                    "Back to Original PDF"
-                } else {
-                    "切回原版 PDF"
-                };
-                if m.button(ui, pal, Icon::Reading, true, true, tip).clicked() {
-                    self.toggle_reading_mode();
-                    return;
-                }
+        // 1) View / Layout dropdown (ALWAYS left of page navigation across all document types & modes!)
+        let view_icon = if in_reading {
+            match self.settings.reading_typography.layout {
+                crate::settings::ReadingLayout::TwoColumn => Icon::TwoPage,
+                crate::settings::ReadingLayout::Single => Icon::SinglePage,
+                crate::settings::ReadingLayout::Auto => Icon::FitWidth,
             }
-            let typo_open = matches!(
-                self.toolbar_dropdown,
-                Some(ToolbarDropdown::ReadingTypography { .. })
-            );
-            let aa = control(
-                ui,
-                pal,
-                Vec2::new(m.picker, m.side),
-                typo_open,
-                if is_en {
-                    "Typography, Layout & Immersion"
+        } else {
+            match (tab.layout_mode, tab.fit_mode) {
+                (PageLayoutMode::TwoPageSpread, _) => Icon::TwoPage,
+                (_, FitMode::FitWidth) => Icon::FitWidth,
+                (_, FitMode::FitPage) => Icon::FitPage,
+                _ => Icon::SinglePage,
+            }
+        };
+        let view_open = matches!(self.toolbar_dropdown, Some(ToolbarDropdown::View { .. }));
+        let view_tip = if in_reading {
+            if is_en { "Reading layout" } else { "视图与分栏布局" }
+        } else {
+            t.view_layout_rotate_tip
+        };
+        let view = control(ui, pal, Vec2::new(m.picker, m.side), view_open, view_tip);
+        let view_ink = if view_open || view.hovered() {
+            pal.ink_primary
+        } else {
+            pal.ink_secondary
+        };
+        // View is a layout-mode selector (not an on/off toggle) — ALWAYS stays clean linear (`active: false`)!
+        paint_icon_animated(
+            ui.painter(),
+            Rect::from_center_size(
+                view.rect.center() - Vec2::new(6.0, 0.0),
+                Vec2::splat(if m.compact { 16.0 } else { ICON_SIZE }),
+            ),
+            Id::new("reader_view_ico"),
+            view_icon,
+            IconVisualState {
+                active: false,
+                hovered: view.hovered(),
+                down: view.is_pointer_button_down_on(),
+                value: None,
+            },
+            view_ink,
+        );
+        chevron(ui, view.rect, view_ink);
+        if view.clicked() {
+            self.toolbar_dropdown = (!view_open).then_some(ToolbarDropdown::View {
+                pos: view.rect.right_bottom() + Vec2::new(0.0, 6.0),
+                trigger: view.rect,
+            });
+        }
+        subtle_v_sep(ui, pal);
+
+        // 2) Page navigation (< 1 / N >)
+        if in_reading {
+            let (can_prev, can_next, is_two_col_reading, total_spreads) = {
+                let Some(tab) = self.current_tab() else {
+                    return;
+                };
+                if let Some(ref cache) = tab.reading_layout_cache {
+                    let spreads = cache.spread_count().max(1);
+                    let sp = tab.reading_spread_idx.min(spreads - 1);
+                    (sp > 0, sp + 1 < spreads, true, spreads)
                 } else {
-                    "排版、分栏与沉浸设置"
-                },
-            );
-            let aa_ink = if typo_open || aa.hovered() {
-                pal.ink_primary
-            } else {
-                pal.ink_secondary
+                    let count = tab.page_count();
+                    let page = tab.current_page;
+                    (page > 0 || tab.reading_scroll_y > 8.0, page + 1 < count || tab.flow_doc.is_some(), false, count)
+                }
             };
-            ui.painter().text(
-                aa.rect.center() - Vec2::new(6.0, 0.0),
-                Align2::CENTER_CENTER,
-                "Aa",
-                body(),
-                aa_ink,
-            );
-            chevron(ui, aa.rect, aa_ink);
-            if aa.clicked() {
-                self.toolbar_dropdown =
-                    (!typo_open).then_some(ToolbarDropdown::ReadingTypography {
-                        pos: aa.rect.right_bottom() + Vec2::new(0.0, 6.0),
-                        trigger: aa.rect,
-                    });
+            let now_t = ui.ctx().input(|i| i.time);
+            let mut step_reading: i32 = 0;
+            if m.button(ui, pal, Icon::Prev, false, can_prev, t.prev_page)
+                .clicked()
+            {
+                step_reading = -1;
+            }
+            {
+                let want_focus_page = std::mem::take(&mut self.focus_page_input);
+                let Some(tab) = self.current_tab_mut() else {
+                    return;
+                };
+                let count = tab.page_count();
+                let entry = centered_singleline_input_with_font(
+                    ui,
+                    pal,
+                    &mut tab.page_input,
+                    Vec2::new(m.entry, 26.0),
+                    true,
+                    "",
+                    Id::new(("page_input", tab.doc_id)),
+                    tabular_body(),
+                );
+                if want_focus_page {
+                    entry.request_focus();
+                }
+                if entry.lost_focus() {
+                    if ui.input(|i| i.key_pressed(Key::Enter))
+                        && let Ok(n) = tab.page_input.trim().parse::<usize>()
+                        && (1..=count).contains(&n)
+                    {
+                        tab.jump_to_page_with_history(n - 1);
+                    } else {
+                        tab.page_input = (tab.current_page + 1).to_string();
+                    }
+                }
+                let (total, _) = ui.allocate_exact_size(Vec2::new(m.total, 24.0), Sense::hover());
+                ui.painter().text(
+                    total.center(),
+                    Align2::CENTER_CENTER,
+                    format!("/ {count}"),
+                    tabular_body(),
+                    pal.ink_secondary,
+                );
+            }
+            if m.button(ui, pal, Icon::Next, false, can_next, t.next_page)
+                .clicked()
+            {
+                step_reading = 1;
+            }
+            if step_reading != 0 {
+                self.reading_selection = None;
+                self.reading_drag_origin = None;
+                self.reading_inspect_anno = None;
+                self.reading_dock_popover = None;
+                self.reading_footnote_preview = None;
+                if let Some(tab) = self.current_tab_mut() {
+                    tab.reading_zoom_anchor = None;
+                    if is_two_col_reading {
+                        let next = (tab.reading_spread_idx as isize + step_reading as isize)
+                            .clamp(0, total_spreads.saturating_sub(1) as isize) as usize;
+                        if next != tab.reading_spread_idx {
+                            tab.reading_spread_idx = next;
+                            tab.reading_spread_anim = (step_reading as f32, now_t);
+                            tab.observe_return_prompt_activity(0.0, step_reading as isize, now_t);
+                        }
+                    } else {
+                        let step = (tab.last_reading_viewport_h * 0.86).max(200.0);
+                        tab.pending_reading_scroll_delta += step * step_reading as f32;
+                    }
+                }
+                ui.ctx().request_repaint();
             }
             subtle_v_sep(ui, pal);
 
-            // Text Zoom controls (- 100% +) — clean 10% increments around 18pt = 100%!
+            // 3) Text Scale (- 100% +)
             let cur_fs = self.settings.reading_typography.font_size;
             let pct_step = ((cur_fs / 18.0) * 10.0).round();
             let pct = if (cur_fs - 17.5).abs() < 0.05 {
@@ -1064,151 +1183,7 @@ impl TocoReaderApp {
                 self.settings.reading_typography.font_size = (next_step * 1.8).clamp(12.6, 34.2);
                 self.settings.save();
             }
-            subtle_v_sep(ui, pal);
-
-            let (can_prev, can_next) = {
-                let Some(tab) = self.current_tab_mut() else {
-                    return;
-                };
-                let count = tab.page_count();
-                let page = tab.current_page;
-                (page > 0, page + 1 < count)
-            };
-            if m.button(ui, pal, Icon::Prev, false, can_prev, t.prev_page)
-                .clicked()
-                && let Some(tab) = self.current_tab_mut()
-            {
-                tab.jump_to_page(tab.current_page.saturating_sub(1));
-            }
-            {
-                let want_focus_page = std::mem::take(&mut self.focus_page_input);
-                let Some(tab) = self.current_tab_mut() else {
-                    return;
-                };
-                let count = tab.page_count();
-                let entry = centered_singleline_input_with_font(
-                    ui,
-                    pal,
-                    &mut tab.page_input,
-                    Vec2::new(m.entry, 26.0),
-                    true,
-                    "",
-                    Id::new(("page_input", tab.doc_id)),
-                    tabular_body(),
-                );
-                if want_focus_page {
-                    entry.request_focus();
-                }
-                if entry.lost_focus() {
-                    if ui.input(|i| i.key_pressed(Key::Enter))
-                        && let Ok(n) = tab.page_input.trim().parse::<usize>()
-                        && (1..=count).contains(&n)
-                    {
-                        tab.jump_to_page_with_history(n - 1);
-                    } else {
-                        tab.page_input = (tab.current_page + 1).to_string();
-                    }
-                }
-                let (total, _) = ui.allocate_exact_size(Vec2::new(m.total, 24.0), Sense::hover());
-                ui.painter().text(
-                    total.center(),
-                    Align2::CENTER_CENTER,
-                    format!("/ {count}"),
-                    tabular_body(),
-                    pal.ink_secondary,
-                );
-            }
-            if m.button(ui, pal, Icon::Next, false, can_next, t.next_page)
-                .clicked()
-                && let Some(tab) = self.current_tab_mut()
-            {
-                let count = tab.page_count();
-                tab.jump_to_page((tab.current_page + 1).min(count.saturating_sub(1)));
-            }
-            subtle_v_sep(ui, pal);
-
-            // 1-click toggle between Click-to-Inspect notes vs Right-Margin companion notes
-            let margin_on = self.settings.reading_typography.note_display
-                == crate::settings::ReadingNoteDisplay::RightMargin;
-            let notes_tip = if margin_on {
-                if is_en {
-                    "Right-margin notes active (click to switch to click-to-inspect)"
-                } else {
-                    "右侧伴读笔记已开启（点击切换为点击显示批注）"
-                }
-            } else if is_en {
-                "Show notes & highlights in right margin"
-            } else {
-                "在右侧显示批注与笔记"
-            };
-            if m.button(
-                ui,
-                pal,
-                Icon::Annotations,
-                margin_on,
-                true,
-                notes_tip,
-            )
-            .clicked()
-            {
-                self.settings.reading_typography.note_display = if margin_on {
-                    crate::settings::ReadingNoteDisplay::ClickPopup
-                } else {
-                    crate::settings::ReadingNoteDisplay::RightMargin
-                };
-                self.reading_inspect_anno = None;
-                self.settings.save();
-            }
-            return;
-        }
-
-        // 1) View / Layout / Rotate dropdown (LEFT of page navigation)
-        let view_icon = match (tab.layout_mode, tab.fit_mode) {
-            (PageLayoutMode::TwoPageSpread, _) => Icon::TwoPage,
-            (_, FitMode::FitWidth) => Icon::FitWidth,
-            (_, FitMode::FitPage) => Icon::FitPage,
-            _ => Icon::SinglePage,
-        };
-        let view_open = matches!(self.toolbar_dropdown, Some(ToolbarDropdown::View { .. }));
-        let view = control(
-            ui,
-            pal,
-            Vec2::new(m.picker, m.side),
-            view_open,
-            t.view_layout_rotate_tip,
-        );
-        let view_ink = if view_open || view.hovered() {
-            pal.ink_primary
         } else {
-            pal.ink_secondary
-        };
-        paint_icon_animated(
-            ui.painter(),
-            Rect::from_center_size(
-                view.rect.center() - Vec2::new(6.0, 0.0),
-                Vec2::splat(if m.compact { 16.0 } else { ICON_SIZE }),
-            ),
-            Id::new("reader_view_ico"),
-            view_icon,
-            IconVisualState {
-                active: tab.layout_mode == PageLayoutMode::TwoPageSpread,
-                hovered: view.hovered(),
-                down: view.is_pointer_button_down_on(),
-                value: None,
-            },
-            view_ink,
-        );
-        chevron(ui, view.rect, view_ink);
-        if view.clicked() {
-            self.toolbar_dropdown = (!view_open).then_some(ToolbarDropdown::View {
-                pos: view.rect.right_bottom() + Vec2::new(0.0, 6.0),
-                trigger: view.rect,
-            });
-        }
-        subtle_v_sep(ui, pal);
-
-        // 2) Page navigation (< 1 / 11 >) with dedicated tabular-numeral font for zero jitter
-        {
             let reduced_motion = self.settings.reduce_motion;
             let want_focus_page = std::mem::take(&mut self.focus_page_input);
             let Some(tab) = self.current_tab_mut() else {
@@ -1259,7 +1234,7 @@ impl TocoReaderApp {
             }
             subtle_v_sep(ui, pal);
 
-            // 3) Zoom (- 180% +) with tabular-numeral font & smooth glide
+            // 3) Zoom (- 180% +)
             if m.button(ui, pal, Icon::ZoomOut, false, tab.zoom > MIN_ZOOM, t.zoom_out)
                 .clicked()
             {
@@ -1292,44 +1267,65 @@ impl TocoReaderApp {
         }
         subtle_v_sep(ui, pal);
 
-        // 3.5) Clean Reading Mode toggle for PDF documents (lossless hybrid reflow)
+        // 4) Reading Mode toggle — ALWAYS right beside Markup with 0.0px shift whether active or inactive!
         if is_pdf {
-            let rm_tip = if is_en { "Reading Mode" } else { "阅读模式" };
-            if m.button(ui, pal, Icon::Reading, false, true, rm_tip).clicked() {
+            let rm_tip = if in_reading {
+                if is_en { "Back to Original PDF" } else { "切回原版 PDF" }
+            } else if is_en {
+                "Reading Mode"
+            } else {
+                "阅读模式"
+            };
+            if m.button(ui, pal, Icon::Reading, in_reading, true, rm_tip)
+                .clicked()
+            {
                 self.toggle_reading_mode();
-                return;
             }
         }
 
-        // 4) Markup toggle (RIGHT of zoom controls, adaptive width)
-        let snapshot = self.tool == ToolMode::Snapshot;
+        // 5) Markup / Companion Notes toggle (RIGHT beside Reading Mode, identical width across all modes!)
+        let margin_notes_on = in_reading
+            && self.settings.reading_typography.note_display
+                == crate::settings::ReadingNoteDisplay::RightMargin;
+        let snapshot = !in_reading && self.tool == ToolMode::Snapshot;
         let toggle_width = m.markup_w;
         let toggle_icon = if snapshot {
             Icon::ExitSnapshot
         } else {
             Icon::MarkupToggle
         };
-        let tip = if snapshot {
+        let is_active = if in_reading {
+            margin_notes_on
+        } else {
+            expanded || snapshot
+        };
+        let tip = if in_reading {
+            if margin_notes_on {
+                if is_en {
+                    "Right-margin notes active (click to switch to floating popup)"
+                } else {
+                    "右侧伴读标注已开启（点击切换为气泡批注）"
+                }
+            } else if is_en {
+                "Show notes & annotations in right margin"
+            } else {
+                "在右侧显示标注与批注"
+            }
+        } else if snapshot {
             t.exit_snapshot_tip
         } else if expanded {
             t.collapse_markup_tip
         } else {
             t.expand_markup_tip
         };
-        let r = control(
-            ui,
-            pal,
-            Vec2::new(toggle_width, m.side),
-            expanded || snapshot,
-            tip,
-        );
-        let ink = if expanded || snapshot || r.hovered() {
+        let r = control(ui, pal, Vec2::new(toggle_width, m.side), is_active, tip);
+        let ink = if is_active || r.hovered() {
             pal.ink_primary
         } else {
             pal.ink_secondary
         };
         let mk_state = IconVisualState {
-            active: expanded,
+            active: is_active,
             hovered: r.hovered(),
             down: r.is_pointer_button_down_on(),
             value: None,
@@ -1366,7 +1362,15 @@ impl TocoReaderApp {
             );
         }
         if r.clicked() {
-            if snapshot {
+            if in_reading {
+                self.settings.reading_typography.note_display = if margin_notes_on {
+                    crate::settings::ReadingNoteDisplay::ClickPopup
+                } else {
+                    crate::settings::ReadingNoteDisplay::RightMargin
+                };
+                self.reading_inspect_anno = None;
+                self.settings.save();
+            } else if snapshot {
                 self.tool = ToolMode::Select;
             } else {
                 self.toggle_markup();
@@ -1428,26 +1432,133 @@ impl TocoReaderApp {
             });
         }
         subtle_v_sep(ui, pal);
-        let Some(tab) = self.current_tab_mut() else {
+        let active_idx = self.active_tab;
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let Some((has_path, is_dirty, save_status)) = self.tabs.get(active_idx).map(|tab| {
+            (
+                tab.meta.as_ref().is_some_and(|meta| meta.path.is_some()),
+                tab.has_session_edits(),
+                tab.save_status.clone(),
+            )
+        }) else {
             return;
         };
-        let has_path = tab.meta.as_ref().is_some_and(|meta| meta.path.is_some());
-        let save = m.button(ui, pal, Icon::SaveNotes, false, has_path, t.save_annotations_tip);
-        if has_path && tab.annotations.dirty {
-            ui.painter().circle_filled(
-                save.rect.right_top() + Vec2::new(-5.0, 5.0),
-                3.0,
-                pal.accent_ink,
-            );
+        let save_tip = match &save_status {
+            DocSaveStatus::Saved {
+                target,
+                mirror_warning: None,
+            } if !is_dirty => {
+                let fname = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if is_en {
+                    format!("Annotations saved ({fname}) · Ctrl+S")
+                } else {
+                    format!("批注已保存（{fname}）· Ctrl+S")
+                }
+            }
+            DocSaveStatus::Saved {
+                mirror_warning: Some(_),
+                ..
+            } => {
+                if is_en {
+                    "Saved · Local backup not updated (click to retry)"
+                } else {
+                    "批注已保存 · 本机备份未更新（点击重试）"
+                }
+                .to_owned()
+            }
+            DocSaveStatus::DraftOnly { primary_error, .. } => {
+                if is_en {
+                    format!("Local draft only ({primary_error})")
+                } else {
+                    format!("仅保存在本机草稿（{primary_error}）")
+                }
+            }
+            DocSaveStatus::Conflict { reason, .. } => {
+                if is_en {
+                    format!("Version conflict — edits kept in local draft ({reason})")
+                } else {
+                    format!("版本冲突，修改已暂存本机草稿（{reason}）")
+                }
+            }
+            DocSaveStatus::Error { reason } => {
+                if is_en {
+                    format!("Save failed: {reason}")
+                } else {
+                    format!("保存失败：{reason}")
+                }
+            }
+            _ => t.save_annotations_tip.to_owned(),
+        };
+        let save = m.button(ui, pal, Icon::SaveNotes, false, has_path, &save_tip);
+        if has_path && (is_dirty || save_status.has_warning_or_error()) {
+            let dot_col = match save_status {
+                DocSaveStatus::Error { .. } => Color32::from_rgb(220, 68, 68),
+                DocSaveStatus::DraftOnly { .. }
+                | DocSaveStatus::Conflict { .. }
+                | DocSaveStatus::Saved {
+                    mirror_warning: Some(_),
+                    ..
+                } => Color32::from_rgb(214, 148, 36),
+                _ => pal.accent_ink,
+            };
+            ui.painter()
+                .circle_filled(save.rect.right_top() + Vec2::new(-5.0, 5.0), 3.2, dot_col);
         }
         if save.clicked() {
-            tab.force_save();
-            self.show_toast(ui.ctx(), t.saved_annotations_toast);
+            let ctx = ui.ctx().clone();
+            self.save_tab_explicit(&ctx, active_idx);
         }
     }
 
     pub(super) fn view_options(&mut self, ui: &mut Ui, pal: &ThemePalette) -> bool {
         let t = self.tr();
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let in_reading = self.current_tab().is_some_and(|tb| tb.reading_mode);
+
+        if in_reading {
+            let mut changed = false;
+            for (lay, icon, label) in [
+                (
+                    crate::settings::ReadingLayout::Auto,
+                    Icon::FitWidth,
+                    if is_en { "Auto Columns" } else { "自适应分栏" },
+                ),
+                (
+                    crate::settings::ReadingLayout::Single,
+                    Icon::SinglePage,
+                    if is_en { "Single Column" } else { "单栏连续" },
+                ),
+                (
+                    crate::settings::ReadingLayout::TwoColumn,
+                    Icon::TwoPage,
+                    if is_en { "Two Columns" } else { "双栏翻页" },
+                ),
+            ] {
+                if option(ui, pal, icon, label, self.settings.reading_typography.layout == lay)
+                    .clicked()
+                {
+                    self.settings.reading_typography.layout = lay;
+                    self.settings.save();
+                    changed = true;
+                }
+            }
+            hairline_h(ui, pal);
+            let imm_lbl = if is_en { "Auto-Immersive" } else { "自动沉浸式" };
+            if option(ui, pal, Icon::Fullscreen, imm_lbl, self.settings.auto_immersive).clicked() {
+                self.settings.auto_immersive = !self.settings.auto_immersive;
+                if !self.settings.auto_immersive {
+                    self.immersive_engaged = false;
+                    self.immersive_peek = false;
+                }
+                self.settings.save();
+                return true;
+            }
+            return changed;
+        }
+
         let viewport = self.last_viewport_size;
         let Some(tab) = self.current_tab_mut() else {
             return true;
@@ -1545,6 +1656,303 @@ impl TocoReaderApp {
         false
     }
 
+    /// Single source of truth for the restrained Jump-Return / Back-to-Reading floating pill
+    /// shared by BOTH Reading Mode (Two-Column & Single-Column) AND PDF Canvas!
+    /// - Drives `InitialVisible (6s) -> Dormant (local gesture/pause watch) -> Reoffered (7s) -> None`
+    /// - Strictly never nags: explicit `×` dismiss clears forever; at most ONE re-offer per jump.
+    /// - Adapts cleanly across OSes (`Alt+←` on Win/Linux, `⌘[` on macOS) and narrow/split viewports.
+    pub(super) fn show_return_origin_pill(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+        bounds_rect: Rect,
+        in_reading_mode: bool,
+    ) {
+        const INITIAL_SHOW_SECS: f64 = 6.0;
+        const REOFFER_SHOW_SECS: f64 = 7.0;
+
+        let now_t = ctx.input(|i| i.time);
+        let doc_id = self.tabs[self.active_tab].doc_id;
+        let is_en = self.lang() == ResolvedLang::EnUs;
+
+        let Some(rp_snap) = self.tabs[self.active_tab].return_prompt.clone() else {
+            return;
+        };
+
+        // Never show ReadingMode pill once already back in Reading Mode
+        if rp_snap.kind == ReturnPromptKind::ReadingMode && in_reading_mode {
+            self.tabs[self.active_tab].return_prompt = None;
+            return;
+        }
+
+        // Advance dormant -> reoffered state machine when hidden
+        if let ReturnPromptPhase::Dormant {
+            hidden_at,
+            scroll_gestures,
+            travel_px,
+            spread_turns,
+            last_gesture_at,
+            saw_down,
+            saw_up,
+        } = rp_snap.phase
+        {
+            // Expire silently after 3 minutes or if user wandered far away
+            if now_t - rp_snap.jumped_at > 180.0
+                || self.tabs[self.active_tab]
+                    .current_page
+                    .abs_diff(rp_snap.dest_page)
+                    > 6
+            {
+                self.tabs[self.active_tab].return_prompt = None;
+                return;
+            }
+            let settled_since_hide = now_t - hidden_at >= 1.2;
+            let pause_after_gesture = last_gesture_at > 0.0 && (now_t - last_gesture_at) >= 0.55;
+            let scrolled_enough =
+                (scroll_gestures >= 3 && (travel_px >= 180.0 || spread_turns >= 2))
+                    || (saw_down && saw_up && (travel_px >= 90.0 || spread_turns >= 2));
+            if settled_since_hide && scrolled_enough && pause_after_gesture {
+                if let Some(ref mut rp) = self.tabs[self.active_tab].return_prompt {
+                    rp.phase = ReturnPromptPhase::Reoffered { shown_at: now_t };
+                }
+                ctx.request_repaint();
+            } else {
+                // If user just finished a qualifying gesture, wake up once after the short pause threshold
+                if settled_since_hide && scrolled_enough && last_gesture_at > 0.0 {
+                    let wait_ms = ((0.58 - (now_t - last_gesture_at)).max(0.05) * 1000.0) as u64;
+                    ctx.request_repaint_after(std::time::Duration::from_millis(wait_ms));
+                }
+                return;
+            }
+        }
+
+        let Some(rp) = self.tabs[self.active_tab].return_prompt.clone() else {
+            return;
+        };
+        let is_reoffer = matches!(rp.phase, ReturnPromptPhase::Reoffered { .. });
+
+        let compact = bounds_rect.width() < 540.0;
+        let (ico, main_lbl) = match rp.kind {
+            ReturnPromptKind::ReadingMode => (
+                Icon::Reading,
+                if is_en {
+                    if compact { "Reading".into() } else { "Back to Reading".into() }
+                } else if compact {
+                    "回阅读".into()
+                } else {
+                    "返回阅读模式".into()
+                },
+            ),
+            ReturnPromptKind::JumpOrigin => (
+                Icon::Back,
+                if is_reoffer {
+                    if is_en {
+                        if compact {
+                            format!("Back to {}", rp.origin_label)
+                        } else {
+                            format!("Return to {}?", rp.origin_label)
+                        }
+                    } else if compact {
+                        format!("回{}", rp.origin_label)
+                    } else {
+                        format!("回到刚才的阅读位置 ({})", rp.origin_label)
+                    }
+                } else if is_en {
+                    if compact {
+                        format!("Back · {}", rp.origin_label)
+                    } else {
+                        format!("Back to {}", rp.origin_label)
+                    }
+                } else if compact {
+                    format!("返回 {}", rp.origin_label)
+                } else {
+                    format!("返回原位置 ({})", rp.origin_label)
+                },
+            ),
+        };
+        let kbd_hint: Option<&'static str> = if compact {
+            None
+        } else if cfg!(target_os = "macos") {
+            Some("⌘[")
+        } else {
+            Some("Alt+←")
+        };
+
+        let pill_font = body();
+        let tw = ctx.fonts_mut(|f| {
+            f.layout_no_wrap(main_lbl.clone(), pill_font.clone(), pal.ink_primary)
+                .size()
+                .x
+        });
+        let kbd_w = kbd_hint.map_or(0.0, |k| {
+            ctx.fonts_mut(|f| {
+                f.layout_no_wrap(k.to_owned(), shortcut_font(), pal.ink_muted)
+                    .size()
+                    .x
+            }) + 16.0
+        });
+        let main_w = (15.5 + 7.0 + tw + if kbd_w > 0.0 { 8.0 + kbd_w } else { 0.0 } + 4.0).ceil();
+        let pill_w = (main_w + 6.0 + 22.0 + 20.0).ceil();
+        let pill_h = 34.0;
+
+        let pill_pos = if in_reading_mode {
+            // Sit cleanly above the bottom reading bar, centered horizontally inside `bounds_rect`
+            Pos2::new(
+                (bounds_rect.center().x - pill_w * 0.5)
+                    .clamp(bounds_rect.left() + 12.0, (bounds_rect.right() - pill_w - 12.0).max(bounds_rect.left() + 12.0)),
+                (bounds_rect.bottom() - pill_h - 48.0).max(bounds_rect.top() + 12.0),
+            )
+        } else {
+            // PDF Canvas: bottom-right corner
+            Pos2::new(
+                (bounds_rect.right() - pill_w - 20.0).max(bounds_rect.left() + 12.0),
+                (bounds_rect.bottom() - pill_h - 18.0).max(bounds_rect.top() + 12.0),
+            )
+        };
+
+        let mut do_return = false;
+        let mut do_dismiss = false;
+        let area_resp = egui::Area::new(Id::new(("return_origin_pill", doc_id)))
+            .order(Order::Foreground)
+            .fixed_pos(pill_pos.round())
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(pal.bg_dropdown)
+                    .corner_radius(PILL_RADIUS)
+                    .stroke(Stroke::new(1.0, pal.dropdown_border))
+                    .shadow(pal.popover_shadow)
+                    .inner_margin(Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (main_r, main_resp) =
+                                ui.allocate_exact_size(Vec2::new(main_w, 26.0), Sense::click());
+                            let ink = if main_resp.hovered() {
+                                pal.accent_ink
+                            } else {
+                                pal.ink_primary
+                            };
+                            paint_icon(
+                                ui.painter(),
+                                Rect::from_center_size(
+                                    Pos2::new(main_r.left() + 8.0, main_r.center().y),
+                                    Vec2::splat(15.0),
+                                ),
+                                ico,
+                                ink,
+                            );
+                            ui.painter().text(
+                                Pos2::new(main_r.left() + 22.5, main_r.center().y),
+                                Align2::LEFT_CENTER,
+                                &main_lbl,
+                                pill_font.clone(),
+                                ink,
+                            );
+                            if let Some(k) = kbd_hint {
+                                let kr = Rect::from_min_size(
+                                    Pos2::new(main_r.left() + 22.5 + tw + 8.0, main_r.center().y - 9.5),
+                                    Vec2::new(kbd_w - 4.0, 19.0),
+                                );
+                                ui.painter().rect_filled(kr, MICRO_RADIUS, pal.bg_subtle);
+                                ui.painter().text(
+                                    kr.center(),
+                                    Align2::CENTER_CENTER,
+                                    k,
+                                    shortcut_font(),
+                                    pal.ink_muted,
+                                );
+                            }
+                            if main_resp
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                do_return = true;
+                            }
+                            if icon_button_sized(
+                                ui,
+                                pal,
+                                Icon::Close,
+                                Vec2::splat(22.0),
+                                11.0,
+                                false,
+                                true,
+                                if is_en { "Dismiss" } else { "关闭提示" },
+                            )
+                            .clicked()
+                            {
+                                do_dismiss = true;
+                            }
+                        });
+                    });
+            });
+
+        let pill_hovered = ctx
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|p| area_resp.response.rect.expand(6.0).contains(p));
+
+        if do_return {
+            match rp.kind {
+                ReturnPromptKind::ReadingMode => {
+                    self.toggle_reading_mode();
+                }
+                ReturnPromptKind::JumpOrigin => {
+                    if let Some(tab) = self.current_tab_mut() {
+                        tab.execute_return_from_prompt();
+                    }
+                }
+            }
+        } else if do_dismiss {
+            // Explicit dismiss: NEVER re-offer!
+            self.tabs[self.active_tab].return_prompt = None;
+        } else if rp.kind == ReturnPromptKind::JumpOrigin {
+            // Auto-timeout timer (pauses cleanly while user hovers the pill!)
+            if let Some(ref mut cur_rp) = self.tabs[self.active_tab].return_prompt {
+                match &mut cur_rp.phase {
+                    ReturnPromptPhase::InitialVisible { shown_at } => {
+                        if pill_hovered {
+                            *shown_at = now_t - (INITIAL_SHOW_SECS - 2.5).max(0.0);
+                        } else {
+                            let rem = INITIAL_SHOW_SECS - (now_t - *shown_at);
+                            if rem <= 0.0 {
+                                cur_rp.phase = ReturnPromptPhase::Dormant {
+                                    hidden_at: now_t,
+                                    scroll_gestures: 0,
+                                    travel_px: 0.0,
+                                    spread_turns: 0,
+                                    last_gesture_at: 0.0,
+                                    saw_down: false,
+                                    saw_up: false,
+                                };
+                                ctx.request_repaint();
+                            } else {
+                                ctx.request_repaint_after(std::time::Duration::from_millis(
+                                    (rem.min(0.5) * 1000.0) as u64,
+                                ));
+                            }
+                        }
+                    }
+                    ReturnPromptPhase::Reoffered { shown_at } => {
+                        if pill_hovered {
+                            *shown_at = now_t - (REOFFER_SHOW_SECS - 2.5).max(0.0);
+                        } else {
+                            let rem = REOFFER_SHOW_SECS - (now_t - *shown_at);
+                            if rem <= 0.0 {
+                                // Second offer expired -> disappear forever!
+                                self.tabs[self.active_tab].return_prompt = None;
+                                ctx.request_repaint();
+                            } else {
+                                ctx.request_repaint_after(std::time::Duration::from_millis(
+                                    (rem.min(0.5) * 1000.0) as u64,
+                                ));
+                            }
+                        }
+                    }
+                    ReturnPromptPhase::Dormant { .. } => {}
+                }
+            }
+        }
+    }
+
     pub(super) fn switch_to_tab(&mut self, idx: usize) {
         let was_home = self.current_tab().is_some_and(|t| t.is_blank);
         self.active_tab = idx;
@@ -1555,6 +1963,8 @@ impl TocoReaderApp {
         self.reading_selection = None;
         self.reading_drag_origin = None;
         self.reading_inspect_anno = None;
+        self.reading_focus_note_id = None;
+        self.reading_dock_popover = None;
         self.immersive_engaged = false;
         self.immersive_peek = false;
         if self.tabs[idx].is_note_wall {

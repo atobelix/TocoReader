@@ -21,8 +21,8 @@ pub(super) fn sample_cubic(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, steps: usize,
     out
 }
 
-/// Paint an attached active tab with rounded top corners and
-/// concave inverted bottom flares that seamlessly merge into the pure white toolbar below.
+/// Paint a crisp, Plinth-inspired minimalist active tab with clean 7px top corners and
+/// a whisper-subtle continuous baseline merging seamlessly into the toolbar surface below.
 pub(super) fn paint_active_tab(
     painter: &egui::Painter,
     full_rect: Rect,
@@ -31,24 +31,27 @@ pub(super) fn paint_active_tab(
 ) {
     let xl = tab_rect.left().round() + 0.5;
     let xr = tab_rect.right().round() - 0.5;
-    let yt = tab_rect.top().round() + 0.5;
+    let yt = (tab_rect.top() + 1.0).round() + 0.5;
     let yb = full_rect.bottom().round() - 0.5;
     let yb_fill = full_rect.bottom() + 1.0;
 
-    let r_top = 8.5f32.min((xr - xl) * 0.25);
-    let r_bot = 8.5f32;
-    let k = 0.58f32; // Smooth G2-like optical curvature transition
-    let steps = 12usize;
-
-    // 4 smooth cubic Bézier corner curves
-    let left_flare = sample_cubic(
-        Pos2::new(xl - r_bot, yb),
-        Pos2::new(xl - r_bot * (1.0 - k), yb),
-        Pos2::new(xl, yb - r_bot * (1.0 - k)),
-        Pos2::new(xl, yb - r_bot),
-        steps,
-        true,
+    let r_top = 7.0f32.min((xr - xl) * 0.25);
+    let r_u = r_top.round() as u8;
+    let fill_rect = Rect::from_min_max(Pos2::new(xl, yt), Pos2::new(xr, yb_fill));
+    painter.rect_filled(
+        fill_rect,
+        CornerRadius {
+            nw: r_u,
+            ne: r_u,
+            sw: 0,
+            se: 0,
+        },
+        pal.bg_surface,
     );
+
+    // Whisper-subtle continuous top + side contour connecting cleanly into the baseline
+    let steps = 8usize;
+    let k = 0.55f32;
     let top_left = sample_cubic(
         Pos2::new(xl, yt + r_top),
         Pos2::new(xl, yt + r_top * (1.0 - k)),
@@ -65,72 +68,14 @@ pub(super) fn paint_active_tab(
         steps,
         true,
     );
-    let right_flare = sample_cubic(
-        Pos2::new(xr, yb - r_bot),
-        Pos2::new(xr, yb - r_bot * (1.0 - k)),
-        Pos2::new(xr + r_bot * (1.0 - k), yb),
-        Pos2::new(xr + r_bot, yb),
-        steps,
-        true,
-    );
-
-    // Seamless triangle-mesh fill for main tab body + both concave bottom flares
-    let mut mesh = egui::Mesh::default();
-    let col = pal.bg_surface;
-    let mut add_fan = |anchor: Pos2, ring: &[Pos2]| {
-        if ring.len() < 2 {
-            return;
-        }
-        let base_idx = mesh.vertices.len() as u32;
-        mesh.vertices.push(egui::epaint::Vertex {
-            pos: anchor,
-            uv: Pos2::ZERO,
-            color: col,
-        });
-        for &pt in ring {
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos: pt,
-                uv: Pos2::ZERO,
-                color: col,
-            });
-        }
-        for i in 0..(ring.len() as u32 - 1) {
-            mesh.indices.extend_from_slice(&[base_idx, base_idx + 1 + i, base_idx + 2 + i]);
-        }
-    };
-
-    // 1) Main convex tab body
-    let mut body_ring = Vec::with_capacity(top_left.len() + top_right.len() + 3);
-    body_ring.extend_from_slice(&top_left);
-    body_ring.extend_from_slice(&top_right);
-    body_ring.push(Pos2::new(xr, yb_fill));
-    body_ring.push(Pos2::new(xl, yb_fill));
-    body_ring.push(top_left[0]);
-    add_fan(Pos2::new((xl + xr) * 0.5, (yt + yb_fill) * 0.5), &body_ring);
-
-    // 2) Left concave flare
-    let mut lf_ring = Vec::with_capacity(left_flare.len() + 1);
-    lf_ring.push(Pos2::new(xl - r_bot, yb_fill));
-    lf_ring.extend_from_slice(&left_flare);
-    add_fan(Pos2::new(xl, yb_fill), &lf_ring);
-
-    // 3) Right concave flare
-    let mut rf_ring = Vec::with_capacity(right_flare.len() + 1);
-    rf_ring.extend_from_slice(&right_flare);
-    rf_ring.push(Pos2::new(xr + r_bot, yb_fill));
-    add_fan(Pos2::new(xr, yb_fill), &rf_ring);
-
-    painter.add(egui::Shape::mesh(mesh));
-
-    // Single whisper-subtle continuous contour across baseline -> concave flare -> tab top -> concave flare -> baseline
-    let mut contour = Vec::with_capacity(steps * 4 + 10);
+    let mut contour = Vec::with_capacity(steps * 2 + 6);
     contour.push(Pos2::new(full_rect.left(), yb));
-    contour.extend_from_slice(&left_flare);
+    contour.push(Pos2::new(xl, yb));
     contour.extend_from_slice(&top_left);
     contour.extend_from_slice(&top_right);
-    contour.extend_from_slice(&right_flare);
+    contour.push(Pos2::new(xr, yb));
     contour.push(Pos2::new(full_rect.right(), yb));
-    painter.line(contour, Stroke::new(0.9, pal.line_tab));
+    painter.line(contour, Stroke::new(0.85, pal.line_tab));
 }
 
 /// Crisp, pixel-aligned single-line input whose text & caret stay strictly vertically centered.
@@ -383,6 +328,83 @@ pub(super) fn paint_autoscroll_overlay(
 
 pub(super) fn dialog_button(ui: &mut Ui, pal: &ThemePalette, label: &str, primary: bool, width: f32) -> bool {
     dialog_button_with_icon(ui, pal, None, label, primary, width)
+}
+
+/// Compact borderless pill button for banners, recovery cards, and inline actions
+/// (replaces raw `egui::Button` / `small_button` to preserve TocoReader's neutral editorial design language).
+pub(super) fn inline_pill_button(
+    ui: &mut Ui,
+    pal: &ThemePalette,
+    label: &str,
+    accent: bool,
+) -> bool {
+    let font = caption();
+    let tw = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), pal.ink_primary)
+        .size()
+        .x;
+    let w = (tw + 20.0).ceil().max(48.0);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+    let hov = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("ipb"), resp.hovered(), 0.09);
+    let (base_bg, hover_bg, ink) = if accent {
+        (
+            pal.brand_accent_soft,
+            with_alpha_factor(pal.brand_accent, if pal.dark { 0.30 } else { 0.22 }),
+            pal.accent_ink,
+        )
+    } else {
+        (
+            pal.bg_subtle,
+            pal.hover_gray,
+            lerp_color(pal.ink_secondary, pal.ink_primary, hov),
+        )
+    };
+    let fill = if resp.is_pointer_button_down_on() {
+        pal.active_gray
+    } else {
+        lerp_color(base_bg, hover_bg, hov)
+    };
+    ui.painter().rect_filled(r, CONTROL_RADIUS, fill);
+    ui.painter()
+        .text(r.center(), Align2::CENTER_CENTER, label, font, ink);
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+/// Compact danger-tinted inline pill button for explicit override / discard confirmations.
+pub(super) fn inline_pill_button_danger(
+    ui: &mut Ui,
+    pal: &ThemePalette,
+    label: &str,
+) -> bool {
+    let font = caption();
+    let tw = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), pal.ink_primary)
+        .size()
+        .x;
+    let w = (tw + 20.0).ceil().max(52.0);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+    let hov = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("ipbd"), resp.hovered(), 0.09);
+    let danger = Color32::from_rgb(214, 68, 72);
+    let fill = with_alpha_factor(
+        danger,
+        if resp.is_pointer_button_down_on() {
+            0.24
+        } else if pal.dark {
+            0.14 + 0.08 * hov
+        } else {
+            0.09 + 0.07 * hov
+        },
+    );
+    ui.painter().rect_filled(r, CONTROL_RADIUS, fill);
+    ui.painter()
+        .text(r.center(), Align2::CENTER_CENTER, label, font, danger);
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
 pub(super) fn dialog_button_with_icon(

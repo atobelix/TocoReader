@@ -1,7 +1,13 @@
+use std::sync::Arc;
+use crate::annotation_resolver::AnnotationResolverCache;
 use crate::annotations::{
     norm_to_screen, resolve_note_image_path, save_note_image_asset, screen_to_norm,
-    smart_clean_copied_text, AnnoColor, Annotation, AnnotationKind, AnnotationStore, NormRect,
-    UserBookmark,
+    smart_clean_copied_text, AnnoColor, Annotation, AnnotationKind, AnnotationStore,
+    CommittedSnapshot, NormRect,
+};
+use crate::locator::{ContentLocator, NavigationPriority, NavigationRequest};
+use crate::persistence::{
+    DocSaveStatus, InspectResult, SaveOutcome, StagedOpJournal, StagedOpKind, StagedOpStage,
 };
 use crate::category_catalog;
 use crate::flow_doc::{FlowBlock, FlowDocument};
@@ -67,6 +73,7 @@ mod paint_helpers;
 mod reader;
 mod reading_mode;
 mod search;
+mod selection_bar;
 mod signature;
 mod split_pane;
 pub(crate) mod sticky_notes;
@@ -160,6 +167,13 @@ pub enum ToolMode {
     Snapshot,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileMenuSubmenu {
+    None,
+    MoveToCategory,
+    ReadingStatus,
+}
+
 #[derive(Clone, Debug)]
 enum LibraryMenuKind {
     Collection {
@@ -171,7 +185,7 @@ enum LibraryMenuKind {
         path: PathBuf,
         pos: Pos2,
         trigger: Rect,
-        show_move_submenu: bool,
+        submenu: FileMenuSubmenu,
     },
     RecentCard {
         path: PathBuf,
@@ -417,7 +431,8 @@ enum BgFileOpResult {
         doc_id: u64,
         src_path: PathBuf,
         password: Option<String>,
-        res: Result<Vec<(u64, (u32, u16))>, String>,
+        journal: StagedOpJournal,
+        res: Result<(Vec<(u64, (u32, u16))>, crate::persistence::OriginalReplaceReceipt), String>,
     },
     ExportDone {
         doc_id: u64,
@@ -430,6 +445,7 @@ enum BgFileOpResult {
         plan_len: usize,
         old_to_new: Vec<Option<usize>>,
         ok_toast: String,
+        journal: StagedOpJournal,
         res: Result<(), String>,
     },
     ExtractDone {
@@ -455,10 +471,28 @@ struct NoteWallCache {
     dirty: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+type GlobalContentHit = (Option<usize>, Option<PathBuf>, String, usize, f32, String);
+
+/// Cached global search full-text hits so repeated egui frames with unchanged query & index state
+/// perform ZERO redundant text matching (Q21)!
+#[derive(Default)]
+struct GlobalSearchCache {
+    query: String,
+    open_tabs_sig: Vec<(u64, usize, u64)>,
+    lib_index_rev: u64,
+    content_hits: Vec<GlobalContentHit>,
+    /// Diagnostic counter incremented only when a real search computation runs.
+    compute_count: u64,
+    stats_rev: u64,
+    stats_paths_len: usize,
+    cached_stats: crate::search_index::LibraryIndexStats,
+}
+
+#[derive(Clone, Debug)]
 struct NavEntry {
     page: usize,
     scroll_y: f32,
+    locator: Option<ContentLocator>,
 }
 
 struct SplitPaneState {
@@ -617,6 +651,45 @@ struct PendingZoomAnchor {
     cursor_in_view: Vec2,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReturnPromptKind {
+    /// Jumped via internal hyperlink, footnote/endnote, or navigation drawer to another screen.
+    JumpOrigin,
+    /// Switched from PDF Reading Mode into Original PDF via "原版 P.X" / "查看原版".
+    ReadingMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ReturnPromptPhase {
+    /// Quiet initial appearance right after jumping (auto-hides into `Dormant` after 6s).
+    InitialVisible { shown_at: f64 },
+    /// Hidden after timeout (never reached if user explicitly dismissed via `×`).
+    /// Observes local scroll/page-turn gestures to re-offer at most ONCE when user finishes inspecting.
+    Dormant {
+        hidden_at: f64,
+        scroll_gestures: u8,
+        travel_px: f32,
+        spread_turns: u8,
+        last_gesture_at: f64,
+        saw_down: bool,
+        saw_up: bool,
+    },
+    /// Second and final quiet offer ("回到刚才的阅读位置？"), auto-hides after 7s and expires forever.
+    Reoffered { shown_at: f64 },
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ReturnOriginPrompt {
+    pub kind: ReturnPromptKind,
+    pub origin_page: usize,
+    pub origin_scroll_y: f32,
+    pub origin_locator: Option<ContentLocator>,
+    pub origin_label: String,
+    pub dest_page: usize,
+    pub jumped_at: f64,
+    pub phase: ReturnPromptPhase,
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ToolbarDropdown {
@@ -625,7 +698,6 @@ enum ToolbarDropdown {
     Categorize { pos: Pos2, trigger: Rect },
     DocMore { pos: Pos2, trigger: Rect },
     View { pos: Pos2, trigger: Rect },
-    ReadingTypography { pos: Pos2, trigger: Rect },
     TabList { pos: Pos2, trigger: Rect },
     MainMenu { pos: Pos2, trigger: Rect },
     LibrarySort { pos: Pos2, trigger: Rect },
@@ -641,7 +713,6 @@ impl ToolbarDropdown {
             | Self::Categorize { trigger, .. }
             | Self::DocMore { trigger, .. }
             | Self::View { trigger, .. }
-            | Self::ReadingTypography { trigger, .. }
             | Self::TabList { trigger, .. }
             | Self::MainMenu { trigger, .. }
             | Self::LibrarySort { trigger, .. }
@@ -651,10 +722,13 @@ impl ToolbarDropdown {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PendingClose {
-    Tab(usize),
-    Window,
+    Tabs {
+        doc_ids: Vec<u64>,
+        close_window_after: bool,
+        save_errors: Vec<(u64, String, String)>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -690,6 +764,9 @@ struct DocTab {
     is_note_wall: bool,
     is_recent: bool,
     pending_name: String,
+    /// Original requested file path while loading (P1-02: prevents duplicate tabs on fast double-click
+    /// and enables format-aware error messaging before `meta` arrives).
+    pending_path: Option<PathBuf>,
     meta: Option<DocumentMeta>,
     load_error: Option<String>,
     password: Option<String>,
@@ -715,6 +792,8 @@ struct DocTab {
     pending_scroll_target: Option<(usize, f32)>,
     pending_scroll_offset: Option<Vec2>,
     pending_zoom_anchor: Option<PendingZoomAnchor>,
+    /// Pinned PDF canvas zoom anchor reused across a continuous zoom burst (zero cumulative drift).
+    sticky_zoom_anchor: Option<(PendingZoomAnchor, f64)>,
 
     /// Navigation history stack for Alt+Left / Alt+Right and mouse side buttons
     nav_back: Vec<NavEntry>,
@@ -750,8 +829,12 @@ struct DocTab {
     selection: Option<TextSelection>,
     active_drag: Option<ActiveDrag>,
     annotations: AnnotationStore,
-    initial_annotations: Vec<Annotation>,
-    initial_bookmarks: Vec<UserBookmark>,
+    committed: CommittedSnapshot,
+    save_status: DocSaveStatus,
+    inspect_notice: Option<InspectResult>,
+    staged_op_notice: Option<StagedOpJournal>,
+    missing_assets: Vec<String>,
+    save_banner_dismissed: bool,
     anno_created_times: HashMap<u64, f64>,
     selected_anno_id: Option<u64>,
     selected_anno_click_norm: Option<(usize, [f32; 2])>,
@@ -789,12 +872,18 @@ struct DocTab {
     /// Unified Reading Mode state (native for EPUB/Markdown/TXT; lossless hybrid toggle for PDF).
     reading_mode: bool,
     paper_tone_override: Option<PaperTone>,
-    flow_doc: Option<FlowDocument>,
+    flow_doc: Option<Arc<FlowDocument>>,
     flow_doc_rev: u64,
+    annotation_resolver: AnnotationResolverCache,
     pdf_reflow_pages: HashMap<usize, Vec<FlowBlock>>,
     pdf_reflow_requested: HashSet<usize>,
     pdf_flow_dirty: bool,
     pending_flow_sync: Option<(usize, f32)>,
+    pending_nav: Option<NavigationRequest>,
+    next_nav_req_id: u64,
+    /// Optional target heading `#fragment` when opening a cross-document Markdown link (P1-22).
+    pending_heading_fragment: Option<String>,
+    current_locator: Option<ContentLocator>,
     last_flow_anchor: (usize, f32),
     flow_textures: HashMap<String, (TextureHandle, u64)>,
     flow_slice_requested: HashSet<String>,
@@ -802,7 +891,28 @@ struct DocTab {
     reading_spread_anim: (f32, f64),
     reading_wheel_accum: f32,
     reading_scroll_y: f32,
+    /// Cumulative downward scroll distance in single-column reading mode (reliable Auto-Immersive trigger).
+    reading_scroll_down_accum: f32,
+    /// Tracks whether the right margin note lane actually fit on screen in the last frame (P1-15).
+    last_margin_lane_available: bool,
+    /// Viewport height of the single-column reading scroll area (P1-06 consistent page-turn stepping).
+    last_reading_viewport_h: f32,
+    /// Pending vertical scroll delta requested by toolbar / keyboard Next/Prev in single-column reading mode.
+    pending_reading_scroll_delta: f32,
+    /// Pending explicit vertical scroll Y target in single-column reading mode.
+    pending_reading_scroll_y: Option<f32>,
     reading_layout_cache: Option<reading_mode::CachedBookLayout>,
+    /// Per-block measured height cache for O(visible) single-column virtualization (P0-04).
+    single_col_heights: Option<reading_mode::SingleColHeightCache>,
+    /// Pinned top `(block_idx, char_offset, last_zoom_time)` preserved across rapid Reading Mode zoom
+    /// bursts so zooming in & out repeatedly NEVER ratchets or drifts to another page!
+    reading_zoom_anchor: Option<(usize, usize, f64)>,
+    /// Suppresses `current_locator` writeback while a single-column `scroll_to_rect` settles (1-2 frames).
+    reading_anchor_lock_frames: u8,
+    /// Position captured right before stepping into an in-doc find match (P1-11 "返回查找前").
+    pre_find_locator: Option<ContentLocator>,
+    /// Unified restrained Jump-Return prompt (hyperlinks, footnotes/endnotes, nav jumps, Original PDF).
+    return_prompt: Option<ReturnOriginPrompt>,
 }
 
 impl DocTab {
@@ -818,6 +928,7 @@ impl DocTab {
             is_note_wall: false,
             is_recent: false,
             pending_name,
+            pending_path: None,
             meta: None,
             load_error: None,
             password: None,
@@ -839,6 +950,7 @@ impl DocTab {
             pending_scroll_target: None,
             pending_scroll_offset: None,
             pending_zoom_anchor: None,
+            sticky_zoom_anchor: None,
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
             last_scroll_offset: Vec2::ZERO,
@@ -862,9 +974,13 @@ impl DocTab {
             all_text_requested: false,
             selection: None,
             active_drag: None,
-            annotations: AnnotationStore::default(),
-            initial_annotations: Vec::new(),
-            initial_bookmarks: Vec::new(),
+            annotations: AnnotationStore::empty_clean(),
+            committed: CommittedSnapshot::default(),
+            save_status: DocSaveStatus::Clean,
+            inspect_notice: None,
+            staged_op_notice: None,
+            missing_assets: Vec::new(),
+            save_banner_dismissed: false,
             anno_created_times: HashMap::new(),
             selected_anno_id: None,
             selected_anno_click_norm: None,
@@ -895,10 +1011,15 @@ impl DocTab {
             paper_tone_override: None,
             flow_doc: None,
             flow_doc_rev: 0,
+            annotation_resolver: AnnotationResolverCache::default(),
             pdf_reflow_pages: HashMap::new(),
             pdf_reflow_requested: HashSet::new(),
             pdf_flow_dirty: false,
             pending_flow_sync: None,
+            pending_nav: None,
+            next_nav_req_id: 1,
+            pending_heading_fragment: None,
+            current_locator: None,
             last_flow_anchor: (0, 0.0),
             flow_textures: HashMap::new(),
             flow_slice_requested: HashSet::new(),
@@ -906,7 +1027,17 @@ impl DocTab {
             reading_spread_anim: (0.0, -10.0),
             reading_wheel_accum: 0.0,
             reading_scroll_y: 0.0,
+            reading_scroll_down_accum: 0.0,
+            last_margin_lane_available: false,
+            last_reading_viewport_h: 600.0,
+            pending_reading_scroll_delta: 0.0,
+            pending_reading_scroll_y: None,
             reading_layout_cache: None,
+            single_col_heights: None,
+            reading_zoom_anchor: None,
+            reading_anchor_lock_frames: 0,
+            pre_find_locator: None,
+            return_prompt: None,
         }
     }
 
@@ -946,20 +1077,74 @@ impl DocTab {
     fn push_nav_history(&mut self) {
         let cur = NavEntry {
             page: self.current_page,
-            scroll_y: self.last_scroll_offset.y,
+            scroll_y: if self.reading_mode {
+                self.reading_scroll_y
+            } else {
+                self.last_scroll_offset.y
+            },
+            locator: self.current_locator.clone(),
         };
-        if self
-            .nav_back
-            .last()
-            .is_some_and(|e| e.page == cur.page && (e.scroll_y - cur.scroll_y).abs() < 40.0)
-        {
-            return;
+        if let Some(last) = self.nav_back.last() {
+            let same = match (&last.locator, &cur.locator) {
+                (Some(a), Some(b)) => a.matches_same_spot(b),
+                _ => last.page == cur.page && (last.scroll_y - cur.scroll_y).abs() < 40.0,
+            };
+            if same {
+                return;
+            }
         }
         self.nav_back.push(cur);
         if self.nav_back.len() > 60 {
             self.nav_back.remove(0);
         }
         self.nav_forward.clear();
+    }
+
+    /// Priority-arbitrated navigation entry point (P0-02):
+    /// Explicit user jumps (bookmarks, search, note wall, TOC) always beat session/view restores.
+    fn request_navigation(
+        &mut self,
+        dest: ContentLocator,
+        priority: NavigationPriority,
+        record_history: bool,
+    ) {
+        if let Some(ref cur_req) = self.pending_nav
+            && priority < cur_req.priority
+        {
+            return;
+        }
+        if record_history {
+            self.push_nav_history();
+        }
+        let id = self.next_nav_req_id;
+        self.next_nav_req_id = id.wrapping_add(1);
+        let page = dest.page;
+        let y_norm = dest.y_norm.clamp(0.0, 1.0);
+        let scroll_y = dest.scroll_y;
+        self.pending_nav = Some(NavigationRequest::new(id, dest, priority, record_history));
+
+        let count = self.page_count();
+        if count > 0 {
+            let clamped = page.min(count - 1);
+            self.current_page = clamped;
+            self.page_input = (clamped + 1).to_string();
+            if self.reading_mode {
+                self.pending_flow_sync = Some((clamped, y_norm));
+            } else if scroll_y > 1.0 && y_norm <= 0.001 {
+                self.pending_scroll_offset = Some(Vec2::new(self.last_scroll_offset.x, scroll_y));
+                self.pending_scroll_target = None;
+                self.pending_scroll_to_page = None;
+            } else if y_norm > 0.001 {
+                self.pending_scroll_target = Some((clamped, y_norm));
+                self.pending_scroll_to_page = None;
+            } else {
+                self.pending_scroll_to_page = Some(clamped);
+                self.pending_scroll_target = None;
+            }
+            self.pending_zoom_anchor = None;
+            self.sticky_zoom_anchor = None;
+            self.reading_zoom_anchor = None;
+        }
     }
 
     fn jump_to_page_with_history(&mut self, page: usize) {
@@ -970,24 +1155,19 @@ impl DocTab {
     }
 
     fn jump_to_target(&mut self, page: usize, y_norm: f32) {
-        let count = self.page_count();
-        if count == 0 {
-            return;
-        }
-        let clamped = page.min(count - 1);
-        self.current_page = clamped;
-        self.page_input = (clamped + 1).to_string();
-        self.pending_scroll_target = Some((clamped, y_norm.clamp(0.0, 1.0)));
-        self.pending_scroll_to_page = None;
-        self.pending_zoom_anchor = None;
-        if self.reading_mode {
-            self.pending_flow_sync = Some((clamped, y_norm.clamp(0.0, 1.0)));
-        }
+        self.request_navigation(
+            ContentLocator::from_page_y(page, y_norm),
+            NavigationPriority::ExplicitUserJump,
+            false,
+        );
     }
 
     fn jump_to_target_with_history(&mut self, page: usize, y_norm: f32) {
-        self.push_nav_history();
-        self.jump_to_target(page, y_norm);
+        self.request_navigation(
+            ContentLocator::from_page_y(page, y_norm),
+            NavigationPriority::ExplicitUserJump,
+            true,
+        );
     }
 
     /// Approximate normalized vertical position at the center of the current viewport on `current_page`.
@@ -1024,13 +1204,37 @@ impl DocTab {
         };
         self.nav_forward.push(NavEntry {
             page: self.current_page,
-            scroll_y: self.last_scroll_offset.y,
+            scroll_y: if self.reading_mode {
+                self.reading_scroll_y
+            } else {
+                self.last_scroll_offset.y
+            },
+            locator: self.current_locator.clone(),
         });
-        self.current_page = prev.page.min(self.page_count().saturating_sub(1));
-        self.page_input = (self.current_page + 1).to_string();
-        self.pending_scroll_offset = Some(Vec2::new(self.last_scroll_offset.x, prev.scroll_y));
+        let target_pg = prev.page.min(self.page_count().saturating_sub(1));
+        self.current_page = target_pg;
+        self.page_input = (target_pg + 1).to_string();
+        if self.reading_mode {
+            let loc = prev
+                .locator
+                .unwrap_or_else(|| ContentLocator::from_page_y(target_pg, 0.0));
+            let id = self.next_nav_req_id;
+            self.next_nav_req_id = id.wrapping_add(1);
+            self.pending_flow_sync = Some((loc.page, loc.y_norm));
+            self.pending_nav = Some(NavigationRequest::new(
+                id,
+                loc,
+                NavigationPriority::HistoryStep,
+                false,
+            ));
+        } else {
+            self.pending_scroll_offset = Some(Vec2::new(self.last_scroll_offset.x, prev.scroll_y));
+        }
         self.pending_scroll_to_page = None;
         self.pending_zoom_anchor = None;
+        self.sticky_zoom_anchor = None;
+        self.reading_zoom_anchor = None;
+        self.return_prompt = None;
         true
     }
 
@@ -1040,13 +1244,179 @@ impl DocTab {
         };
         self.nav_back.push(NavEntry {
             page: self.current_page,
-            scroll_y: self.last_scroll_offset.y,
+            scroll_y: if self.reading_mode {
+                self.reading_scroll_y
+            } else {
+                self.last_scroll_offset.y
+            },
+            locator: self.current_locator.clone(),
         });
-        self.current_page = next.page.min(self.page_count().saturating_sub(1));
-        self.page_input = (self.current_page + 1).to_string();
-        self.pending_scroll_offset = Some(Vec2::new(self.last_scroll_offset.x, next.scroll_y));
+        let target_pg = next.page.min(self.page_count().saturating_sub(1));
+        self.current_page = target_pg;
+        self.page_input = (target_pg + 1).to_string();
+        if self.reading_mode {
+            let loc = next
+                .locator
+                .unwrap_or_else(|| ContentLocator::from_page_y(target_pg, 0.0));
+            let id = self.next_nav_req_id;
+            self.next_nav_req_id = id.wrapping_add(1);
+            self.pending_flow_sync = Some((loc.page, loc.y_norm));
+            self.pending_nav = Some(NavigationRequest::new(
+                id,
+                loc,
+                NavigationPriority::HistoryStep,
+                false,
+            ));
+        } else {
+            self.pending_scroll_offset = Some(Vec2::new(self.last_scroll_offset.x, next.scroll_y));
+        }
         self.pending_scroll_to_page = None;
         self.pending_zoom_anchor = None;
+        self.sticky_zoom_anchor = None;
+        self.reading_zoom_anchor = None;
+        self.return_prompt = None;
+        true
+    }
+
+    /// Arm the unified restrained jump-return pill right BEFORE jumping away to `dest_page`.
+    pub(super) fn arm_return_prompt(
+        &mut self,
+        kind: ReturnPromptKind,
+        dest_page: usize,
+        now_t: f64,
+        is_en: bool,
+    ) {
+        let origin_page = self.current_page;
+        let origin_scroll_y = if self.reading_mode {
+            self.reading_scroll_y
+        } else {
+            self.last_scroll_offset.y
+        };
+        let origin_locator = self.current_locator.clone().or_else(|| {
+            Some(ContentLocator::from_page_y(
+                origin_page,
+                self.current_view_top_y_norm(),
+            ))
+        });
+        let origin_label = if is_en {
+            format!("P.{}", origin_page + 1)
+        } else {
+            format!("第 {} 页", origin_page + 1)
+        };
+        self.return_prompt = Some(ReturnOriginPrompt {
+            kind,
+            origin_page,
+            origin_scroll_y,
+            origin_locator,
+            origin_label,
+            dest_page,
+            jumped_at: now_t,
+            phase: ReturnPromptPhase::InitialVisible { shown_at: now_t },
+        });
+    }
+
+    /// Observe genuine user scroll or spread-turn activity to drive the non-intrusive single re-offer
+    /// (`Dormant -> Reoffered`), or silently expire the prompt if the user wandered far away or returned.
+    pub(super) fn observe_return_prompt_activity(
+        &mut self,
+        scroll_dy_px: f32,
+        spread_delta: isize,
+        now_t: f64,
+    ) {
+        let Some(ref mut rp) = self.return_prompt else {
+            return;
+        };
+        if rp.kind == ReturnPromptKind::ReadingMode {
+            return;
+        }
+        if now_t - rp.jumped_at > 180.0 || self.current_page.abs_diff(rp.dest_page) > 6 {
+            self.return_prompt = None;
+            return;
+        }
+        if now_t - rp.jumped_at > 1.2 && self.current_page == rp.origin_page {
+            let back_at_origin = match (&self.current_locator, &rp.origin_locator) {
+                (Some(cur), Some(orig)) if self.reading_mode => cur.matches_same_spot(orig),
+                _ => {
+                    let cur_sy = if self.reading_mode {
+                        self.reading_scroll_y
+                    } else {
+                        self.last_scroll_offset.y
+                    };
+                    (cur_sy - rp.origin_scroll_y).abs() < 110.0
+                }
+            };
+            if back_at_origin {
+                self.return_prompt = None;
+                return;
+            }
+        }
+
+        if let ReturnPromptPhase::Dormant {
+            ref mut scroll_gestures,
+            ref mut travel_px,
+            ref mut spread_turns,
+            ref mut last_gesture_at,
+            ref mut saw_down,
+            ref mut saw_up,
+            ..
+        } = rp.phase
+        {
+            if spread_delta != 0 {
+                if now_t - *last_gesture_at >= 0.35 || *spread_turns == 0 {
+                    *scroll_gestures = scroll_gestures.saturating_add(1);
+                }
+                *spread_turns =
+                    spread_turns.saturating_add(spread_delta.unsigned_abs().min(4) as u8);
+                *last_gesture_at = now_t;
+                if spread_delta > 0 {
+                    *saw_down = true;
+                } else {
+                    *saw_up = true;
+                }
+            } else if scroll_dy_px.abs() >= 3.0 {
+                *travel_px += scroll_dy_px.abs();
+                if scroll_dy_px > 4.0 {
+                    *saw_down = true;
+                } else if scroll_dy_px < -4.0 {
+                    *saw_up = true;
+                }
+                if now_t - *last_gesture_at >= 0.45 {
+                    *scroll_gestures = scroll_gestures.saturating_add(1);
+                    *last_gesture_at = now_t;
+                } else if *scroll_gestures == 0 {
+                    *scroll_gestures = 1;
+                    *last_gesture_at = now_t;
+                }
+            }
+        }
+    }
+
+    /// Execute return to the exact origin recorded by `self.return_prompt` (or fallback to `nav_back`).
+    pub(super) fn execute_return_from_prompt(&mut self) -> bool {
+        let Some(rp) = self.return_prompt.take() else {
+            return self.navigate_back();
+        };
+        if let Some(last) = self.nav_back.last()
+            && last.page == rp.origin_page
+        {
+            return self.navigate_back();
+        }
+        let target_pg = rp.origin_page.min(self.page_count().saturating_sub(1));
+        self.current_page = target_pg;
+        self.page_input = (target_pg + 1).to_string();
+        if self.reading_mode {
+            let loc = rp
+                .origin_locator
+                .unwrap_or_else(|| ContentLocator::from_page_y(target_pg, 0.0));
+            self.request_navigation(loc, NavigationPriority::HistoryStep, false);
+        } else {
+            self.pending_scroll_offset =
+                Some(Vec2::new(self.last_scroll_offset.x, rp.origin_scroll_y));
+        }
+        self.pending_scroll_to_page = None;
+        self.pending_zoom_anchor = None;
+        self.sticky_zoom_anchor = None;
+        self.reading_zoom_anchor = None;
         true
     }
 
@@ -1171,10 +1541,9 @@ impl DocTab {
         true
     }
 
-    /// True sub-pixel cursor-anchored zoom (15% .. 2000%).
-    /// Captures the exact unclamped normalized coordinates on the nearest rendered page under the
-    /// cursor; `show_canvas` then resolves the exact scroll offset on the same layout pass so
-    /// the hovered glyph stays locked under the pointer with zero leftward drift or gap error.
+    /// True sub-pixel cursor-anchored zoom (15% .. 2000%) with sticky burst anchoring:
+    /// Captures the exact unclamped normalized coordinates at the start of a continuous zoom burst
+    /// and reuses that exact anchor across rapid zoom-in / zoom-out ticks so zero cumulative drift occurs!
     fn zoom_around_point(&mut self, new_zoom: f32, cursor_screen_pos: Option<Pos2>) {
         let old_zoom = self.zoom;
         let clamped = new_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
@@ -1189,28 +1558,45 @@ impl DocTab {
                 .unwrap_or_else(|| inner.center());
             let cursor_in_view = anchor_screen - inner.min;
 
-            let mut best: Option<(usize, Rect, f32)> = None;
-            for &(pg, rect) in &self.last_page_rects {
-                let dx = (anchor_screen.x - rect.right())
-                    .max(rect.left() - anchor_screen.x)
-                    .max(0.0);
-                let dy = (anchor_screen.y - rect.bottom())
-                    .max(rect.top() - anchor_screen.y)
-                    .max(0.0);
-                let dist_sq = dx * dx + dy * dy;
-                if best.is_none_or(|(_, _, b)| dist_sq < b) {
-                    best = Some((pg, rect, dist_sq));
+            let reuse_sticky = self.sticky_zoom_anchor.as_mut().and_then(|(sa, ts)| {
+                let recent = (self.last_zoom_activity_time - *ts).abs() < 0.75;
+                let same_spot = (sa.cursor_in_view - cursor_in_view).length() <= 16.0;
+                if recent && same_spot {
+                    *ts = self.last_zoom_activity_time;
+                    Some(*sa)
+                } else {
+                    None
                 }
-            }
-            if let Some((page_idx, rect, _)) = best {
-                let norm_x = (anchor_screen.x - rect.left()) / rect.width().max(1.0);
-                let norm_y = (anchor_screen.y - rect.top()) / rect.height().max(1.0);
-                self.pending_zoom_anchor = Some(PendingZoomAnchor {
-                    page_idx,
-                    norm_x,
-                    norm_y,
-                    cursor_in_view,
-                });
+            });
+
+            if let Some(sa) = reuse_sticky {
+                self.pending_zoom_anchor = Some(sa);
+            } else {
+                let mut best: Option<(usize, Rect, f32)> = None;
+                for &(pg, rect) in &self.last_page_rects {
+                    let dx = (anchor_screen.x - rect.right())
+                        .max(rect.left() - anchor_screen.x)
+                        .max(0.0);
+                    let dy = (anchor_screen.y - rect.bottom())
+                        .max(rect.top() - anchor_screen.y)
+                        .max(0.0);
+                    let dist_sq = dx * dx + dy * dy;
+                    if best.is_none_or(|(_, _, b)| dist_sq < b) {
+                        best = Some((pg, rect, dist_sq));
+                    }
+                }
+                if let Some((page_idx, rect, _)) = best {
+                    let norm_x = (anchor_screen.x - rect.left()) / rect.width().max(1.0);
+                    let norm_y = (anchor_screen.y - rect.top()) / rect.height().max(1.0);
+                    let anchor = PendingZoomAnchor {
+                        page_idx,
+                        norm_x,
+                        norm_y,
+                        cursor_in_view,
+                    };
+                    self.pending_zoom_anchor = Some(anchor);
+                    self.sticky_zoom_anchor = Some((anchor, self.last_zoom_activity_time));
+                }
             }
         }
 
@@ -1259,9 +1645,13 @@ impl DocTab {
                 }
             }
         }
-        if self.current_hit >= self.search_hits.len() {
-            self.current_hit = 0;
-        }
+        // P1-11: Position cursor on the first match at or after `current_page` (or 0 if earlier),
+        // keeping counter & list strictly synchronized with the new query.
+        self.current_hit = self
+            .search_hits
+            .iter()
+            .position(|h| h.page >= self.current_page)
+            .unwrap_or(0);
     }
 
     /// Incrementally insert search matches for a single newly-extracted page in O(page_hits + log H)
@@ -1423,42 +1813,339 @@ impl DocTab {
     }
 
     fn has_session_edits(&self) -> bool {
-        self.annotations.items != self.initial_annotations
+        self.annotations.items != self.committed.items
+            || self.annotations.bookmarks != self.committed.bookmarks
+            || self.annotations.dismissed_native_objs != self.committed.dismissed_native_objs
+            || matches!(
+                self.save_status,
+                DocSaveStatus::DraftOnly { .. }
+                    | DocSaveStatus::Conflict { .. }
+                    | DocSaveStatus::Error { .. }
+            )
     }
 
-    fn save_bookmarks_silently(&mut self) {
-        self.initial_bookmarks = self.annotations.bookmarks.clone();
-        if let Some(path) = self.meta.as_ref().and_then(|m| m.path.as_ref()) {
-            let _ = self.annotations.save_for_pdf(path);
+    fn apply_save_outcome(&mut self, outcome: SaveOutcome) -> SaveOutcome {
+        match &outcome {
+            SaveOutcome::Saved {
+                target,
+                mirror_warning,
+                ..
+            } => {
+                self.committed = CommittedSnapshot::from_store(&self.annotations);
+                self.annotations.dirty = false;
+                self.save_status = DocSaveStatus::Saved {
+                    target: target.clone(),
+                    mirror_warning: mirror_warning.clone(),
+                };
+                self.save_banner_dismissed = false;
+            }
+            SaveOutcome::DraftOnly {
+                draft_path,
+                primary_error,
+                ..
+            } => {
+                self.annotations.dirty = true;
+                self.save_status = DocSaveStatus::DraftOnly {
+                    draft_path: draft_path.clone(),
+                    primary_error: primary_error.clone(),
+                };
+                self.save_banner_dismissed = false;
+            }
+            SaveOutcome::Conflict {
+                reason,
+                draft_path,
+                ..
+            } => {
+                self.annotations.dirty = true;
+                self.save_status = DocSaveStatus::Conflict {
+                    reason: reason.clone(),
+                    draft_path: draft_path.clone(),
+                };
+                self.save_banner_dismissed = false;
+            }
+            SaveOutcome::Failed { reason } => {
+                self.annotations.dirty = true;
+                self.save_status = DocSaveStatus::Error {
+                    reason: reason.clone(),
+                };
+                self.save_banner_dismissed = false;
+            }
         }
-        self.annotations.dirty = self.has_session_edits();
+        outcome
     }
 
-    fn auto_save(&mut self, enabled: bool) {
-        self.annotations.dirty = self.has_session_edits();
+    /// Single session commit entry point for bookmarks (Q01):
+    /// routes through `persistence::commit_document_annotations` with `CommitIntent::BookmarksOnly`,
+    /// preserving any uncommitted note edits in the session draft without prematurely committing them!
+    fn save_bookmarks_silently(&mut self) -> SaveOutcome {
+        if let Some(path) = self.meta.as_ref().and_then(|m| m.path.clone()) {
+            let outcome = crate::persistence::commit_document_annotations(
+                &path,
+                &mut self.annotations,
+                &self.committed,
+                crate::persistence::CommitIntent::BookmarksOnly,
+                "bookmark",
+                None,
+            );
+            match &outcome {
+                SaveOutcome::Saved {
+                    target,
+                    mirror_warning,
+                    ..
+                } => {
+                    self.committed.bookmarks = self.annotations.bookmarks.clone();
+                    self.annotations.dirty = self.has_session_edits();
+                    if !self.annotations.dirty {
+                        self.save_status = DocSaveStatus::Saved {
+                            target: target.clone(),
+                            mirror_warning: mirror_warning.clone(),
+                        };
+                    }
+                }
+                SaveOutcome::DraftOnly {
+                    draft_path,
+                    primary_error,
+                    ..
+                } => {
+                    self.annotations.dirty = true;
+                    self.save_status = DocSaveStatus::DraftOnly {
+                        draft_path: draft_path.clone(),
+                        primary_error: primary_error.clone(),
+                    };
+                    self.save_banner_dismissed = false;
+                }
+                SaveOutcome::Conflict {
+                    reason,
+                    draft_path,
+                    ..
+                } => {
+                    self.annotations.dirty = true;
+                    self.save_status = DocSaveStatus::Conflict {
+                        reason: reason.clone(),
+                        draft_path: draft_path.clone(),
+                    };
+                    self.save_banner_dismissed = false;
+                }
+                SaveOutcome::Failed { reason } => {
+                    self.annotations.dirty = true;
+                    self.save_status = DocSaveStatus::Error {
+                        reason: reason.clone(),
+                    };
+                    self.save_banner_dismissed = false;
+                }
+            }
+            outcome
+        } else {
+            self.committed.bookmarks = self.annotations.bookmarks.clone();
+            self.annotations.dirty = self.has_session_edits();
+            SaveOutcome::Saved {
+                target: PathBuf::new(),
+                mirror_warning: None,
+                save_revision: self.annotations.save_revision,
+            }
+        }
+    }
+
+    fn auto_save(&mut self, enabled: bool) -> Option<SaveOutcome> {
+        let dirty_now = self.has_session_edits();
+        self.annotations.dirty = dirty_now;
         if enabled
-            && let Some(path) = self.meta.as_ref().and_then(|m| m.path.as_ref())
+            && dirty_now
+            && let Some(path) = self.meta.as_ref().and_then(|m| m.path.clone())
         {
-            let _ = self.annotations.save_for_pdf(path);
+            let outcome = crate::persistence::commit_document_annotations(
+                &path,
+                &mut self.annotations,
+                &self.committed,
+                crate::persistence::CommitIntent::FullSave,
+                "auto",
+                None,
+            );
+            return Some(self.apply_save_outcome(outcome));
         }
+        None
     }
 
-    fn force_save(&mut self) {
-        if let Some(path) = self.meta.as_ref().and_then(|m| m.path.as_ref()) {
-            let _ = self.annotations.save_for_pdf(path);
+    fn force_save(&mut self) -> SaveOutcome {
+        let Some(path) = self.meta.as_ref().and_then(|m| m.path.clone()) else {
+            let outcome = SaveOutcome::Failed {
+                reason: "当前文档尚未保存到本地磁盘，无法写入批注文件".into(),
+            };
+            return self.apply_save_outcome(outcome);
+        };
+        let outcome = crate::persistence::commit_document_annotations(
+            &path,
+            &mut self.annotations,
+            &self.committed,
+            crate::persistence::CommitIntent::FullSave,
+            "manual",
+            None,
+        );
+        let applied = self.apply_save_outcome(outcome);
+        if matches!(applied, SaveOutcome::Saved { .. })
+            && let Some(mut j) = self.staged_op_notice.take()
+        {
+            j.complete_and_cleanup();
         }
-        self.initial_annotations = self.annotations.items.clone();
-        self.initial_bookmarks = self.annotations.bookmarks.clone();
-        self.annotations.dirty = false;
+        applied
     }
 
     fn discard_session_edits(&mut self) {
-        let path = self.meta.as_ref().and_then(|m| m.path.clone());
-        let snapshot = self.initial_annotations.clone();
-        self.annotations.bookmarks = self.initial_bookmarks.clone();
-        self.annotations
-            .restore_items_and_persist(snapshot, path.as_deref());
-        self.annotations.dirty = false;
+        if let Some(path) = self.meta.as_ref().and_then(|m| m.path.as_ref()) {
+            // A03: Clear ONLY THIS session's recovery draft — NEVER delete another process's draft!
+            crate::persistence::clear_session_draft(
+                path,
+                self.annotations.content_fingerprint.as_deref(),
+                None,
+            );
+        }
+        // Roll back ONLY in-memory edits to the last committed snapshot — NEVER overwrite valid files on disk!
+        self.annotations.rollback_to_committed(&self.committed);
+        self.save_status = DocSaveStatus::Clean;
+    }
+
+    fn load_annotations_readonly(&mut self, path: &std::path::Path) {
+        let res = crate::persistence::inspect_document_annotations(path);
+        self.staged_op_notice = crate::persistence::find_incomplete_staged_op(path);
+        self.save_status = DocSaveStatus::Clean;
+        self.save_banner_dismissed = false;
+        match res {
+            InspectResult::CleanNew => {
+                self.annotations = AnnotationStore::empty_clean();
+                self.committed = CommittedSnapshot::from_store(&self.annotations);
+                self.inspect_notice = None;
+                self.missing_assets.clear();
+            }
+            InspectResult::Loaded {
+                store,
+                newer_draft,
+                missing_assets,
+            } => {
+                self.annotations = store;
+                self.committed = CommittedSnapshot::from_store(&self.annotations);
+                self.missing_assets = missing_assets;
+                self.inspect_notice = if newer_draft.is_some() {
+                    Some(InspectResult::Loaded {
+                        store: AnnotationStore::empty_clean(),
+                        newer_draft,
+                        missing_assets: self.missing_assets.clone(),
+                    })
+                } else {
+                    None
+                };
+            }
+            InspectResult::RecoverableFromMirror {
+                candidate,
+                newer_draft,
+            } => {
+                // Strictly read-only load: show candidate notes in memory & offer explicit link/copy banner;
+                // NEVER write sidecar silently on open!
+                self.annotations = candidate.store.clone();
+                self.annotations.recovered_from_fingerprint =
+                    candidate.item_count + candidate.bookmark_count;
+                self.committed = CommittedSnapshot::from_store(&self.annotations);
+                self.missing_assets = candidate.missing_assets.clone();
+                self.inspect_notice = Some(InspectResult::RecoverableFromMirror {
+                    candidate,
+                    newer_draft,
+                });
+            }
+            InspectResult::CorruptOrUnreadable {
+                sidecar_path,
+                reason,
+                detail,
+                recoverable_mirror,
+                newer_draft,
+                history_count,
+            } => {
+                // Strictly read-only protection: keep original corrupt/future file untouched!
+                let mut st = AnnotationStore::empty_clean();
+                st.read_only_corrupt = true;
+                self.annotations = st;
+                self.committed = CommittedSnapshot::from_store(&self.annotations);
+                self.missing_assets.clear();
+                self.inspect_notice = Some(InspectResult::CorruptOrUnreadable {
+                    sidecar_path,
+                    reason,
+                    detail,
+                    recoverable_mirror,
+                    newer_draft,
+                    history_count,
+                });
+            }
+            InspectResult::Diverged {
+                sidecar_store,
+                mirror_candidate,
+                missing_assets,
+                reason,
+            } => {
+                self.annotations = sidecar_store.clone();
+                self.committed = CommittedSnapshot::from_store(&self.annotations);
+                self.missing_assets = missing_assets.clone();
+                self.inspect_notice = Some(InspectResult::Diverged {
+                    sidecar_store,
+                    mirror_candidate,
+                    missing_assets,
+                    reason,
+                });
+            }
+            InspectResult::EditionMismatch {
+                sidecar_store,
+                mirror_candidate,
+                newer_draft,
+                missing_assets,
+                old_fingerprint,
+                new_fingerprint,
+            } => {
+                // A23: Check if this edition change is an unfinished paired PDF operation (`OriginalReplaced`)
+                // whose live PDF SHA-256 matches `journal.new_sha256` and carries pre-computed `remapped_annotations`!
+                let paired_recovery = self.staged_op_notice.as_ref().and_then(|j| {
+                    if j.stage != StagedOpStage::OriginalReplaced {
+                        return None;
+                    }
+                    let want_sha = j.new_sha256.as_deref()?;
+                    let live_bytes = std::fs::read(path).ok()?;
+                    if crate::persistence::sha256_hex(&live_bytes) != want_sha {
+                        return None;
+                    }
+                    j.remapped_annotations.clone()
+                });
+                if let Some(remapped_pf) = paired_recovery {
+                    let mut st = AnnotationStore::from_persisted_file(remapped_pf);
+                    st.baseline_token = sidecar_store.baseline_token.clone();
+                    st.document_id = sidecar_store.document_id.clone().or(st.document_id);
+                    st.save_revision = sidecar_store.save_revision;
+                    st.last_saved_at = sidecar_store.last_saved_at;
+                    st.content_fingerprint = Some(new_fingerprint);
+                    st.dirty = true;
+                    self.annotations = st;
+                    self.committed = CommittedSnapshot::from_store(&sidecar_store);
+                    self.missing_assets = missing_assets;
+                    self.inspect_notice = None;
+                } else {
+                    // Q05 & A21: Isolate old-edition annotations read-only while preserving the on-disk
+                    // `baseline_token` & `document_id` so an explicit user migration can commit cleanly!
+                    let mut st = AnnotationStore::empty_clean();
+                    st.read_only_corrupt = true;
+                    st.baseline_token = sidecar_store.baseline_token.clone();
+                    st.document_id = sidecar_store.document_id.clone();
+                    st.save_revision = sidecar_store.save_revision;
+                    st.last_saved_at = sidecar_store.last_saved_at;
+                    st.content_fingerprint = Some(new_fingerprint.clone());
+                    self.annotations = st;
+                    self.committed = CommittedSnapshot::from_store(&self.annotations);
+                    self.missing_assets = missing_assets.clone();
+                    self.inspect_notice = Some(InspectResult::EditionMismatch {
+                        sidecar_store,
+                        mirror_candidate,
+                        newer_draft,
+                        missing_assets,
+                        old_fingerprint,
+                        new_fingerprint,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -1488,6 +2175,9 @@ pub struct TocoReaderApp {
     global_search_open: bool,
     global_search_query: String,
     focus_global_search: bool,
+    global_search_cache: GlobalSearchCache,
+    global_search_needs_index_check: bool,
+    global_search_last_index_check: Option<std::time::Instant>,
     footer_menu_open: bool,
     footer_menu_trigger: Rect,
     fullscreen_mode: bool,
@@ -1497,14 +2187,18 @@ pub struct TocoReaderApp {
     immersive_engaged: bool,
     immersive_peek: bool,
     immersive_peek_until: f64,
-    /// Reading Mode native character-level text selection, click-to-inspect annotation popover & right margin state.
+    /// Reading Mode native character-level text selection, side-avoiding annotation popover,
+    /// instant note auto-focus, quiet bottom reading dock & right margin state.
     reading_selection: Option<reading_mode::ReadingSelection>,
     reading_drag_origin: Option<Pos2>,
-    reading_inspect_anno: Option<(u64, Pos2)>,
+    reading_inspect_anno: Option<(u64, Rect)>,
+    reading_focus_note_id: Option<u64>,
+    reading_dock_popover: Option<reading_mode::ReadingDockPopover>,
     reading_hovered_anno: Option<u64>,
     reading_footnote_preview: Option<(String, Pos2)>,
     reading_margin_editing_id: Option<u64>,
-    sel_bar_palette_open: bool,
+    /// Delayed hover preview card for left-sidebar library files: `(path, row_rect, hover_since)`.
+    library_hover_card: Option<(PathBuf, Rect, f64)>,
     note_wall_include_highlights: bool,
     focus_page_input: bool,
     split_resizing: bool,
@@ -1532,6 +2226,9 @@ pub struct TocoReaderApp {
     settings_section: SettingsSection,
     settings_pos: Option<Pos2>,
     properties_open: bool,
+    backup_modal_open: bool,
+    /// Pending read-only backup import preview awaiting explicit user confirmation (P0-05 §changes).
+    pending_backup_import: Option<crate::persistence::BackupImportPlan>,
     toolbar_dropdown: Option<ToolbarDropdown>,
     pending_close: Option<PendingClose>,
     allow_window_close: bool,
@@ -1591,6 +2288,8 @@ pub struct TocoReaderApp {
     note_wall_color: Option<AnnoColor>,
     note_wall_tag: Option<String>,
     note_wall_cache: NoteWallCache,
+    /// Persistent local library full-text search index (§8.2) for searching closed books.
+    library_search_index: crate::search_index::LibrarySearchIndex,
     /// Interactive editorial Excerpt Card export designer modal.
     card_export_modal: Option<card_studio::CardDraft>,
     /// Electronic signature studio modal & drawing pad state.
@@ -1702,6 +2401,9 @@ impl TocoReaderApp {
             global_search_open: false,
             global_search_query: String::new(),
             focus_global_search: false,
+            global_search_cache: GlobalSearchCache::default(),
+            global_search_needs_index_check: true,
+            global_search_last_index_check: None,
             footer_menu_open: false,
             footer_menu_trigger: Rect::NOTHING,
             fullscreen_mode: false,
@@ -1713,10 +2415,12 @@ impl TocoReaderApp {
             reading_selection: None,
             reading_drag_origin: None,
             reading_inspect_anno: None,
+            reading_focus_note_id: None,
+            reading_dock_popover: None,
             reading_hovered_anno: None,
             reading_footnote_preview: None,
             reading_margin_editing_id: None,
-            sel_bar_palette_open: false,
+            library_hover_card: None,
             note_wall_include_highlights: false,
             focus_page_input: false,
             split_resizing: false,
@@ -1748,6 +2452,8 @@ impl TocoReaderApp {
             settings_section: opts.initial_settings_section.unwrap_or(SettingsSection::Reading),
             settings_pos: None,
             properties_open: false,
+            backup_modal_open: false,
+            pending_backup_import: None,
             toolbar_dropdown: None,
             pending_close: None,
             allow_window_close: false,
@@ -1791,6 +2497,7 @@ impl TocoReaderApp {
                 dirty: true,
                 ..NoteWallCache::default()
             },
+            library_search_index: crate::search_index::LibrarySearchIndex::default(),
             card_export_modal: None,
             signature_modal_open: false,
             sig_pad_strokes: Vec::new(),
@@ -1814,7 +2521,12 @@ impl TocoReaderApp {
         };
 
         for path in opts.initial_files {
-            app.open_file_path(path);
+            let s = path.to_string_lossy();
+            if s.starts_with("tocoreader://") {
+                app.handle_deep_link(&s);
+            } else {
+                app.open_file_path(path);
+            }
         }
         if let Some(pg) = opts.initial_page
             && let Some(tab) = app.current_tab_mut()
@@ -1864,6 +2576,7 @@ impl TocoReaderApp {
             || self.footer_menu_open
             || self.settings_open
             || self.properties_open
+            || self.backup_modal_open
             || self.signature_modal_open
             || self.card_export_modal.is_some()
             || self.note_image_lightbox.is_some()
@@ -1928,19 +2641,50 @@ impl TocoReaderApp {
         candidates.into_iter().take(6).map(|(_, _, t)| t).collect()
     }
 
-    fn format_load_error(&self, raw: &str) -> String {
+    fn format_load_error(&self, raw: &str, path_hint: Option<&std::path::Path>) -> String {
         let t = self.tr();
         let is_en = self.lang() == ResolvedLang::EnUs;
+        let kind = path_hint.and_then(DocumentKind::from_path);
         if raw == "ENCRYPTED_MEMORY" {
             t.err_encrypted_needs_pw.to_owned()
         } else if let Some(rest) = raw.strip_prefix("IO_ERROR: ") {
             if is_en {
-                format!("Unable to read file: {rest}")
+                format!("Unable to read file (check drive connection or permissions): {rest}")
             } else {
-                format!("无法读取文件：{rest}")
+                format!("无法读取文件（请检查外接盘连接或访问权限）：{rest}")
             }
         } else if let Some(rest) = raw.strip_prefix("PARSE_ERROR: ") {
-            format!("{} ({rest})", t.err_pdf_corrupt_hint)
+            match kind {
+                Some(DocumentKind::Pdf) | None => format!("{} ({rest})", t.err_pdf_corrupt_hint),
+                Some(DocumentKind::Epub) => {
+                    if is_en {
+                        format!("Unable to open EPUB book ({rest})")
+                    } else {
+                        format!("无法解析该 EPUB 电子书（{rest}）")
+                    }
+                }
+                Some(DocumentKind::Cbz) => {
+                    if is_en {
+                        format!("Unable to open CBZ comic archive ({rest})")
+                    } else {
+                        format!("压缩包中没有可读图片或已损坏（{rest}）")
+                    }
+                }
+                Some(DocumentKind::Image) => {
+                    if is_en {
+                        format!("Unable to decode image ({rest})")
+                    } else {
+                        format!("无法解码该图片文件（{rest}）")
+                    }
+                }
+                Some(DocumentKind::Markdown | DocumentKind::PlainText) => {
+                    if is_en {
+                        format!("Unable to read text document ({rest})")
+                    } else {
+                        format!("无法读取该文本文档（{rest}）")
+                    }
+                }
+            }
         } else {
             raw.to_owned()
         }
@@ -2085,6 +2829,7 @@ impl TocoReaderApp {
             t.meta
                 .as_ref()
                 .and_then(|m| m.path.as_ref())
+                .or(t.pending_path.as_ref())
                 .is_some_and(|p| p == &path)
         }) {
             self.footer_menu_open = false;
@@ -2095,24 +2840,13 @@ impl TocoReaderApp {
         let display_name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "document.pdf".to_owned());
+            .unwrap_or_else(|| "document".to_owned());
         let doc_id = self.next_doc_id;
         self.next_doc_id += 1;
 
         let mut tab = DocTab::new(doc_id, display_name, &self.settings);
-        tab.annotations = AnnotationStore::load_for_pdf(&path);
-        if tab.annotations.recovered_from_fingerprint > 0 {
-            let n = tab.annotations.recovered_from_fingerprint;
-            tab.annotations.recovered_from_fingerprint = 0;
-            let msg = if self.lang() == ResolvedLang::EnUs {
-                format!("Automatically recovered {n} annotations for this document")
-            } else {
-                format!("已自动找回该文档的 {n} 条批注")
-            };
-            self.pending_toast = Some(msg);
-        }
-        tab.initial_annotations = tab.annotations.items.clone();
-        tab.initial_bookmarks = tab.annotations.bookmarks.clone();
+        tab.pending_path = Some(path.clone());
+        tab.load_annotations_readonly(&path);
         tab.file_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
 
         // Restore complete per-document context (zoom, fit, layout, crop, rotation, reading mode, paper tone, scroll)!
@@ -2128,8 +2862,15 @@ impl TocoReaderApp {
             tab.rotation_quarters = ds.rotation_quarters % 4;
             tab.reading_mode = ds.reading_mode;
             tab.paper_tone_override = ds.paper_tone;
-            if ds.page > 0 || ds.scroll_y > 1.0 {
-                tab.preserve_on_reload = Some((ds.page, Vec2::new(0.0, ds.scroll_y.max(0.0))));
+            if self.settings.remember_last_page {
+                if let Some(loc) = ds.locator {
+                    tab.request_navigation(loc, NavigationPriority::DocViewRestore, false);
+                } else if ds.page > 0 || ds.scroll_y > 1.0 {
+                    let mut loc = ContentLocator::from_page_y(ds.page, 0.0);
+                    loc.scroll_y = ds.scroll_y.max(0.0);
+                    tab.request_navigation(loc, NavigationPriority::DocViewRestore, false);
+                    tab.preserve_on_reload = Some((ds.page, Vec2::new(0.0, ds.scroll_y.max(0.0))));
+                }
             }
         }
 
@@ -2150,16 +2891,186 @@ impl TocoReaderApp {
             self.tabs.push(tab);
             self.switch_to_tab(self.tabs.len() - 1);
         }
-        self.settings.record_recent(path.clone());
-        if self.settings.restore_last_session {
-            self.settings.last_session = self.capture_saved_session();
-            self.settings.save();
-        }
+        // P1-02: Do NOT pollute Recent Files before the file actually loads cleanly!
+        // `record_recent` & `last_session` are recorded inside `EngineEvent::Loaded`.
         self.engine.send(EngineCommand::LoadFile {
             doc_id,
             path,
             password: saved_pw,
         });
+    }
+
+    /// Parse and safely resolve an opaque `tocoreader://open?doc=<token>&page=<1-based>[&uid=<record_uid>]` deep link.
+    /// Security & Identity (Q16 / Q24 / A27 / B12):
+    /// - Resolves strictly by `doc_bindings.json` binding, `document_id`, or unique `content_fingerprint`.
+    /// - Verifies source edition fingerprint before switching/opening so a replaced book at the old path is NEVER silently opened (A27)!
+    /// - Supports record-level `&uid=` targeting so multiple annotations/bookmarks on the same page resolve accurately (B12).
+    pub(super) fn handle_deep_link(&mut self, uri: &str) -> bool {
+        let Some((doc_token, page_1based, record_uid)) = parse_tocoreader_deep_link(uri) else {
+            return false;
+        };
+        let target_page = page_1based.saturating_sub(1);
+
+        let resolve_target_in_tab = |tab: &mut DocTab| {
+            if let Some(ref uid) = record_uid {
+                if let Some(a) = tab.annotations.items.iter().find(|a| a.record_uid == *uid) {
+                    let aid = a.id;
+                    let pg = a.page;
+                    let y = a.anchor_norm()[1];
+                    tab.selected_anno_id = Some(aid);
+                    tab.request_navigation(
+                        ContentLocator::from_page_y(pg, y),
+                        NavigationPriority::ExplicitUserJump,
+                        true,
+                    );
+                    return;
+                }
+                if let Some(b) = tab.annotations.bookmarks.iter().find(|b| b.record_uid == *uid) {
+                    let loc = b
+                        .locator
+                        .clone()
+                        .unwrap_or_else(|| ContentLocator::from_page_y(b.page, b.y_norm));
+                    tab.request_navigation(loc, NavigationPriority::ExplicitUserJump, true);
+                    return;
+                }
+            }
+            tab.request_navigation(
+                ContentLocator::from_page_y(target_page, 0.0),
+                NavigationPriority::ExplicitUserJump,
+                true,
+            );
+        };
+
+        // 0) Resolve via persistent lightweight binding registry first, verifying source edition (A27)!
+        let bound_verified = crate::persistence::resolve_doc_binding(&doc_token).and_then(|b| {
+            if !b.path.is_file() {
+                return None;
+            }
+            if let Some(ref expected_fp) = b.content_fingerprint {
+                let live_fp = crate::annotations::compute_pdf_fingerprint(&b.path);
+                if live_fp.as_deref() != Some(expected_fp.as_str()) {
+                    return None;
+                }
+            }
+            Some((crate::persistence::canonical_path_key(&b.path), b.path))
+        });
+
+        // 1) Check already open tabs by exact document_id, verified bound path, or unique fingerprint
+        let mut open_matches: Vec<usize> = Vec::new();
+        for ti in 0..self.tabs.len() {
+            let tab = &self.tabs[ti];
+            if tab.is_blank || tab.is_note_wall || tab.is_recent {
+                continue;
+            }
+            let tab_path = tab
+                .meta
+                .as_ref()
+                .and_then(|m| m.path.as_ref())
+                .or(tab.pending_path.as_ref());
+            let tab_path_key = tab_path.map(|p| crate::persistence::canonical_path_key(p));
+            let exact_id = tab.annotations.document_id.as_deref() == Some(doc_token.as_str())
+                && !matches!(tab.inspect_notice, Some(InspectResult::EditionMismatch { .. }));
+            let exact_bound = bound_verified
+                .as_ref()
+                .is_some_and(|(bk, _)| tab_path_key.as_deref() == Some(bk.as_str()));
+            let exact_fp = tab.annotations.content_fingerprint.as_deref() == Some(doc_token.as_str());
+            if exact_id || exact_bound {
+                self.switch_to_tab(ti);
+                resolve_target_in_tab(&mut self.tabs[ti]);
+                return true;
+            }
+            if exact_fp {
+                open_matches.push(ti);
+            }
+        }
+        if open_matches.len() == 1 {
+            let ti = open_matches[0];
+            self.switch_to_tab(ti);
+            resolve_target_in_tab(&mut self.tabs[ti]);
+            return true;
+        }
+
+        // 2) If bound to an existing verified disk file not currently open, open it directly!
+        if let Some((_, bound_path)) = bound_verified {
+            self.open_file_path(bound_path);
+            if let Some(tab) = self.current_tab_mut() {
+                resolve_target_in_tab(tab);
+            }
+            return true;
+        }
+
+        // 3) Resolve against known library / recent files on disk by exact document_id or unique fingerprint
+        let mut fp_disk_matches: Vec<PathBuf> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        for p in self.settings.all_known_file_paths() {
+            if !p.is_file() || !seen_keys.insert(crate::persistence::canonical_path_key(&p)) {
+                continue;
+            }
+            if let InspectResult::Loaded { store, .. } =
+                crate::persistence::inspect_document_annotations(&p)
+                && store.document_id.as_deref() == Some(doc_token.as_str())
+            {
+                self.open_file_path(p);
+                if let Some(tab) = self.current_tab_mut() {
+                    resolve_target_in_tab(tab);
+                }
+                return true;
+            }
+            if let Some(fp) = crate::annotations::compute_pdf_fingerprint(&p)
+                && fp == doc_token
+            {
+                fp_disk_matches.push(p);
+            }
+        }
+        if fp_disk_matches.len() == 1 {
+            self.open_file_path(fp_disk_matches.remove(0));
+            if let Some(tab) = self.current_tab_mut() {
+                resolve_target_in_tab(tab);
+            }
+            return true;
+        }
+
+        false
+    }
+
+    /// Open `path` directly inside the right Split Pane WITHOUT hijacking or switching `self.active_tab`!
+    /// If `path` is already open in a tab, binds the right pane to that existing tab; otherwise loads
+    /// it in a background tab and points the right pane at it so the reader's left book stays intact.
+    pub(super) fn open_file_in_split(&mut self, path: PathBuf) {
+        let target_idx = if let Some(existing) = self.tabs.iter().position(|t| {
+            t.meta
+                .as_ref()
+                .and_then(|m| m.path.as_ref())
+                .or(t.pending_path.as_ref())
+                .is_some_and(|p| p == &path)
+        }) {
+            existing
+        } else {
+            let display_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "document".to_owned());
+            let doc_id = self.next_doc_id;
+            self.next_doc_id += 1;
+            let mut tab = DocTab::new(doc_id, display_name, &self.settings);
+            tab.pending_path = Some(path.clone());
+            tab.load_annotations_readonly(&path);
+            tab.file_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            let saved_pw = self.settings.saved_password_for(&path);
+            if let Some(ref pw) = saved_pw {
+                tab.password = Some(pw.clone());
+                tab.used_saved_password = true;
+            }
+            self.tabs.push(tab);
+            self.engine.send(EngineCommand::LoadFile {
+                doc_id,
+                path,
+                password: saved_pw,
+            });
+            self.tabs.len() - 1
+        };
+        let pg = self.tabs[target_idx].current_page;
+        self.split_pane = Some(SplitPaneState::new(target_idx, pg, Some(pg)));
     }
 
     fn reopen_closed_tab(&mut self, ctx: &egui::Context) {
@@ -2199,8 +3110,11 @@ impl TocoReaderApp {
     }
 
     fn restore_saved_session(&mut self, sess: &SavedSession) {
+        let mut old_to_new: Vec<Option<usize>> = Vec::with_capacity(sess.tabs.len());
+        let mut missing_split = false;
         for st in &sess.tabs {
             if !st.path.exists() {
+                old_to_new.push(None);
                 continue;
             }
             let display_name = st
@@ -2212,9 +3126,7 @@ impl TocoReaderApp {
             self.next_doc_id += 1;
 
             let mut tab = DocTab::new(doc_id, display_name, &self.settings);
-            tab.annotations = AnnotationStore::load_for_pdf(&st.path);
-            tab.initial_annotations = tab.annotations.items.clone();
-            tab.initial_bookmarks = tab.annotations.bookmarks.clone();
+            tab.load_annotations_readonly(&st.path);
             tab.file_mtime = std::fs::metadata(&st.path).and_then(|m| m.modified()).ok();
             tab.fit_mode = match st.fit_mode {
                 SavedFitMode::FitWidth => FitMode::FitWidth,
@@ -2226,13 +3138,24 @@ impl TocoReaderApp {
             tab.crop_margins = st.crop_margins;
             tab.rotation_quarters = st.rotation_quarters % 4;
             tab.reading_mode = st.reading_mode;
-            tab.preserve_on_reload = Some((st.page, Vec2::new(0.0, st.scroll_y.max(0.0))));
+            if self.settings.remember_last_page {
+                if let Some(ref loc) = st.locator {
+                    tab.request_navigation(loc.clone(), NavigationPriority::SessionRestore, false);
+                } else if st.page > 0 || st.scroll_y > 1.0 {
+                    let mut loc = ContentLocator::from_page_y(st.page, 0.0);
+                    loc.scroll_y = st.scroll_y.max(0.0);
+                    tab.request_navigation(loc, NavigationPriority::SessionRestore, false);
+                    tab.preserve_on_reload = Some((st.page, Vec2::new(0.0, st.scroll_y.max(0.0))));
+                }
+            }
             let saved_pw = self.settings.saved_password_for(&st.path);
             if let Some(ref pw) = saved_pw {
                 tab.password = Some(pw.clone());
                 tab.used_saved_password = true;
             }
+            let new_idx = self.tabs.len();
             self.tabs.push(tab);
+            old_to_new.push(Some(new_idx));
             self.engine.send(EngineCommand::LoadFile {
                 doc_id,
                 path: st.path.clone(),
@@ -2240,12 +3163,30 @@ impl TocoReaderApp {
             });
         }
         if !self.tabs.is_empty() {
-            self.active_tab = sess.active_tab.min(self.tabs.len() - 1);
-            if let Some(sp) = sess.split_tab
-                && sp < self.tabs.len()
-            {
-                let pg = sess.tabs.get(sp).map_or(0, |t| t.page);
-                self.split_pane = Some(SplitPaneState::new(sp, pg, Some(pg)));
+            // Map old active_tab index accurately even when earlier files were missing!
+            self.active_tab = old_to_new
+                .get(sess.active_tab)
+                .and_then(|&o| o)
+                .unwrap_or(0)
+                .min(self.tabs.len() - 1);
+            if let Some(old_sp) = sess.split_tab {
+                if let Some(new_sp) = old_to_new.get(old_sp).and_then(|&o| o) {
+                    let pg = if self.settings.remember_last_page {
+                        sess.tabs.get(old_sp).map_or(0, |t| t.page)
+                    } else {
+                        0
+                    };
+                    self.split_pane = Some(SplitPaneState::new(new_sp, pg, Some(pg)));
+                } else {
+                    missing_split = true;
+                }
+            }
+            if missing_split {
+                self.pending_toast = Some(if self.lang() == ResolvedLang::EnUs {
+                    "Split comparison file was missing; closed split pane".into()
+                } else {
+                    "右侧分屏对照文档已移动或缺失，已自动收起副窗".into()
+                });
             }
         }
     }
@@ -2274,6 +3215,11 @@ impl TocoReaderApp {
                     crop_margins: tab.crop_margins,
                     rotation_quarters: tab.rotation_quarters,
                     reading_mode: tab.reading_mode,
+                    locator: if self.settings.remember_last_page {
+                        tab.current_locator.clone()
+                    } else {
+                        None
+                    },
                 });
                 orig_to_saved.push(Some(idx));
             } else {
@@ -2381,6 +3327,23 @@ impl TocoReaderApp {
         let dismissed = tab.annotations.dismissed_native_objs.clone();
         let password = tab.password.clone();
 
+        // Record a pre-embed local history restore point and staged operation journal (A22: abort if journal fails!)
+        let fp = crate::annotations::compute_pdf_fingerprint(&src_path);
+        let pre_payload = tab.annotations.to_persisted_file(fp);
+        let _ = crate::persistence::record_history_snapshot(&src_path, &pre_payload, "pre_embed");
+        let mut journal = StagedOpJournal::new(StagedOpKind::EmbedAnnotations, src_path.clone());
+        if let Err(e) = journal.persist() {
+            self.show_toast(
+                ctx,
+                if is_en {
+                    format!("Cannot write recovery journal — aborted PDF update: {e}")
+                } else {
+                    format!("无法写入操作恢复日志，已中止修改原 PDF：{e}")
+                },
+            );
+            return;
+        }
+
         // Detach worker so the background I/O thread releases the Windows mmap handle without stalling UI
         let stop_handle: Option<DocWorkerStopHandle> = self.engine.take_doc_worker(doc_id);
         let status = if is_en {
@@ -2403,10 +3366,21 @@ impl TocoReaderApp {
                     &dismissed,
                     password.as_deref(),
                 );
+                if let Ok((_, ref receipt)) = res {
+                    journal.backup_pdf = Some(receipt.backup_path.clone());
+                    journal.orig_sha256 = Some(receipt.orig_sha256.clone());
+                    journal.new_sha256 = Some(receipt.new_sha256.clone());
+                    journal.stage = StagedOpStage::OriginalReplaced;
+                    let _ = journal.persist();
+                } else if let Err(ref e) = res {
+                    journal.error_detail = Some(e.clone());
+                    journal.complete_and_cleanup();
+                }
                 let _ = tx.send(BgFileOpResult::EmbedDone {
                     doc_id,
                     src_path,
                     password,
+                    journal,
                     res,
                 });
                 repaint.request_repaint();
@@ -2544,6 +3518,27 @@ impl TocoReaderApp {
         };
         let password = tab.password.clone();
         let plan_len = plan.len();
+        // Record pre-organize restore point & pre-computed remapped journal BEFORE modifying original PDF (A22 / A23)!
+        let fp = crate::annotations::compute_pdf_fingerprint(&src_path);
+        let pre_payload = tab.annotations.to_persisted_file(fp.clone());
+        let _ = crate::persistence::record_history_snapshot(&src_path, &pre_payload, "pre_organize");
+        let mut remapped_preview = tab.annotations.clone();
+        remapped_preview.remap_pages(&old_to_new);
+        let mut journal = StagedOpJournal::new(StagedOpKind::OrganizePages, src_path.clone());
+        journal.old_to_new = Some(old_to_new.clone());
+        journal.remapped_annotations = Some(remapped_preview.to_persisted_file(fp));
+        if let Err(e) = journal.persist() {
+            self.show_toast(
+                ctx,
+                if is_en {
+                    format!("Cannot write recovery journal — aborted PDF page organize: {e}")
+                } else {
+                    format!("无法写入操作恢复日志，已中止调整原 PDF 页面：{e}")
+                },
+            );
+            return;
+        }
+
         let stop_handle = self.engine.take_doc_worker(doc_id);
         let status = if is_en {
             "Updating PDF pages…".to_owned()
@@ -2573,8 +3568,21 @@ impl TocoReaderApp {
                         sources.push((eb.as_slice(), epw.as_deref()));
                     }
                     let out_bytes = build_organized_pdf(&sources, &plan)?;
-                    write_pdf_bytes_atomic(&src_path, &out_bytes)
+                    let receipt = crate::persistence::replace_original_pdf_safely(
+                        &src_path,
+                        &out_bytes,
+                        "organize",
+                    )?;
+                    journal.backup_pdf = Some(receipt.backup_path);
+                    journal.orig_sha256 = Some(receipt.orig_sha256);
+                    journal.new_sha256 = Some(receipt.new_sha256);
+                    journal.stage = StagedOpStage::OriginalReplaced;
+                    let _ = journal.persist();
+                    Ok(())
                 })();
+                if res.is_err() {
+                    journal.complete_and_cleanup();
+                }
                 let _ = tx.send(BgFileOpResult::OrganizeInPlaceDone {
                     doc_id,
                     src_path,
@@ -2582,6 +3590,7 @@ impl TocoReaderApp {
                     plan_len,
                     old_to_new,
                     ok_toast,
+                    journal,
                     res,
                 });
                 repaint.request_repaint();
@@ -2966,11 +3975,13 @@ impl TocoReaderApp {
                     doc_id,
                     src_path,
                     password,
+                    mut journal,
                     res,
                 } => {
                     self.busy_docs.remove(&doc_id);
                     match res {
-                        Ok(assigned_objs) => {
+                        Ok((assigned_objs, _receipt)) => {
+                            let mut sidecar_ok = true;
                             if let Some(tab) = self.tabs.iter_mut().find(|t| t.doc_id == doc_id) {
                                 // Backfill newly assigned PDF indirect object IDs BEFORE saving sidecar & reloading
                                 // so `merge_native_annotations` recognizes every embedded item (zero duplicates!).
@@ -2979,9 +3990,21 @@ impl TocoReaderApp {
                                     std::fs::metadata(&src_path).and_then(|m| m.modified()).ok();
                                 tab.preserve_on_reload =
                                     Some((tab.current_page, tab.last_scroll_offset));
-                                let _ = tab.annotations.save_for_pdf(&src_path);
-                                tab.initial_annotations = tab.annotations.items.clone();
-                                tab.initial_bookmarks = tab.annotations.bookmarks.clone();
+                                let save_out = tab
+                                    .annotations
+                                    .save_for_pdf_verified(&src_path, "post_embed");
+                                let applied = tab.apply_save_outcome(save_out);
+                                sidecar_ok = matches!(applied, SaveOutcome::Saved { .. });
+                                if !sidecar_ok {
+                                    journal.error_detail = Some(
+                                        "PDF updated, but annotation sidecar failed to sync".into(),
+                                    );
+                                    let _ = journal.persist();
+                                    tab.staged_op_notice = Some(journal.clone());
+                                } else {
+                                    journal.complete_and_cleanup();
+                                    tab.staged_op_notice = None;
+                                }
                                 tab.invalidate_page_textures();
                                 tab.thumb_textures.clear();
                                 tab.requested_thumbs.clear();
@@ -2989,6 +4012,8 @@ impl TocoReaderApp {
                                 tab.page_image_rects.clear();
                                 tab.raw_base_pixels.clear();
                                 tab.raw_thumb_pixels.clear();
+                            } else {
+                                journal.complete_and_cleanup();
                             }
                             if let Some(sp) = &mut self.split_pane
                                 && self.tabs.get(sp.tab_idx).is_some_and(|t| t.doc_id == doc_id)
@@ -3003,7 +4028,18 @@ impl TocoReaderApp {
                                 path: src_path,
                                 password,
                             });
-                            self.show_toast(ctx, t.toast_embed_pdf_ok);
+                            if sidecar_ok {
+                                self.show_toast(ctx, t.toast_embed_pdf_ok);
+                            } else {
+                                self.show_toast(
+                                    ctx,
+                                    if is_en {
+                                        "PDF updated, but annotation sidecar failed to sync — retry in status bar"
+                                    } else {
+                                        "PDF 已更新，但批注关联尚未完成，请在顶部提示条重试"
+                                    },
+                                );
+                            }
                         }
                         Err(e) => {
                             self.engine.send(EngineCommand::LoadFile {
@@ -3033,16 +4069,33 @@ impl TocoReaderApp {
                     plan_len,
                     old_to_new,
                     ok_toast,
+                    mut journal,
                     res,
                 } => {
                     self.busy_docs.remove(&doc_id);
                     match res {
                         Ok(()) => {
+                            let mut sidecar_ok = true;
                             if let Some(tab) = self.tabs.iter_mut().find(|t| t.doc_id == doc_id) {
+                                // A23: Refresh `content_fingerprint` to the newly written PDF before committing remapped sidecar!
+                                tab.annotations.content_fingerprint =
+                                    crate::annotations::compute_pdf_fingerprint(&src_path);
                                 tab.annotations.remap_pages(&old_to_new);
-                                let _ = tab.annotations.save_for_pdf(&src_path);
-                                tab.initial_annotations = tab.annotations.items.clone();
-                                tab.initial_bookmarks = tab.annotations.bookmarks.clone();
+                                let save_out = tab
+                                    .annotations
+                                    .save_for_pdf_verified(&src_path, "post_organize");
+                                let applied = tab.apply_save_outcome(save_out);
+                                sidecar_ok = matches!(applied, SaveOutcome::Saved { .. });
+                                if !sidecar_ok {
+                                    journal.error_detail = Some(
+                                        "PDF pages updated, but sidecar remap failed to sync".into(),
+                                    );
+                                    let _ = journal.persist();
+                                    tab.staged_op_notice = Some(journal.clone());
+                                } else {
+                                    journal.complete_and_cleanup();
+                                    tab.staged_op_notice = None;
+                                }
                                 tab.file_mtime =
                                     std::fs::metadata(&src_path).and_then(|m| m.modified()).ok();
                                 let next_pg = tab.current_page.min(plan_len.saturating_sub(1));
@@ -3063,6 +4116,7 @@ impl TocoReaderApp {
                                 tab.all_text_requested = false;
                                 tab.flow_doc = None;
                                 tab.reading_layout_cache = None;
+                                tab.single_col_heights = None;
                                 tab.pdf_reflow_pages.clear();
                                 tab.pdf_reflow_requested.clear();
                                 tab.pdf_flow_dirty = tab.reading_mode;
@@ -3074,6 +4128,8 @@ impl TocoReaderApp {
                                 tab.nav_back.clear();
                                 tab.nav_forward.clear();
                                 tab.selection = None;
+                            } else {
+                                journal.complete_and_cleanup();
                             }
                             if let Some(sp) = &mut self.split_pane
                                 && self.tabs.get(sp.tab_idx).is_some_and(|t| t.doc_id == doc_id)
@@ -3091,7 +4147,18 @@ impl TocoReaderApp {
                                 path: src_path,
                                 password,
                             });
-                            self.show_toast(ctx, ok_toast);
+                            if sidecar_ok {
+                                self.show_toast(ctx, ok_toast);
+                            } else {
+                                self.show_toast(
+                                    ctx,
+                                    if is_en {
+                                        "PDF updated, but sidecar remap failed — retry in status bar"
+                                    } else {
+                                        "PDF 页面已更新，但批注关联尚未完成，请在顶部提示条重试"
+                                    },
+                                );
+                            }
                         }
                         Err(e) => {
                             self.engine.send(EngineCommand::LoadFile {
@@ -3138,7 +4205,20 @@ impl TocoReaderApp {
         }
         if received_ipc {
             for p in incoming {
-                if p.exists() {
+                let s = p.to_string_lossy();
+                if s.starts_with("tocoreader://") {
+                    if !self.handle_deep_link(&s) {
+                        let is_en = self.lang() == ResolvedLang::EnUs;
+                        self.show_toast(
+                            ctx,
+                            if is_en {
+                                "Linked document not found in your library — open or relink it first"
+                            } else {
+                                "未在本机书库中找到该链接对应的文档，请先打开原书"
+                            },
+                        );
+                    }
+                } else if p.exists() {
                     self.open_file_path(p);
                 }
             }
@@ -3180,6 +4260,7 @@ impl TocoReaderApp {
                 tab.all_text_requested = false;
                 tab.flow_doc = None;
                 tab.reading_layout_cache = None;
+                tab.single_col_heights = None;
                 tab.pdf_reflow_pages.clear();
                 tab.pdf_reflow_requested.clear();
                 tab.pdf_flow_dirty = tab.reading_mode;
@@ -3189,7 +4270,7 @@ impl TocoReaderApp {
                 // whenever the user has no unsaved edits in this session.
                 if !tab.has_session_edits() {
                     tab.annotations.items.retain(|a| a.native_obj.is_none());
-                    tab.initial_annotations.retain(|a| a.native_obj.is_none());
+                    tab.committed.items.retain(|a| a.native_obj.is_none());
                     tab.annotations.revision = tab.annotations.revision.wrapping_add(1);
                 }
                 reload_list.push((idx, tab.doc_id, path, tab.password.clone()));
@@ -3259,8 +4340,7 @@ impl TocoReaderApp {
             },
         );
         tab1.annotations.dirty = false;
-        tab1.initial_annotations = tab1.annotations.items.clone();
-        tab1.initial_bookmarks = tab1.annotations.bookmarks.clone();
+        tab1.committed = CommittedSnapshot::from_store(&tab1.annotations);
         self.tabs.push(tab1);
         self.engine.send(EngineCommand::LoadBytes {
             doc_id: id1,
@@ -3281,31 +4361,151 @@ impl TocoReaderApp {
         self.active_tab = 0;
     }
 
+    /// Unified explicit save handler for ALL 3 entry points (`Ctrl+S`, toolbar button, `DocMore` menu).
+    /// NEVER reports false success — shows truthful target path, mirror warning, draft notice, or error!
+    pub(super) fn save_tab_explicit(&mut self, ctx: &egui::Context, idx: usize) -> bool {
+        if idx >= self.tabs.len() {
+            return false;
+        }
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let outcome = self.tabs[idx].force_save();
+        match outcome {
+            SaveOutcome::Saved {
+                mirror_warning: None,
+                ..
+            } => {
+                let msg = self.tr().saved_annotations_toast;
+                self.show_toast(ctx, msg);
+                true
+            }
+            SaveOutcome::Saved {
+                mirror_warning: Some(_),
+                ..
+            } => {
+                self.show_toast(
+                    ctx,
+                    if is_en {
+                        "Annotations saved · Local backup failed to update"
+                    } else {
+                        "批注已保存 · 本机备份未更新"
+                    },
+                );
+                true
+            }
+            SaveOutcome::DraftOnly { .. } => {
+                self.show_toast(
+                    ctx,
+                    if is_en {
+                        "Folder is read-only — saved to local draft only (click banner to save copy)"
+                    } else {
+                        "无法写入当前文件夹，已暂存为本机草稿（可在顶部提示条另存副本）"
+                    },
+                );
+                false
+            }
+            SaveOutcome::Conflict { .. } => {
+                self.show_toast(
+                    ctx,
+                    if is_en {
+                        "Sidecar changed externally — your edits were preserved in local draft"
+                    } else {
+                        "随书批注已被其他窗口或外部程序更新，当前修改已保全至本机草稿"
+                    },
+                );
+                false
+            }
+            SaveOutcome::Failed { reason } => {
+                self.show_toast(
+                    ctx,
+                    if is_en {
+                        format!("Save failed: {reason}")
+                    } else {
+                        format!("保存失败：{reason}")
+                    },
+                );
+                false
+            }
+        }
+    }
+
+    /// Unified close coordinator for single tab, close-other-tabs, and window close (P0-01 + P0-05).
+    /// - Uses stable `doc_id`s so tab reordering during save never closes the wrong tab.
+    /// - Clean tabs close immediately WITHOUT writing or deleting any sidecar on disk!
+    /// - Dirty tabs enter `PendingClose::Tabs` and NEVER close silently on save failure.
+    fn request_close_scope(
+        &mut self,
+        ctx: Option<&egui::Context>,
+        target_doc_ids: Vec<u64>,
+        close_window_after: bool,
+    ) {
+        let mut clean_ids = Vec::new();
+        let mut dirty_ids = Vec::new();
+        for doc_id in target_doc_ids {
+            if let Some(tab) = self.tabs.iter().find(|t| t.doc_id == doc_id) {
+                if tab.has_session_edits() {
+                    dirty_ids.push(doc_id);
+                } else {
+                    clean_ids.push(doc_id);
+                }
+            }
+        }
+        // Only finalize clean tabs immediately when NOT closing the whole window (so Cancel on window close preserves layout!)
+        if !close_window_after {
+            for doc_id in clean_ids {
+                self.finalize_close_doc_id(doc_id);
+            }
+        }
+        if !dirty_ids.is_empty() {
+            if let Some(first_dirty) = dirty_ids.first().copied()
+                && let Some(pos) = self.tabs.iter().position(|t| t.doc_id == first_dirty)
+            {
+                self.active_tab = pos;
+            }
+            self.pending_close = Some(PendingClose::Tabs {
+                doc_ids: dirty_ids,
+                close_window_after,
+                save_errors: Vec::new(),
+            });
+        } else if close_window_after {
+            self.allow_window_close = true;
+            if let Some(c) = ctx {
+                c.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+    }
+
     fn request_close_tab(&mut self, index: usize) {
-        if index >= self.tabs.len() {
+        let Some(doc_id) = self.tabs.get(index).map(|t| t.doc_id) else {
             return;
-        }
-        if self.tabs[index].has_session_edits() {
-            self.active_tab = index;
-            self.pending_close = Some(PendingClose::Tab(index));
-        } else {
-            self.close_tab_now(index, true);
-        }
+        };
+        self.request_close_scope(None, vec![doc_id], false);
     }
 
     fn request_close_window(&mut self, ctx: &egui::Context) {
-        if self.tabs.iter().any(|t| t.has_session_edits()) {
-            self.pending_close = Some(PendingClose::Window);
-        } else {
-            self.allow_window_close = true;
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-        }
+        let ids: Vec<u64> = self.tabs.iter().map(|t| t.doc_id).collect();
+        self.request_close_scope(Some(ctx), ids, true);
     }
 
-    fn close_tab_now(&mut self, index: usize, save: bool) {
-        if index >= self.tabs.len() {
+    fn close_other_tabs(&mut self, keep_index: usize) {
+        if keep_index >= self.tabs.len() {
             return;
         }
+        let keep_id = self.tabs[keep_index].doc_id;
+        let ids: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| t.doc_id != keep_id)
+            .map(|t| t.doc_id)
+            .collect();
+        self.request_close_scope(None, ids, false);
+    }
+
+    /// Finalize closing a single tab by stable `doc_id` AFTER save/discard has already succeeded.
+    /// Strictly NEVER writes or deletes any sidecar file!
+    pub(super) fn finalize_close_doc_id(&mut self, doc_id: u64) {
+        let Some(index) = self.tabs.iter().position(|t| t.doc_id == doc_id) else {
+            return;
+        };
         if let Some(path) = self.tabs[index]
             .meta
             .as_ref()
@@ -3318,12 +4518,6 @@ impl TocoReaderApp {
                 self.closed_tabs_history.remove(0);
             }
         }
-        if save {
-            self.tabs[index].force_save();
-        } else {
-            self.tabs[index].discard_session_edits();
-        }
-        let doc_id = self.tabs[index].doc_id;
         if let Some(&(rx, rw)) = self.last_tab_rel_rects.get(&doc_id) {
             let ghost_title = self.tabs[index].display_name().to_owned();
             self.closing_tab_ghost = Some((rx, rw, ghost_title, -1.0));
@@ -3351,16 +4545,119 @@ impl TocoReaderApp {
         self.autoscroll_anchor = None;
     }
 
-    fn close_other_tabs(&mut self, keep_index: usize) {
-        if keep_index >= self.tabs.len() {
+    fn close_tab_now(&mut self, index: usize, save: bool) {
+        let Some(doc_id) = self.tabs.get(index).map(|t| t.doc_id) else {
             return;
+        };
+        if save {
+            if self.tabs[index].has_session_edits() {
+                let outcome = self.tabs[index].force_save();
+                if !matches!(outcome, SaveOutcome::Saved { .. }) {
+                    // Never close a tab whose save failed!
+                    let name = self.tabs[index].display_name().to_owned();
+                    let err = match outcome {
+                        SaveOutcome::DraftOnly { primary_error, .. } => primary_error,
+                        SaveOutcome::Conflict { reason, .. } => reason,
+                        SaveOutcome::Failed { reason } => reason,
+                        SaveOutcome::Saved { .. } => String::new(),
+                    };
+                    self.pending_close = Some(PendingClose::Tabs {
+                        doc_ids: vec![doc_id],
+                        close_window_after: false,
+                        save_errors: vec![(doc_id, name, err)],
+                    });
+                    return;
+                }
+            }
+        } else {
+            self.tabs[index].discard_session_edits();
         }
-        for i in (0..self.tabs.len()).rev() {
-            if i != keep_index {
-                self.close_tab_now(i, true);
+        self.finalize_close_doc_id(doc_id);
+    }
+
+    /// Resolve a `PendingClose` when user chooses "Save": saves each dirty tab independently.
+    /// Any tab that succeeds is committed and closed (or cleared from the prompt); any tab that fails
+    /// stays open with its exact error message so the user can retry, export backup, or continue editing.
+    pub(super) fn resolve_pending_close_save(
+        &mut self,
+        ctx: &egui::Context,
+        doc_ids: Vec<u64>,
+        close_window_after: bool,
+    ) {
+        let mut failed_ids = Vec::new();
+        let mut save_errors = Vec::new();
+        for doc_id in doc_ids {
+            let Some(pos) = self.tabs.iter().position(|t| t.doc_id == doc_id) else {
+                continue;
+            };
+            if !self.tabs[pos].has_session_edits() {
+                if !close_window_after {
+                    self.finalize_close_doc_id(doc_id);
+                }
+                continue;
+            }
+            let name = self.tabs[pos].display_name().to_owned();
+            let outcome = self.tabs[pos].force_save();
+            match outcome {
+                SaveOutcome::Saved { .. } => {
+                    if !close_window_after {
+                        self.finalize_close_doc_id(doc_id);
+                    }
+                }
+                SaveOutcome::DraftOnly { primary_error, .. } => {
+                    failed_ids.push(doc_id);
+                    save_errors.push((doc_id, name, format!("仅存本机草稿：{primary_error}")));
+                }
+                SaveOutcome::Conflict { reason, .. } => {
+                    failed_ids.push(doc_id);
+                    save_errors.push((doc_id, name, reason));
+                }
+                SaveOutcome::Failed { reason } => {
+                    failed_ids.push(doc_id);
+                    save_errors.push((doc_id, name, reason));
+                }
             }
         }
-        self.active_tab = 0;
+        if failed_ids.is_empty() {
+            self.pending_close = None;
+            if close_window_after {
+                self.allow_window_close = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        } else {
+            if let Some(&first) = failed_ids.first()
+                && let Some(pos) = self.tabs.iter().position(|t| t.doc_id == first)
+            {
+                self.active_tab = pos;
+            }
+            self.pending_close = Some(PendingClose::Tabs {
+                doc_ids: failed_ids,
+                close_window_after,
+                save_errors,
+            });
+        }
+    }
+
+    /// Resolve a `PendingClose` when user explicitly chooses "Discard unsaved edits".
+    pub(super) fn resolve_pending_close_discard(
+        &mut self,
+        ctx: &egui::Context,
+        doc_ids: Vec<u64>,
+        close_window_after: bool,
+    ) {
+        self.pending_close = None;
+        for doc_id in doc_ids {
+            if let Some(pos) = self.tabs.iter().position(|t| t.doc_id == doc_id) {
+                self.tabs[pos].discard_session_edits();
+            }
+            if !close_window_after {
+                self.finalize_close_doc_id(doc_id);
+            }
+        }
+        if close_window_after {
+            self.allow_window_close = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
     }
 
     fn print_current_doc(&mut self, ctx: &egui::Context) {
@@ -3402,34 +4699,233 @@ impl TocoReaderApp {
         }
     }
 
-    fn export_current_annotations_md(&mut self, ctx: &egui::Context) {
+    /// Atomic Markdown + self-contained image assets deliverable writer (Q17 / Q28 / F07):
+    /// - Supports bookmarks-only documents (rejects ONLY when both annotations AND bookmarks are empty).
+    /// - When images are referenced, writes & verifies every image into a dedicated sibling `<stem>.assets/`
+    ///   directory (checking readability & image dimensions) BEFORE atomically publishing the `.md` file!
+    /// - Fails cleanly without writing dangling relative image paths if any referenced image is missing.
+    pub(super) fn write_markdown_deliverable(
+        store: &AnnotationStore,
+        doc_name: &str,
+        doc_path: Option<&std::path::Path>,
+        save_path: &std::path::Path,
+        shareable: bool,
+        lang: ResolvedLang,
+    ) -> Result<(usize, Option<PathBuf>), String> {
+        if !store.has_exportable_markdown_content() {
+            return Err(strings(lang).toast_export_md_empty.to_owned());
+        }
+        let images = store.referenced_markdown_images();
+        let md_stem = save_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("notes");
+        let parent = save_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let default_rel_dir = format!("{md_stem}.assets");
+        let mut asset_rel_dir = default_rel_dir.clone();
+        let mut created_fresh_dir = false;
+
+        let mut copied_assets = 0usize;
+        let mut created_asset_dir: Option<PathBuf> = None;
+        if !images.is_empty() {
+            // 1) Pre-flight: verify every referenced image exists on disk and is decodable before touching output!
+            let mut sources: Vec<(String, PathBuf, Vec<u8>)> = Vec::with_capacity(images.len());
+            let mut missing: Vec<String> = Vec::new();
+            for img in &images {
+                if let Some(src_p) = crate::annotations::resolve_note_image_path(doc_path, img)
+                    && let Ok(bytes) = std::fs::read(&src_p)
+                    && image::load_from_memory(&bytes).is_ok()
+                {
+                    sources.push((img.clone(), src_p, bytes));
+                } else {
+                    missing.push(img.clone());
+                }
+            }
+            if !missing.is_empty() {
+                return Err(if lang == ResolvedLang::EnUs {
+                    format!("Missing or unreadable image attachment(s): {}", missing.join(", "))
+                } else {
+                    format!("缺少或无法读取批注图片附件：{}，已中止导出", missing.join("、"))
+                });
+            }
+
+            // 2) A28: NEVER overwrite or mutate files inside an existing assets directory before `.md` succeeds!
+            let mut assets_dir = parent.join(&asset_rel_dir);
+            if assets_dir.exists() {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                asset_rel_dir = format!("{md_stem}.assets_{:x}", stamp & 0xFFFF_FFFF);
+                assets_dir = parent.join(&asset_rel_dir);
+            }
+            if assets_dir.exists() && !assets_dir.is_dir() {
+                return Err(format!(
+                    "Target assets path is occupied by a file: {}",
+                    assets_dir.display()
+                ));
+            }
+            std::fs::create_dir_all(&assets_dir)
+                .map_err(|e| format!("Failed to create export assets directory: {e}"))?;
+            created_fresh_dir = true;
+            for (img, _, bytes) in &sources {
+                let dst = assets_dir.join(img);
+                if let Err(e) = crate::persistence::write_atomic_verified(&dst, bytes).and_then(|()| {
+                    image::image_dimensions(&dst)
+                        .map(|_| ())
+                        .map_err(|de| format!("Exported image verification failed ({img}): {de}"))
+                }) {
+                    if created_fresh_dir {
+                        let _ = std::fs::remove_dir_all(&assets_dir);
+                    }
+                    return Err(e);
+                }
+                copied_assets += 1;
+            }
+            created_asset_dir = Some(assets_dir);
+        }
+
+        let md = store.export_markdown_with_asset_dir(
+            doc_name,
+            doc_path,
+            lang,
+            !shareable,
+            &asset_rel_dir,
+        );
+        if let Err(e) = crate::persistence::write_atomic_verified(save_path, md.as_bytes()) {
+            // A28: Roll back ONLY the brand-new unused assets directory we just created; old `.md` & old images stay 100% intact!
+            if created_fresh_dir
+                && let Some(ref d) = created_asset_dir
+            {
+                let _ = std::fs::remove_dir_all(d);
+            }
+            return Err(e);
+        }
+        Ok((copied_assets, created_asset_dir))
+    }
+
+    pub(super) fn export_current_annotations_md_to_path(
+        &mut self,
+        ctx: &egui::Context,
+        save_path: &std::path::Path,
+        shareable: bool,
+    ) -> Result<usize, String> {
+        let lang = self.lang();
+        let t = strings(lang);
+        let is_en = lang == ResolvedLang::EnUs;
+        let Some(tab) = self.current_tab() else {
+            return Err("no active tab".into());
+        };
+        let doc_name = tab.display_name().to_owned();
+        let doc_path = tab.meta.as_ref().and_then(|m| m.path.clone());
+        let res = Self::write_markdown_deliverable(
+            &tab.annotations,
+            &doc_name,
+            doc_path.as_deref(),
+            save_path,
+            shareable,
+            lang,
+        );
+        match res {
+            Ok((copied_imgs, _)) => {
+                let msg = if shareable {
+                    if is_en {
+                        if copied_imgs > 0 {
+                            format!("Exported shareable Markdown with {copied_imgs} image(s)")
+                        } else {
+                            "Exported shareable Markdown (private paths stripped)".into()
+                        }
+                    } else if copied_imgs > 0 {
+                        format!("已导出分享版 Markdown 与 {copied_imgs} 张图片（已移除本机路径与私有链接）")
+                    } else {
+                        "已导出分享版 Markdown（已移除本机路径与私有链接）".into()
+                    }
+                } else if copied_imgs > 0 {
+                    if is_en {
+                        format!("Exported Markdown with {copied_imgs} image(s)")
+                    } else {
+                        format!("已导出 Markdown 与 {copied_imgs} 张图片")
+                    }
+                } else {
+                    t.toast_export_md_ok.to_owned()
+                };
+                self.show_toast(ctx, msg);
+                Ok(copied_imgs)
+            }
+            Err(e) => {
+                let prefix = if is_en { "Export failed" } else { "导出失败" };
+                self.show_toast(ctx, format!("{prefix}: {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    /// Reopen the active Markdown/PlainText document using an explicit text encoding override (Q19).
+    /// Persists the per-file choice, clears stale search index cache for that file, and reloads cleanly
+    /// WITHOUT ever modifying the source file bytes on disk!
+    pub(super) fn reopen_tab_with_encoding(
+        &mut self,
+        ctx: &egui::Context,
+        choice: crate::flow_doc::markdown::TextEncodingChoice,
+    ) {
+        let Some((doc_id, path, pw)) = self.current_tab().and_then(|t| {
+            let p = t.meta.as_ref()?.path.clone()?;
+            Some((t.doc_id, p, t.password.clone()))
+        }) else {
+            return;
+        };
+        self.settings.set_encoding_for_path(&path, choice);
+        self.library_search_index.clear_book_index(&path);
+        self.global_search_cache = GlobalSearchCache::default();
+        if let Some(tab) = self.current_tab_mut() {
+            // A40: Invalidate ALL text/search/layout caches so open-tab search immediately reflects new encoding!
+            tab.page_texts.clear();
+            tab.requested_texts.clear();
+            tab.all_text_requested = false;
+            tab.search_hits.clear();
+            tab.reading_layout_cache = None;
+            tab.single_col_heights = None;
+            tab.annotation_resolver.invalidate();
+        }
+        self.engine.send(EngineCommand::LoadFile {
+            doc_id,
+            path,
+            password: pw,
+        });
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        self.show_toast(
+            ctx,
+            if is_en {
+                format!("Reloading with {}", choice.label(true))
+            } else {
+                format!("已按「{}」重新解码（原文件未改动）", choice.label(false))
+            },
+        );
+    }
+
+    fn export_current_annotations_md(&mut self, ctx: &egui::Context, shareable: bool) {
         let lang = self.lang();
         let t = strings(lang);
         let Some(tab) = self.current_tab() else {
             return;
         };
-        if tab.annotations.items.is_empty() {
+        if !tab.annotations.has_exportable_markdown_content() {
             self.show_toast(ctx, t.toast_export_md_empty);
             return;
         }
         let doc_name = tab.display_name().to_owned();
-        let doc_path = tab.meta.as_ref().and_then(|m| m.path.clone());
-        let default_md = format!("{}.notes.md", doc_name.trim_end_matches(".pdf"));
-        let md = tab
-            .annotations
-            .export_markdown_with_source(&doc_name, doc_path.as_deref(), lang);
+        let stem = doc_name.trim_end_matches(".pdf");
+        let default_md = if shareable {
+            format!("{stem}.share.md")
+        } else {
+            format!("{stem}.notes.md")
+        };
         if let Some(save_path) = rfd::FileDialog::new()
             .set_file_name(&default_md)
             .add_filter(t.markdown_filter_name, &["md"])
             .save_file()
         {
-            match std::fs::write(&save_path, md) {
-                Ok(_) => self.show_toast(ctx, t.toast_export_md_ok),
-                Err(e) => {
-                    let prefix = if lang == ResolvedLang::EnUs { "Export failed" } else { "导出失败" };
-                    self.show_toast(ctx, format!("{prefix}: {e}"));
-                }
-            }
+            let _ = self.export_current_annotations_md_to_path(ctx, &save_path, shareable);
         }
     }
 
@@ -3441,6 +4937,7 @@ impl TocoReaderApp {
         for ev in self.engine.poll_events() {
             match ev {
                 EngineEvent::Loaded(meta) => {
+                    let loaded_path = meta.path.clone();
                     let remembered = meta
                         .path
                         .as_ref()
@@ -3449,6 +4946,7 @@ impl TocoReaderApp {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.doc_id == meta.doc_id) {
                         let page_count = meta.page_sizes.len();
                         tab.load_error = None;
+                        tab.pending_path = None;
                         if tab.pending_remember_password {
                             tab.pending_remember_password = false;
                             if let (Some(p), Some(pw)) = (&meta.path, &tab.password) {
@@ -3466,7 +4964,25 @@ impl TocoReaderApp {
                         tab.reading_mode = want_reading;
                         let mut initial_reflow_pg = None;
                         tab.meta = Some(meta);
-                        if let Some((old_pg, old_off)) = restored {
+                        if let Some(nav) = tab.pending_nav.clone() {
+                            // High-priority navigation request (bookmark/search/note-wall/session locator) takes precedence!
+                            if tab.fit_mode != FitMode::Custom {
+                                tab.recompute_fit_zoom(viewport);
+                            }
+                            let clamped = nav.destination.page.min(page_count.saturating_sub(1));
+                            tab.current_page = clamped;
+                            tab.page_input = (clamped + 1).to_string();
+                            if want_reading {
+                                tab.pending_flow_sync = Some((clamped, nav.destination.y_norm));
+                            } else if nav.destination.y_norm > 0.001 {
+                                tab.pending_scroll_target = Some((clamped, nav.destination.y_norm));
+                            } else if nav.destination.scroll_y > 1.0 {
+                                tab.pending_scroll_offset = Some(Vec2::new(0.0, nav.destination.scroll_y));
+                            } else {
+                                tab.pending_scroll_to_page = Some(clamped);
+                            }
+                            initial_reflow_pg = Some(clamped);
+                        } else if let Some((old_pg, old_off)) = restored {
                             if tab.fit_mode != FitMode::Custom {
                                 tab.recompute_fit_zoom(viewport);
                             }
@@ -3514,13 +5030,69 @@ impl TocoReaderApp {
                     if let Some((p, pw)) = save_pw {
                         self.settings.remember_password(&p, &pw);
                     }
+                    // P1-02: Record in Recent Files & Session ONLY once the document loads cleanly!
+                    if let Some(p) = loaded_path {
+                        self.settings.record_recent(p);
+                        if self.settings.restore_last_session {
+                            self.settings.last_session = self.capture_saved_session();
+                            self.settings.save();
+                        }
+                    }
                 }
                 EngineEvent::FlowDocumentReady { doc_id, doc } => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.doc_id == doc_id) {
                         tab.reading_mode = true;
-                        tab.flow_doc = Some(*doc);
+                        let arc_doc = Arc::new(*doc);
+                        if let Some(frag) = tab.pending_heading_fragment.take()
+                            && let Some(bi) = reading_mode::find_heading_block_by_fragment(&arc_doc, &frag)
+                            && let Some(loc) = ContentLocator::from_flow_position(&arc_doc, bi, 0)
+                        {
+                            tab.request_navigation(loc, NavigationPriority::ExplicitUserJump, false);
+                        }
+                        tab.flow_doc = Some(arc_doc.clone());
                         tab.flow_doc_rev = tab.flow_doc_rev.wrapping_add(1);
+                        // A40: Populate `page_texts` directly from freshly decoded FlowDocument so open-tab
+                        // search immediately reflects encoding changes without stale cached page text!
+                        tab.page_texts.clear();
+                        tab.requested_texts.clear();
+                        tab.all_text_requested = true;
+                        let pc = arc_doc.page_count.max(1);
+                        let mut grouped: Vec<String> = vec![String::new(); pc];
+                        for blk in &arc_doc.blocks {
+                            let pg = blk.anchor().page;
+                            if pg < pc {
+                                let t = blk.plain_text();
+                                let tr = t.trim();
+                                if !tr.is_empty() {
+                                    if !grouped[pg].is_empty() {
+                                        grouped[pg].push('\n');
+                                    }
+                                    grouped[pg].push_str(tr);
+                                }
+                            }
+                        }
+                        for (pg, text) in grouped.into_iter().enumerate() {
+                            if !text.is_empty() {
+                                tab.page_texts.insert(
+                                    pg,
+                                    PageText::from_raw_glyphs(
+                                        vec![(
+                                            text,
+                                            crate::annotations::NormRect {
+                                                x0: 0.05,
+                                                y0: 0.05,
+                                                x1: 0.95,
+                                                y1: 0.95,
+                                            },
+                                        )],
+                                        false,
+                                    ),
+                                );
+                            }
+                        }
+                        tab.annotation_resolver.invalidate();
                         tab.reading_layout_cache = None;
+                        tab.single_col_heights = None;
                     }
                 }
                 EngineEvent::PdfReflowPageReady {
@@ -3887,7 +5459,7 @@ impl TocoReaderApp {
                 } => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.doc_id == doc_id) {
                         tab.annotations
-                            .merge_native_annotations(annotations, &mut tab.initial_annotations);
+                            .merge_native_annotations(annotations, &mut tab.committed);
                     }
                 }
                 EngineEvent::PageTextReady { doc_id, page, text } => {
@@ -4078,9 +5650,17 @@ impl TocoReaderApp {
                 ctrl && shift && i.key_pressed(Key::S),
                 ctrl && i.key_pressed(Key::Backslash),
                 ctrl && !shift && i.key_pressed(Key::M),
-                (!typing && alt && i.key_pressed(Key::ArrowLeft))
+                (!typing
+                    && ((alt && i.key_pressed(Key::ArrowLeft))
+                        || (cfg!(target_os = "macos")
+                            && i.modifiers.command
+                            && i.key_pressed(Key::OpenBracket))))
                     || i.pointer.button_pressed(PointerButton::Extra1),
-                (!typing && alt && i.key_pressed(Key::ArrowRight))
+                (!typing
+                    && ((alt && i.key_pressed(Key::ArrowRight))
+                        || (cfg!(target_os = "macos")
+                            && i.modifiers.command
+                            && i.key_pressed(Key::CloseBracket))))
                     || i.pointer.button_pressed(PointerButton::Extra2),
                 ctrl && !shift && i.key_pressed(Key::Tab),
                 ctrl && shift && i.key_pressed(Key::Tab),
@@ -4110,7 +5690,14 @@ impl TocoReaderApp {
         if open_file {
             self.open_files_dialog();
         }
-        if print_file && !self.tabs.is_empty() && !self.on_note_wall() {
+        if print_file
+            && !self.tabs.is_empty()
+            && !self.on_note_wall()
+            && self
+                .current_tab()
+                .and_then(|t| t.meta.as_ref())
+                .is_some_and(|m| m.kind.supports_pdf_ops())
+        {
             self.print_current_doc(ctx);
         }
         if doc_props && !self.tabs.is_empty() && !self.on_note_wall() {
@@ -4132,7 +5719,14 @@ impl TocoReaderApp {
             self.toggle_markup();
         }
         let t = self.tr();
-        if toggle_snapshot && self.current_tab().is_some_and(|t| t.meta.is_some()) {
+        let can_fixed_canvas_op = self.current_tab().is_some_and(|tb| {
+            !tb.reading_mode
+                && tb
+                    .meta
+                    .as_ref()
+                    .is_some_and(|m| m.kind.is_fixed_layout())
+        });
+        if toggle_snapshot && can_fixed_canvas_op {
             self.tool = if self.tool == ToolMode::Snapshot {
                 ToolMode::Select
             } else {
@@ -4143,7 +5737,7 @@ impl TocoReaderApp {
         if toggle_split && !self.on_note_wall() {
             self.toggle_split_view(ctx);
         }
-        if toggle_crop && self.current_tab().is_some_and(|t| t.meta.is_some()) {
+        if toggle_crop && can_fixed_canvas_op {
             let vp = self.last_viewport_size;
             let now_on = if let Some(tab) = self.current_tab_mut() {
                 tab.crop_margins = !tab.crop_margins;
@@ -4161,11 +5755,18 @@ impl TocoReaderApp {
                 },
             );
         }
-        if nav_back
-            && let Some(tab) = self.current_tab_mut()
-            && tab.navigate_back()
-        {
-            self.show_toast(ctx, t.toast_nav_back);
+        if nav_back {
+            let returned_from_reading_mode = self
+                .current_tab()
+                .and_then(|tb| tb.return_prompt.as_ref())
+                .is_some_and(|rp| rp.kind == ReturnPromptKind::ReadingMode);
+            if returned_from_reading_mode {
+                self.toggle_reading_mode();
+            } else if let Some(tab) = self.current_tab_mut()
+                && tab.navigate_back()
+            {
+                self.show_toast(ctx, t.toast_nav_back);
+            }
         }
         if nav_forward
             && let Some(tab) = self.current_tab_mut()
@@ -4327,13 +5928,23 @@ impl TocoReaderApp {
                 self.theme_sync_modal = None;
             } else if self.pending_close.is_some() {
                 self.pending_close = None;
+            } else if self.backup_modal_open {
+                self.backup_modal_open = false;
+                self.pending_backup_import = None;
+            } else if self.link_hover_preview.is_some() {
+                self.link_hover_preview = None;
+            } else if !self.pinned_link_previews.is_empty() {
+                // Peel back the topmost peeked original PDF preview on Esc while keeping reading selection intact!
+                self.pinned_link_previews.pop();
             } else if self.reading_footnote_preview.is_some() {
                 self.reading_footnote_preview = None;
+            } else if self.reading_dock_popover.is_some() {
+                self.reading_dock_popover = None;
+            } else if self.reading_inspect_anno.is_some() {
+                self.reading_inspect_anno = None;
             } else if self.reading_selection.is_some() {
                 self.reading_selection = None;
                 self.reading_drag_origin = None;
-            } else if self.reading_inspect_anno.is_some() {
-                self.reading_inspect_anno = None;
             } else if self.toolbar_dropdown.is_some() {
                 self.toolbar_dropdown = None;
             } else if self.autoscroll_anchor.is_some() {
@@ -4456,7 +6067,6 @@ impl TocoReaderApp {
                 tab.auto_save(auto_save);
             }
             if do_save {
-                tab.force_save();
                 saved_toast = true;
             }
             if !in_reading_mode {
@@ -4514,8 +6124,8 @@ impl TocoReaderApp {
             }
         }
         if saved_toast {
-            let msg = self.tr().saved_annotations_toast;
-            self.show_toast(ctx, msg);
+            let idx = self.active_tab;
+            self.save_tab_explicit(ctx, idx);
         }
 
         // Snappy, zero-damping Ctrl + Mouse Wheel zoom with dynamic scroll-velocity acceleration!
@@ -4539,15 +6149,15 @@ impl TocoReaderApp {
                 let step_exp = raw_ctrl_wheel * 0.22 * accel;
                 let factor = step_exp.exp().clamp(0.45, 2.4);
                 let reduced_motion = self.settings.reduce_motion;
-                if in_reading_mode {
+                if over_split && let Some(sp) = self.split_pane.as_mut() {
+                    let new_zoom = sp.zoom * factor;
+                    sp.zoom_around_point(new_zoom, pointer_pos, now_time);
+                } else if in_reading_mode {
                     let next_fs = (self.settings.reading_typography.font_size * factor).clamp(12.0, 34.0);
                     if (next_fs - self.settings.reading_typography.font_size).abs() > 0.05 {
                         self.settings.reading_typography.font_size = next_fs;
                         self.settings.save();
                     }
-                } else if over_split && let Some(sp) = self.split_pane.as_mut() {
-                    let new_zoom = sp.zoom * factor;
-                    sp.zoom_around_point(new_zoom, pointer_pos, now_time);
                 } else if let Some(tab) = self.current_tab_mut()
                     && tab.meta.is_some()
                 {
@@ -4556,16 +6166,16 @@ impl TocoReaderApp {
                     tab.last_zoom_activity_time = now_time;
                 }
             } else if (pinch_zoom - 1.0).abs() > 0.001 {
-                if in_reading_mode {
+                if over_split && let Some(sp) = self.split_pane.as_mut() {
+                    let new_zoom = sp.zoom * pinch_zoom.powf(1.35);
+                    sp.zoom_around_point(new_zoom, pointer_pos, now_time);
+                } else if in_reading_mode {
                     let next_fs =
                         (self.settings.reading_typography.font_size * pinch_zoom).clamp(12.0, 34.0);
                     if (next_fs - self.settings.reading_typography.font_size).abs() > 0.05 {
                         self.settings.reading_typography.font_size = next_fs;
                         self.settings.save();
                     }
-                } else if over_split && let Some(sp) = self.split_pane.as_mut() {
-                    let new_zoom = sp.zoom * pinch_zoom.powf(1.35);
-                    sp.zoom_around_point(new_zoom, pointer_pos, now_time);
                 } else if let Some(tab) = self.current_tab_mut()
                     && tab.meta.is_some()
                 {
@@ -4601,6 +6211,7 @@ impl TocoReaderApp {
     fn open_global_search(&mut self) {
         self.global_search_open = true;
         self.focus_global_search = true;
+        self.global_search_needs_index_check = true;
         self.doc_find_open = false;
         self.toolbar_dropdown = None;
         self.library_menu = None;
@@ -4658,11 +6269,21 @@ impl TocoReaderApp {
         let ctx = ui.ctx().clone();
         set_reduced_motion(&ctx, self.settings.reduce_motion);
 
-        // Intercept OS window close (Alt+F4 / taskbar close) if there are session edits
+        // Intercept OS window close (Alt+F4 / taskbar close) if ANY tab has unsaved edits or failed writes
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_window_close {
-            if self.tabs.iter().any(|t| t.has_session_edits()) {
+            let dirty_ids: Vec<u64> = self
+                .tabs
+                .iter()
+                .filter(|t| t.has_session_edits())
+                .map(|t| t.doc_id)
+                .collect();
+            if !dirty_ids.is_empty() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.pending_close = Some(PendingClose::Window);
+                self.pending_close = Some(PendingClose::Tabs {
+                    doc_ids: dirty_ids,
+                    close_window_after: true,
+                    save_errors: Vec::new(),
+                });
             }
         }
 
@@ -4777,6 +6398,7 @@ impl TocoReaderApp {
                 None
             } else {
                 self.show_reader_bar(ui, &pal);
+                self.show_doc_status_banner(ui, &pal);
                 let edge = self.show_doc_nav_drawer(ui, &pal);
                 self.show_split_pane(ui, &pal);
                 if in_reading_mode {
@@ -4799,6 +6421,7 @@ impl TocoReaderApp {
         self.show_toolbar_dropdown(&ctx, &pal);
         self.show_active_context_menu(&ctx, &pal);
         self.show_properties_modal(&ctx, &pal);
+        self.show_backup_recovery_modal(&ctx, &pal);
         self.show_close_confirm_modal(&ctx, &pal);
         self.show_delete_pages_confirm_modal(&ctx, &pal);
         self.show_theme_sync_modal(&ctx, &pal);
@@ -4841,6 +6464,16 @@ impl TocoReaderApp {
                 tab.recompute_fit_zoom(vp);
             }
         }
+        if outcome.clear_search_index {
+            self.library_search_index.clear_all_indexes();
+            self.global_search_cache = GlobalSearchCache::default();
+            let msg = if self.lang() == ResolvedLang::EnUs {
+                "Cleared local full-text search index (notes and bookmarks untouched)"
+            } else {
+                "已清除本地全文搜索索引（批注与书签未受影响）"
+            };
+            self.show_toast(&ctx, msg);
+        }
         if let Some(msg) = outcome.toast {
             self.show_toast(&ctx, msg);
         }
@@ -4870,7 +6503,10 @@ impl eframe::App for TocoReaderApp {
                 let state = capture_doc_view_state(tab);
                 self.settings.remember_doc_state(&path, state);
             }
-            tab.auto_save(auto);
+            // Only auto-save if the tab actually has unpersisted edits; never write/delete on clean close!
+            if auto && tab.has_session_edits() {
+                let _ = tab.auto_save(true);
+            }
         }
         self.settings.last_session = if self.settings.restore_last_session {
             self.capture_saved_session()
@@ -4881,11 +6517,74 @@ impl eframe::App for TocoReaderApp {
     }
 }
 
+/// Parse an opaque `tocoreader://open?doc=<token>&page=<1-based>[&uid=<record_uid>]` deep link.
+pub(crate) fn parse_tocoreader_deep_link(uri: &str) -> Option<(String, usize, Option<String>)> {
+    let rest = uri.trim().strip_prefix("tocoreader://")?;
+    let (_, query) = rest.split_once('?')?;
+    let mut doc: Option<String> = None;
+    let mut page: usize = 1;
+    let mut uid: Option<String> = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "doc" => {
+                    let clean = v.trim();
+                    if !clean.is_empty()
+                        && clean.len() <= 128
+                        && clean
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                    {
+                        doc = Some(clean.to_owned());
+                    }
+                }
+                "page" => {
+                    if let Ok(p) = v.trim().parse::<usize>()
+                        && p >= 1
+                    {
+                        page = p;
+                    }
+                }
+                "uid" => {
+                    let clean = v.trim();
+                    if !clean.is_empty()
+                        && clean.len() <= 128
+                        && clean
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                    {
+                        uid = Some(clean.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    doc.map(|d| (d, page, uid))
+}
+
 fn capture_doc_view_state(tab: &DocTab) -> crate::settings::DocViewState {
+    let mut loc = tab.current_locator.clone().unwrap_or_else(|| {
+        let mut l = ContentLocator::from_page_y(tab.current_page, tab.last_flow_anchor.1);
+        l.scroll_y = if tab.reading_mode {
+            tab.reading_scroll_y
+        } else {
+            tab.last_scroll_offset.y
+        };
+        l
+    });
+    if !tab.reading_mode {
+        loc.scroll_y = tab.last_scroll_offset.y;
+        loc.page = tab.current_page;
+    }
     crate::settings::DocViewState {
         page: tab.current_page,
         total_pages: tab.page_count(),
-        scroll_y: tab.last_scroll_offset.y,
+        scroll_y: if tab.reading_mode {
+            tab.reading_scroll_y
+        } else {
+            tab.last_scroll_offset.y
+        },
         zoom: tab.zoom,
         fit_mode: match tab.fit_mode {
             FitMode::FitWidth => SavedFitMode::FitWidth,
@@ -4898,6 +6597,7 @@ fn capture_doc_view_state(tab: &DocTab) -> crate::settings::DocViewState {
         reading_mode: tab.reading_mode,
         paper_tone: tab.paper_tone_override,
         status: crate::settings::ReadingStatus::None,
+        locator: Some(loc),
     }
 }
 

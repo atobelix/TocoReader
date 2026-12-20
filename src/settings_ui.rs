@@ -9,6 +9,7 @@ use crate::logger;
 use crate::settings::{
     AppSettings, AppTheme, DefaultFit, MarginNotePreset, MarginNoteStyle, NoteEmbellishmentStyle,
     NoteFastenerStyle, NotePaperStyle, NotePatternStyle, PageGapPreset, PageLayoutMode, PaperTone,
+    ReadingLayout, ReadingNoteDisplay,
 };
 use crate::sys_integration::reveal_in_explorer;
 #[cfg(target_os = "windows")]
@@ -65,6 +66,7 @@ pub struct SettingsOutcome {
     pub layout_changed: bool,
     pub settings_dirty: bool,
     pub check_updates: bool,
+    pub clear_search_index: bool,
     pub toast: Option<String>,
 }
 
@@ -72,6 +74,10 @@ pub struct SettingsOutcome {
 enum SettingsDropdownKind {
     DefaultFit,
     DefaultLayout,
+    ReadingLayout,
+    ReadingFont,
+    ReadingFontSize,
+    ReadingNoteDisplay,
     AppLanguage,
     PageGap,
     StrokeWidth,
@@ -145,6 +151,7 @@ pub fn show_settings_modal(
         layout_changed: false,
         settings_dirty: false,
         check_updates: false,
+        clear_search_index: false,
         toast: None,
     };
 
@@ -595,6 +602,10 @@ pub fn show_settings_modal(
         let item_count: usize = match dd.kind {
             SettingsDropdownKind::DefaultFit => 3,
             SettingsDropdownKind::DefaultLayout => 2,
+            SettingsDropdownKind::ReadingLayout => 3,
+            SettingsDropdownKind::ReadingFont => reading_font_choices(lang).len(),
+            SettingsDropdownKind::ReadingFontSize => 5,
+            SettingsDropdownKind::ReadingNoteDisplay => 2,
             SettingsDropdownKind::AppLanguage => AppLanguage::ALL.len(),
             SettingsDropdownKind::PageGap => PageGapPreset::ALL.len(),
             SettingsDropdownKind::StrokeWidth => 3,
@@ -677,6 +688,69 @@ pub fn show_settings_modal(
                                     ) {
                                         settings.default_layout = val;
                                         outcome.layout_changed = true;
+                                        outcome.settings_dirty = true;
+                                        close_dd = true;
+                                    }
+                                }
+                            }
+                            SettingsDropdownKind::ReadingLayout => {
+                                for val in [
+                                    ReadingLayout::Auto,
+                                    ReadingLayout::Single,
+                                    ReadingLayout::TwoColumn,
+                                ] {
+                                    if dropdown_option_row(
+                                        ui,
+                                        pal,
+                                        reading_layout_label(val, lang),
+                                        None,
+                                        settings.reading_typography.layout == val,
+                                    ) {
+                                        settings.reading_typography.layout = val;
+                                        outcome.settings_dirty = true;
+                                        close_dd = true;
+                                    }
+                                }
+                            }
+                            SettingsDropdownKind::ReadingFont => {
+                                let cur_fam = settings
+                                    .reading_typography
+                                    .resolved_font_family()
+                                    .to_owned();
+                                for (id, lbl) in reading_font_choices(lang) {
+                                    if dropdown_option_row(ui, pal, &lbl, None, cur_fam == id) {
+                                        settings.reading_typography.font_family = id.clone();
+                                        settings.reading_typography.serif = id == "serif";
+                                        outcome.settings_dirty = true;
+                                        close_dd = true;
+                                    }
+                                }
+                            }
+                            SettingsDropdownKind::ReadingFontSize => {
+                                for sz in [14.0f32, 16.0, 18.0, 20.0, 22.0] {
+                                    let lbl = reading_font_size_label(sz, lang);
+                                    let active =
+                                        (settings.reading_typography.font_size - sz).abs() < 1.0;
+                                    if dropdown_option_row(ui, pal, &lbl, None, active) {
+                                        settings.reading_typography.font_size = sz;
+                                        outcome.settings_dirty = true;
+                                        close_dd = true;
+                                    }
+                                }
+                            }
+                            SettingsDropdownKind::ReadingNoteDisplay => {
+                                for val in [
+                                    ReadingNoteDisplay::ClickPopup,
+                                    ReadingNoteDisplay::RightMargin,
+                                ] {
+                                    if dropdown_option_row(
+                                        ui,
+                                        pal,
+                                        reading_note_display_label(val, lang),
+                                        None,
+                                        settings.reading_typography.note_display == val,
+                                    ) {
+                                        settings.reading_typography.note_display = val;
                                         outcome.settings_dirty = true;
                                         close_dd = true;
                                     }
@@ -1175,6 +1249,79 @@ fn stroke_width_label(w: f32, lang: ResolvedLang) -> &'static str {
     }
 }
 
+fn reading_layout_label(layout: ReadingLayout, lang: ResolvedLang) -> &'static str {
+    let is_en = lang == ResolvedLang::EnUs;
+    match layout {
+        ReadingLayout::Auto => if is_en { "Auto Columns" } else { "自适应分栏" },
+        ReadingLayout::Single => if is_en { "Single Column" } else { "单栏连续" },
+        ReadingLayout::TwoColumn => if is_en { "Two Columns" } else { "双栏翻页" },
+    }
+}
+
+fn reading_font_choices(lang: ResolvedLang) -> Vec<(String, String)> {
+    let is_en = lang == ResolvedLang::EnUs;
+    let choices = crate::theme::available_reading_fonts();
+    if choices.len() <= 2 {
+        vec![
+            ("sans".into(), if is_en { "Noto Sans".into() } else { "默认黑体".into() }),
+            ("serif".into(), if is_en { "System Serif".into() } else { "系统宋体".into() }),
+        ]
+    } else {
+        choices
+            .iter()
+            .map(|c| {
+                (
+                    c.id.clone(),
+                    if is_en { c.label_en.clone() } else { c.label_zh.clone() },
+                )
+            })
+            .collect()
+    }
+}
+
+fn reading_font_current_label(settings: &AppSettings, lang: ResolvedLang) -> String {
+    let cur = settings.reading_typography.resolved_font_family();
+    for (id, lbl) in reading_font_choices(lang) {
+        if id == cur {
+            return lbl;
+        }
+    }
+    if lang == ResolvedLang::EnUs {
+        "Noto Sans".into()
+    } else {
+        "默认黑体".into()
+    }
+}
+
+fn reading_font_size_label(sz: f32, lang: ResolvedLang) -> String {
+    let pt = sz.round() as i32;
+    if pt == 18 {
+        if lang == ResolvedLang::EnUs {
+            "18 pt (Default)".into()
+        } else {
+            "18 pt（标准）".into()
+        }
+    } else {
+        format!("{pt} pt")
+    }
+}
+
+fn reading_note_display_label(mode: ReadingNoteDisplay, lang: ResolvedLang) -> &'static str {
+    let is_en = lang == ResolvedLang::EnUs;
+    match mode {
+        ReadingNoteDisplay::ClickPopup => if is_en { "Floating Popup" } else { "气泡浮窗" },
+        ReadingNoteDisplay::RightMargin => if is_en { "Right Margin" } else { "右侧伴读" },
+    }
+}
+
+fn settings_sub_group(ui: &mut Ui, pal: &ThemePalette, title: &str, top_space: f32) {
+    if top_space > 0.0 {
+        ui.add_space(top_space);
+    }
+    ui.label(RichText::new(title).font(caption()).color(pal.ink_muted));
+    ui.add_space(4.0);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_reading_settings(
     ui: &mut Ui,
@@ -1186,6 +1333,10 @@ fn show_reading_settings(
     dd_trigger: &mut Option<ActiveSettingsDropdown>,
 ) {
     let t = strings(lang);
+    let is_en = lang == ResolvedLang::EnUs;
+
+    // Group 1: PDF / Fixed-Layout Defaults
+    settings_sub_group(ui, pal, if is_en { "PDF & Layout" } else { "PDF 与原版视图" }, 0.0);
     dropdown_row(
         ui,
         pal,
@@ -1215,13 +1366,64 @@ fn show_reading_settings(
     if toggle_row(
         ui,
         pal,
+        "cover_alone",
+        t.set_cover_alone,
+        t.set_cover_alone_desc,
+        &mut settings.cover_page_alone,
+    ) {
+        outcome.layout_changed = true;
+        outcome.settings_dirty = true;
+    }
+
+    // Group 2: Reading Mode Defaults (concise & scannable)
+    settings_sub_group(ui, pal, if is_en { "Reading Mode" } else { "阅读模式默认排版" }, 14.0);
+    dropdown_row(
+        ui,
+        pal,
+        SettingsDropdownKind::ReadingLayout,
+        if is_en { "Default Column Layout" } else { "阅读模式分栏" },
+        "",
+        reading_layout_label(settings.reading_typography.layout, lang),
+        None,
+        open_dd == Some(SettingsDropdownKind::ReadingLayout),
+        dd_trigger,
+    );
+    flat_divider(ui, pal);
+
+    let font_lbl = reading_font_current_label(settings, lang);
+    dropdown_row(
+        ui,
+        pal,
+        SettingsDropdownKind::ReadingFont,
+        if is_en { "Default Typeface" } else { "默认阅读字体" },
+        "",
+        &font_lbl,
+        None,
+        open_dd == Some(SettingsDropdownKind::ReadingFont),
+        dd_trigger,
+    );
+    flat_divider(ui, pal);
+
+    let fs_lbl = reading_font_size_label(settings.reading_typography.font_size, lang);
+    dropdown_row(
+        ui,
+        pal,
+        SettingsDropdownKind::ReadingFontSize,
+        if is_en { "Default Text Size" } else { "默认阅读字号" },
+        "",
+        &fs_lbl,
+        None,
+        open_dd == Some(SettingsDropdownKind::ReadingFontSize),
+        dd_trigger,
+    );
+    flat_divider(ui, pal);
+
+    if toggle_row(
+        ui,
+        pal,
         "auto_immersive",
-        if lang == ResolvedLang::EnUs {
-            "Auto-Immersive Chrome"
-        } else {
-            "自动沉浸式阅读"
-        },
-        if lang == ResolvedLang::EnUs {
+        if is_en { "Auto-Immersive Reading" } else { "自动沉浸式阅读" },
+        if is_en {
             "Smoothly hide top tabs and toolbar while reading; hover the top edge to reveal"
         } else {
             "开始阅读翻页时平滑收起顶部标签栏与工具栏，鼠标移至顶部唤出"
@@ -1235,16 +1437,20 @@ fn show_reading_settings(
     if toggle_row(
         ui,
         pal,
-        "cover_alone",
-        t.set_cover_alone,
-        t.set_cover_alone_desc,
-        &mut settings.cover_page_alone,
+        "first_line_indent",
+        if is_en { "First-Line Paragraph Indent" } else { "段落首行缩进" },
+        if is_en {
+            "Indent the first line of each body paragraph by 2 em in Reading Mode"
+        } else {
+            "在阅读模式中为正文段落自动添加两字首行缩进"
+        },
+        &mut settings.reading_typography.first_line_indent,
     ) {
-        outcome.layout_changed = true;
         outcome.settings_dirty = true;
     }
-    flat_divider(ui, pal);
 
+    // Group 3: Session, Copy & Workspace Behavior
+    settings_sub_group(ui, pal, if is_en { "Behavior & Files" } else { "会话与交互" }, 14.0);
     if toggle_row(
         ui,
         pal,
@@ -1864,6 +2070,27 @@ fn show_annotation_settings(
         stroke_width_label(settings.default_stroke_width, lang),
         None,
         open_dd == Some(SettingsDropdownKind::StrokeWidth),
+        dd_trigger,
+    );
+    flat_divider(ui, pal);
+
+    dropdown_row(
+        ui,
+        pal,
+        SettingsDropdownKind::ReadingNoteDisplay,
+        if lang == ResolvedLang::EnUs {
+            "Reading Mode Note Display"
+        } else {
+            "阅读模式批注展示"
+        },
+        if lang == ResolvedLang::EnUs {
+            "Choose floating popups or quiet right-margin notes while reading"
+        } else {
+            "选择在阅读模式中以气泡浮窗或右侧伴读栏显示批注"
+        },
+        reading_note_display_label(settings.reading_typography.note_display, lang),
+        None,
+        open_dd == Some(SettingsDropdownKind::ReadingNoteDisplay),
         dd_trigger,
     );
     flat_divider(ui, pal);
@@ -2503,6 +2730,29 @@ fn show_file_association_settings(
             "当前没有已保存的文档密码".to_owned()
         });
     }
+    flat_divider(ui, pal);
+
+    let (idx_title, idx_desc) = if lang == ResolvedLang::EnUs {
+        (
+            "Local Full-Text Search Index",
+            "Clears regenerable local text search caches only; notes, bookmarks and history stay untouched",
+        )
+    } else {
+        (
+            "本地全文搜索索引",
+            "仅清理可重建的本地文本检索缓存，不会影响批注、书签或版本历史",
+        )
+    };
+    if pill_action_row(
+        ui,
+        pal,
+        "clear_search_index",
+        idx_title,
+        idx_desc,
+        t.set_btn_clear,
+    ) {
+        outcome.clear_search_index = true;
+    }
 }
 
 fn show_shortcuts_reference(ui: &mut Ui, pal: &ThemePalette, lang: ResolvedLang) {
@@ -2768,6 +3018,108 @@ fn show_filtered_settings(
             default_layout_label(settings.default_layout, lang),
             None,
             open_dd == Some(SettingsDropdownKind::DefaultLayout),
+            dd_trigger,
+        );
+        count += 1;
+    }
+    if matches("阅读模式分栏 单栏 双栏 自适应 reading mode column layout single two") {
+        if count > 0 {
+            flat_divider(ui, pal);
+        }
+        dropdown_row(
+            ui,
+            pal,
+            SettingsDropdownKind::ReadingLayout,
+            if lang == ResolvedLang::EnUs { "Default Column Layout" } else { "阅读模式分栏" },
+            "",
+            reading_layout_label(settings.reading_typography.layout, lang),
+            None,
+            open_dd == Some(SettingsDropdownKind::ReadingLayout),
+            dd_trigger,
+        );
+        count += 1;
+    }
+    if matches("默认阅读字体 字体 宋体 黑体 楷体 仿宋 typeface font serif sans") {
+        if count > 0 {
+            flat_divider(ui, pal);
+        }
+        let fl = reading_font_current_label(settings, lang);
+        dropdown_row(
+            ui,
+            pal,
+            SettingsDropdownKind::ReadingFont,
+            if lang == ResolvedLang::EnUs { "Default Typeface" } else { "默认阅读字体" },
+            "",
+            &fl,
+            None,
+            open_dd == Some(SettingsDropdownKind::ReadingFont),
+            dd_trigger,
+        );
+        count += 1;
+    }
+    if matches("默认阅读字号 字体大小 字号 text font size pt") {
+        if count > 0 {
+            flat_divider(ui, pal);
+        }
+        let fsl = reading_font_size_label(settings.reading_typography.font_size, lang);
+        dropdown_row(
+            ui,
+            pal,
+            SettingsDropdownKind::ReadingFontSize,
+            if lang == ResolvedLang::EnUs { "Default Text Size" } else { "默认阅读字号" },
+            "",
+            &fsl,
+            None,
+            open_dd == Some(SettingsDropdownKind::ReadingFontSize),
+            dd_trigger,
+        );
+        count += 1;
+    }
+    if matches("自动沉浸式阅读 隐藏顶栏 auto immersive chrome hide bar") {
+        if count > 0 {
+            flat_divider(ui, pal);
+        }
+        if toggle_row(
+            ui,
+            pal,
+            "f_imm",
+            if lang == ResolvedLang::EnUs { "Auto-Immersive Reading" } else { "自动沉浸式阅读" },
+            "",
+            &mut settings.auto_immersive,
+        ) {
+            outcome.settings_dirty = true;
+        }
+        count += 1;
+    }
+    if matches("段落首行缩进 首行缩进 first line paragraph indent") {
+        if count > 0 {
+            flat_divider(ui, pal);
+        }
+        if toggle_row(
+            ui,
+            pal,
+            "f_indent",
+            if lang == ResolvedLang::EnUs { "First-Line Paragraph Indent" } else { "段落首行缩进" },
+            "",
+            &mut settings.reading_typography.first_line_indent,
+        ) {
+            outcome.settings_dirty = true;
+        }
+        count += 1;
+    }
+    if matches("阅读模式批注展示 伴读 气泡 reading mode note display margin popup") {
+        if count > 0 {
+            flat_divider(ui, pal);
+        }
+        dropdown_row(
+            ui,
+            pal,
+            SettingsDropdownKind::ReadingNoteDisplay,
+            if lang == ResolvedLang::EnUs { "Reading Mode Note Display" } else { "阅读模式批注展示" },
+            "",
+            reading_note_display_label(settings.reading_typography.note_display, lang),
+            None,
+            open_dd == Some(SettingsDropdownKind::ReadingNoteDisplay),
             dd_trigger,
         );
         count += 1;

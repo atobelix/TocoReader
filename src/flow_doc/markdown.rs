@@ -17,6 +17,79 @@ use base64::Engine as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// Explicit text encoding option for Markdown / PlainText documents (Q18 / Q19).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextEncodingChoice {
+    #[default]
+    Auto,
+    Utf8,
+    Gb18030,
+    Big5,
+    ShiftJis,
+    Windows1252,
+}
+
+impl TextEncodingChoice {
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::Utf8,
+        Self::Gb18030,
+        Self::Big5,
+        Self::ShiftJis,
+        Self::Windows1252,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Utf8 => "utf-8",
+            Self::Gb18030 => "gb18030",
+            Self::Big5 => "big5",
+            Self::ShiftJis => "shift_jis",
+            Self::Windows1252 => "windows-1252",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Self {
+        match k.to_ascii_lowercase().as_str() {
+            "utf-8" | "utf8" => Self::Utf8,
+            "gb18030" | "gbk" => Self::Gb18030,
+            "big5" => Self::Big5,
+            "shift_jis" | "shift-jis" | "sjis" => Self::ShiftJis,
+            "windows-1252" | "cp1252" | "latin1" => Self::Windows1252,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn label(self, is_en: bool) -> &'static str {
+        match self {
+            Self::Auto => if is_en { "Auto Detect" } else { "自动识别" },
+            Self::Utf8 => "UTF-8",
+            Self::Gb18030 => "GB18030 / GBK",
+            Self::Big5 => "Big5 (繁体)",
+            Self::ShiftJis => "Shift-JIS (日本語)",
+            Self::Windows1252 => "Windows-1252",
+        }
+    }
+}
+
+/// Single authoritative decoding entry point shared by reading AND search indexing (Q18 / Q19):
+/// Explicit user choice takes priority; otherwise BOM -> strict UTF-8 -> scored legacy CJK/Latin.
+/// Never alters the source file bytes on disk.
+pub fn decode_text_bytes_with_override(bytes: &[u8], choice: TextEncodingChoice) -> String {
+    match choice {
+        TextEncodingChoice::Auto => decode_text_bytes(bytes),
+        TextEncodingChoice::Utf8 => {
+            let rest = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+            String::from_utf8_lossy(rest).into_owned()
+        }
+        TextEncodingChoice::Gb18030 => encoding_rs::GB18030.decode(bytes).0.into_owned(),
+        TextEncodingChoice::Big5 => encoding_rs::BIG5.decode(bytes).0.into_owned(),
+        TextEncodingChoice::ShiftJis => encoding_rs::SHIFT_JIS.decode(bytes).0.into_owned(),
+        TextEncodingChoice::Windows1252 => encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned(),
+    }
+}
+
 /// Decode text bytes cleanly: UTF-8 BOM / UTF-16 LE/BE / strict UTF-8 / scored CJK (GB18030 vs Big5 vs Shift-JIS) / Windows-1252.
 pub fn decode_text_bytes(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
@@ -94,6 +167,8 @@ fn score_decoded_text(s: &str, had_err: bool, is_latin: bool) -> i64 {
                     | '民' | '得' | '经' | '經' | '十' | '三' | '之' | '进' | '進' | '着' | '著'
                     | '第' | '章' | '節' | '节' | '與' | '無' | '從' | '當' | '還' | '體'
                     | '書' | '話' | '見' | '間' | '長' | '點' | '開' | '關' | '問' | '題'
+                    | '日' | '本' | '東' | '京' | '都' | '市' | '北' | '西' | '南' | '山' | '川'
+                    | '新' | '高' | '明' | '文' | '語' | '記' | '社' | '海' | '空' | '白' | '青'
             ) {
                 score += 12;
             } else {
@@ -1057,6 +1132,26 @@ pub fn to_sub_char(c: char) -> Option<char> {
     }
 }
 
+fn percent_decode_fragment(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(b) = u8::from_str_radix(hex, 16)
+        {
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
 fn resolve_local_md_link(base_dir: Option<&Path>, raw_target: &str) -> Option<PathBuf> {
     let dir = base_dir?;
     let clean = raw_target.split('#').next().unwrap_or(raw_target).trim();
@@ -1166,7 +1261,7 @@ pub fn parse_inline_markdown_ctx(
             rest = &after[end + 1..];
             continue;
         }
-        // Obsidian Wikilink `[[Target]]` or `[[Target|Alias]]`
+        // Obsidian Wikilink `[[Target]]`, `[[Target#Heading]]`, `[[#Heading]]`, or `[[Target|Alias]]` (P1-22)
         if let Some(after) = rest.strip_prefix("[[")
             && let Some((inner, tail)) = after.split_once("]]")
             && !inner.trim().is_empty()
@@ -1176,8 +1271,21 @@ pub fn parse_inline_markdown_ctx(
                 .map(|(t, l)| (t.trim(), l.trim()))
                 .unwrap_or((inner.trim(), inner.trim()));
             let mut r = FlowRun::plain(label);
-            if let Some(p) = resolve_local_md_link(base_dir, target) {
-                r.link = Some(FlowLinkTarget::LocalFile(p));
+            if let Some(frag) = target.strip_prefix('#')
+                && !frag.trim().is_empty()
+            {
+                r.link = Some(FlowLinkTarget::HeadingFragment(frag.trim().to_owned()));
+            } else if let Some(p) = resolve_local_md_link(base_dir, target) {
+                if let Some((_, frag)) = target.split_once('#')
+                    && !frag.trim().is_empty()
+                {
+                    r.link = Some(FlowLinkTarget::LocalFileWithFragment {
+                        path: p,
+                        fragment: frag.trim().to_owned(),
+                    });
+                } else {
+                    r.link = Some(FlowLinkTarget::LocalFile(p));
+                }
             }
             out.push(r);
             rest = tail;
@@ -1200,7 +1308,7 @@ pub fn parse_inline_markdown_ctx(
             rest = tail;
             continue;
         }
-        // Markdown link `[label](url_or_local_file)`
+        // Markdown link `[label](url_or_local_file#fragment)` (P1-22)
         if let Some(after) = rest.strip_prefix('[')
             && let Some((label, after_b)) = after.split_once("](")
             && let Some((url, after_p)) = after_b.split_once(')')
@@ -1210,8 +1318,23 @@ pub fn parse_inline_markdown_ctx(
             let mut r = FlowRun::plain(label);
             if url_t.starts_with("http://") || url_t.starts_with("https://") {
                 r.link = Some(FlowLinkTarget::Uri(url_t.to_owned()));
+            } else if let Some(frag) = url_t.strip_prefix('#')
+                && !frag.trim().is_empty()
+            {
+                r.link = Some(FlowLinkTarget::HeadingFragment(
+                    percent_decode_fragment(frag.trim()),
+                ));
             } else if let Some(local) = resolve_local_md_link(base_dir, url_t) {
-                r.link = Some(FlowLinkTarget::LocalFile(local));
+                if let Some((_, frag)) = url_t.split_once('#')
+                    && !frag.trim().is_empty()
+                {
+                    r.link = Some(FlowLinkTarget::LocalFileWithFragment {
+                        path: local,
+                        fragment: percent_decode_fragment(frag.trim()),
+                    });
+                } else {
+                    r.link = Some(FlowLinkTarget::LocalFile(local));
+                }
             }
             out.push(r);
             rest = after_p;

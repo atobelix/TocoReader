@@ -27,8 +27,10 @@ impl TocoReaderApp {
 
         let mut close_find = false;
         let mut switch_to_global = false;
+        let mut return_pre_find = false;
         let mut step_dir: i32 = 0;
         let mut pick_hit: Option<usize> = None;
+        let has_pre_find = self.tabs[self.active_tab].pre_find_locator.is_some();
 
         let area_resp = egui::Area::new(Id::new("tocoreader_doc_find_bar"))
             .order(Order::Foreground)
@@ -122,13 +124,9 @@ impl TocoReaderApp {
                             self.focus_search_input = false;
                         }
                         if edit.changed() {
+                            // P1-11: Typing in Find highlights live on the current viewport WITHOUT
+                            // yanking the reader back to page 1! Press Enter / arrows or click a hit to jump.
                             self.tabs[self.active_tab].rebuild_search_hits();
-                            let tab = &mut self.tabs[self.active_tab];
-                            if let Some(hit) = tab.search_hits.first() {
-                                let p = hit.page;
-                                let y = hit_center_y(hit);
-                                tab.jump_to_target(p, y);
-                            }
                         }
                         let (enter_hit, shift_down) =
                             ui.input(|i| (i.key_pressed(Key::Enter), i.modifiers.shift));
@@ -295,31 +293,83 @@ impl TocoReaderApp {
                             }
                         });
 
-                        // Subtle navigation row to jump into Global Search (plus quiet scanned-PDF hint when 0/0)
-                        let doc_looks_scanned = has_q
-                            && hit_count == 0
-                            && !self.tabs[self.active_tab].page_texts.is_empty()
-                            && self.tabs[self.active_tab]
-                                .page_texts
-                                .values()
-                                .all(|pt| pt.is_scanned_image);
-                        if doc_looks_scanned {
+                        // P1-24: Honest coverage for both pure-scanned AND mixed scanned PDFs!
+                        let (text_pages_n, scanned_pages_n) = {
+                            let tab = &self.tabs[self.active_tab];
+                            let mut txt_n = 0usize;
+                            let mut scan_n = 0usize;
+                            for pt in tab.page_texts.values() {
+                                if pt.is_scanned_image {
+                                    scan_n += 1;
+                                } else {
+                                    txt_n += 1;
+                                }
+                            }
+                            (txt_n, scan_n)
+                        };
+                        if has_q && scanned_pages_n > 0 {
                             ui.add_space(2.0);
+                            let scan_msg = if text_pages_n == 0 {
+                                t.toast_scanned_page_hint.to_owned()
+                            } else if is_en {
+                                format!(
+                                    "Searched {text_pages_n} text page(s); {scanned_pages_n} scanned image page(s) have no searchable text"
+                                )
+                            } else {
+                                format!(
+                                    "已搜 {text_pages_n} 页正文，另有 {scanned_pages_n} 页扫描图无文字层"
+                                )
+                            };
                             ui.label(
-                                RichText::new(t.toast_scanned_page_hint)
+                                RichText::new(scan_msg)
                                     .font(caption())
                                     .color(pal.ink_muted),
                             );
                         }
                         let (gr, _) =
-                            ui.allocate_exact_size(Vec2::new(inner_w, 22.0), Sense::hover());
-                        ui.painter().text(
-                            Pos2::new(gr.left() + 4.0, gr.center().y),
-                            Align2::LEFT_CENTER,
-                            t.current_doc_only,
-                            caption(),
-                            pal.ink_muted,
-                        );
+                            ui.allocate_exact_size(Vec2::new(inner_w, 24.0), Sense::hover());
+                        if has_pre_find {
+                            let ret_lbl = if is_en { "Return" } else { "返回查找前" };
+                            let ret_tw = ui
+                                .painter()
+                                .layout_no_wrap(ret_lbl.to_owned(), caption(), pal.accent_ink)
+                                .size()
+                                .x;
+                            let ret_r = Rect::from_min_size(
+                                Pos2::new(gr.left() + 2.0, gr.top() + 1.0),
+                                Vec2::new(ret_tw + 16.0, 22.0),
+                            );
+                            let ret_resp = ui
+                                .interact(ret_r, Id::new("doc_find_return_pre"), Sense::click())
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            ui.painter().rect_filled(
+                                ret_r,
+                                CONTROL_RADIUS,
+                                if ret_resp.hovered() {
+                                    with_alpha_factor(pal.brand_accent, if pal.dark { 0.28 } else { 0.20 })
+                                } else {
+                                    pal.brand_accent_soft
+                                },
+                            );
+                            ui.painter().text(
+                                ret_r.center(),
+                                Align2::CENTER_CENTER,
+                                ret_lbl,
+                                caption(),
+                                pal.accent_ink,
+                            );
+                            if ret_resp.clicked() {
+                                return_pre_find = true;
+                            }
+                        } else {
+                            ui.painter().text(
+                                Pos2::new(gr.left() + 4.0, gr.center().y),
+                                Align2::LEFT_CENTER,
+                                t.current_doc_only,
+                                caption(),
+                                pal.ink_muted,
+                            );
+                        }
                         let link_tw = ui
                             .painter()
                             .layout_no_wrap(
@@ -463,8 +513,19 @@ impl TocoReaderApp {
             });
         self.doc_find_rect = area_resp.response.rect;
 
-        if let Some(idx) = pick_hit {
+        if return_pre_find {
             let tab = &mut self.tabs[self.active_tab];
+            if let Some(orig_loc) = tab.pre_find_locator.take() {
+                tab.request_navigation(orig_loc, NavigationPriority::ExplicitUserJump, false);
+            }
+        } else if let Some(idx) = pick_hit {
+            let tab = &mut self.tabs[self.active_tab];
+            if tab.pre_find_locator.is_none() {
+                let snap = tab.current_locator.clone().unwrap_or_else(|| {
+                    ContentLocator::from_page_y(tab.current_page, tab.current_view_top_y_norm())
+                });
+                tab.pre_find_locator = Some(snap);
+            }
             if idx < tab.search_hits.len() {
                 tab.current_hit = idx;
                 let p = tab.search_hits[idx].page;
@@ -475,6 +536,12 @@ impl TocoReaderApp {
             let tab = &mut self.tabs[self.active_tab];
             let len = tab.search_hits.len();
             if len > 0 {
+                if tab.pre_find_locator.is_none() {
+                    let snap = tab.current_locator.clone().unwrap_or_else(|| {
+                        ContentLocator::from_page_y(tab.current_page, tab.current_view_top_y_norm())
+                    });
+                    tab.pre_find_locator = Some(snap);
+                }
                 tab.current_hit = if step_dir > 0 {
                     (tab.current_hit + 1) % len
                 } else if tab.current_hit == 0 {
@@ -496,6 +563,7 @@ impl TocoReaderApp {
             }
             self.open_global_search();
         } else if close_find {
+            self.tabs[self.active_tab].pre_find_locator = None;
             self.doc_find_open = false;
             self.doc_find_list_open = false;
             self.doc_find_rect = Rect::NOTHING;
@@ -717,39 +785,117 @@ impl TocoReaderApp {
             all_files
                 .into_iter()
                 .filter(|p| {
+                    // P1-05: Match both custom display alias AND original filename / folder name!
                     let lbl = self.settings.display_label_for_path(p).to_lowercase();
+                    let raw_fname = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
+                    let parent_dir = p
+                        .parent()
+                        .and_then(|d| d.file_name())
+                        .map(|n| n.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
                     lbl.contains(&q_lower)
+                        || raw_fname.contains(&q_lower)
+                        || parent_dir.contains(&q_lower)
                 })
                 .take(12)
                 .collect()
         };
 
-        // 6) Full-text matches across all open PDF tabs
-        let mut content_hits: Vec<(usize, String, usize, f32, String)> = Vec::new();
-        if !q_lower.is_empty() {
-            for (tidx, tab) in self.tabs.iter().enumerate() {
-                if tab.is_blank || tab.meta.is_none() {
-                    continue;
+        // 6) Full-text matches across open tabs + closed library index — strictly cached per
+        //    `(query, open_tabs_sig, lib_index_rev)` so repeated warm egui draws perform ZERO file I/O
+        //    and ZERO redundant matching (A38 / A52 / Q21)!
+        self.library_search_index.poll();
+        let lib_paths = self.settings.all_known_file_paths();
+        let should_refresh_idx = self.global_search_needs_index_check
+            || self
+                .global_search_last_index_check
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10));
+        if should_refresh_idx {
+            self.global_search_needs_index_check = false;
+            self.global_search_last_index_check = Some(std::time::Instant::now());
+            self.library_search_index.ensure_indexing(ctx, &lib_paths);
+        }
+        let lib_rev = self.library_search_index.revision();
+        let open_tabs_sig: Vec<(u64, usize, u64)> = self
+            .tabs
+            .iter()
+            .map(|tb| {
+                let mut text_sig = tb.flow_doc_rev.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                for (&pg, pt) in &tb.page_texts {
+                    text_sig ^= pt
+                        .text_hash
+                        .wrapping_add((pg as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
                 }
-                let doc_name = tab.display_name().to_owned();
-                let mut pages: Vec<usize> = tab.page_texts.keys().copied().collect();
-                pages.sort_unstable();
-                'tab_loop: for page in pages {
-                    if let Some(pt) = tab.page_texts.get(&page) {
-                        for (snippet, rects) in pt.search(&q_lower) {
-                            let y = rects
-                                .first()
-                                .map(|r| (r.y0 + r.y1) * 0.5)
-                                .unwrap_or(0.5);
-                            content_hits.push((tidx, doc_name.clone(), page, y, snippet));
-                            if content_hits.len() >= 24 {
-                                break 'tab_loop;
+                (tb.doc_id, tb.page_texts.len(), text_sig)
+            })
+            .collect();
+        let cache_valid = self.global_search_cache.query == q_trimmed
+            && self.global_search_cache.lib_index_rev == lib_rev
+            && self.global_search_cache.open_tabs_sig == open_tabs_sig;
+        if !cache_valid {
+            let mut computed: Vec<GlobalContentHit> = Vec::new();
+            if !q_lower.is_empty() {
+                for (tidx, tab) in self.tabs.iter().enumerate() {
+                    if tab.is_blank || tab.meta.is_none() {
+                        continue;
+                    }
+                    let doc_name = tab.display_name().to_owned();
+                    let mut pages: Vec<usize> = tab.page_texts.keys().copied().collect();
+                    pages.sort_unstable();
+                    let mut per_tab_hits = 0usize;
+                    'tab_loop: for page in pages {
+                        if let Some(pt) = tab.page_texts.get(&page) {
+                            for (snippet, rects) in pt.search(&q_lower) {
+                                let y = rects
+                                    .first()
+                                    .map(|r| (r.y0 + r.y1) * 0.5)
+                                    .unwrap_or(0.5);
+                                computed.push((Some(tidx), None, doc_name.clone(), page, y, snippet));
+                                per_tab_hits += 1;
+                                if per_tab_hits >= 3 || computed.len() >= 18 {
+                                    break 'tab_loop;
+                                }
                             }
                         }
                     }
+                    if computed.len() >= 18 {
+                        break;
+                    }
+                }
+                if computed.len() < 28 {
+                    let remaining = 28 - computed.len();
+                    let closed_hits = self.library_search_index.search_closed_books(
+                        &q_trimmed,
+                        &open_paths,
+                        |p| self.settings.display_label_for_path(p),
+                        remaining,
+                    );
+                    for h in closed_hits {
+                        computed.push((None, Some(h.path), h.doc_title, h.page, h.y_norm, h.snippet));
+                    }
                 }
             }
+            self.global_search_cache.query = q_trimmed.clone();
+            self.global_search_cache.open_tabs_sig = open_tabs_sig;
+            self.global_search_cache.lib_index_rev = lib_rev;
+            self.global_search_cache.content_hits = computed;
+            self.global_search_cache.compute_count =
+                self.global_search_cache.compute_count.wrapping_add(1);
         }
+        // Cache `lib_stats` by `(lib_rev, lib_paths.len())` so warm frames avoid 100x `Path::is_file()` syscalls (A52)!
+        if self.global_search_cache.stats_rev != lib_rev
+            || self.global_search_cache.stats_paths_len != lib_paths.len()
+        {
+            self.global_search_cache.cached_stats = self.library_search_index.stats(&lib_paths);
+            self.global_search_cache.stats_rev = lib_rev;
+            self.global_search_cache.stats_paths_len = lib_paths.len();
+        }
+        let lib_stats = self.global_search_cache.cached_stats;
+        let content_hits = self.global_search_cache.content_hits.clone();
+        let mut jump_closed_hit: Option<(PathBuf, usize, f32)> = None;
 
         egui::Area::new(Id::new("global_search_card"))
             .order(Order::Tooltip)
@@ -1224,8 +1370,11 @@ impl TocoReaderApp {
                                 }
 
                                 if !content_hits.is_empty() {
-                                    draw_group_label(ui, gs_t.group_open_doc_text);
-                                    for (tidx, doc_name, page, y, snippet) in &content_hits {
+                                    draw_group_label(
+                                        ui,
+                                        if gs_en { "Full-Text Matches" } else { "正文检索" },
+                                    );
+                                    for (opt_tidx, opt_path, doc_name, page, y, snippet) in &content_hits {
                                         let w = ui.available_width();
                                         let (r, resp) = ui.allocate_exact_size(
                                             Vec2::new(w, 48.0),
@@ -1253,10 +1402,15 @@ impl TocoReaderApp {
                                                 Color32::from_rgba_unmultiplied(245, 194, 66, 115)
                                             },
                                         );
-                                        let meta_txt = if gs_en {
-                                            format!("{doc_name}  ·  Page {}", page + 1)
+                                        let scope_tag = if opt_tidx.is_none() {
+                                            if gs_en { " · Library" } else { " · 书库" }
                                         } else {
-                                            format!("{doc_name}  ·  第 {} 页", page + 1)
+                                            ""
+                                        };
+                                        let meta_txt = if gs_en {
+                                            format!("{doc_name}  ·  Page {}{scope_tag}", page + 1)
+                                        } else {
+                                            format!("{doc_name}  ·  第 {} 页{scope_tag}", page + 1)
                                         };
                                         let shown_meta = truncate_to_width(
                                             ui.painter(),
@@ -1273,7 +1427,11 @@ impl TocoReaderApp {
                                         );
                                         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
                                         {
-                                            jump_tab_hit = Some((*tidx, *page, *y));
+                                            if let Some(tidx) = opt_tidx {
+                                                jump_tab_hit = Some((*tidx, *page, *y));
+                                            } else if let Some(p) = opt_path {
+                                                jump_closed_hit = Some((p.clone(), *page, *y));
+                                            }
                                             close_modal = true;
                                         }
                                     }
@@ -1300,6 +1458,40 @@ impl TocoReaderApp {
                                     });
                                 }
                             });
+
+                        // Whisper-quiet footer showing honest library index coverage (never claims complete when partial!)
+                        if lib_stats.total_books > 0 {
+                            hairline_h(ui, pal);
+                            let mut parts: Vec<String> = Vec::new();
+                            if is_en {
+                                parts.push(format!(
+                                    "Library index: {} / {} books",
+                                    lib_stats.indexed_books, lib_stats.total_books
+                                ));
+                                if lib_stats.partial_books > 0 {
+                                    parts.push(format!("{} indexing remaining pages", lib_stats.partial_books));
+                                }
+                                if lib_stats.scanned_books > 0 {
+                                    parts.push(format!("{} scanned/image", lib_stats.scanned_books));
+                                }
+                            } else {
+                                parts.push(format!(
+                                    "书库索引：{} / {} 本已建索引",
+                                    lib_stats.indexed_books, lib_stats.total_books
+                                ));
+                                if lib_stats.partial_books > 0 {
+                                    parts.push(format!("{} 本正在补全剩余页", lib_stats.partial_books));
+                                }
+                                if lib_stats.scanned_books > 0 {
+                                    parts.push(format!("{} 本扫描/图集", lib_stats.scanned_books));
+                                }
+                            }
+                            ui.label(
+                                RichText::new(parts.join(" · "))
+                                    .font(caption())
+                                    .color(pal.ink_muted),
+                            );
+                        }
                     });
             });
 
@@ -1317,19 +1509,19 @@ impl TocoReaderApp {
             }
         }
         if let Some((opt_tidx, opt_path, page, y, aid)) = jump_tab_anno {
+            let loc = ContentLocator::from_page_y(page, y);
             if let Some(tidx) = opt_tidx
                 && tidx < self.tabs.len()
             {
                 self.switch_to_tab(tidx);
                 let tab = &mut self.tabs[self.active_tab];
                 tab.selected_anno_id = Some(aid);
-                tab.jump_to_target_with_history(page, y);
+                tab.request_navigation(loc, NavigationPriority::ExplicitUserJump, true);
             } else if let Some(path) = opt_path {
                 self.open_file_path(path);
                 if let Some(tab) = self.current_tab_mut() {
                     tab.selected_anno_id = Some(aid);
-                    tab.pending_scroll_target = Some((page, y));
-                    tab.pending_scroll_to_page = Some(page);
+                    tab.request_navigation(loc, NavigationPriority::ExplicitUserJump, false);
                 }
             }
         }
@@ -1364,11 +1556,28 @@ impl TocoReaderApp {
                 self.switch_to_tab(tidx);
                 let tab = &mut self.tabs[self.active_tab];
                 if !q_trimmed.is_empty() {
-                    tab.search_query = q_trimmed;
+                    tab.search_query = q_trimmed.clone();
                     tab.rebuild_search_hits();
                     self.doc_find_open = true;
                 }
                 tab.jump_to_target_with_history(page, y);
+            }
+        }
+        if let Some((path, page, y)) = jump_closed_hit {
+            self.open_file_path(path);
+            let open_find = !q_trimmed.is_empty();
+            if let Some(tab) = self.current_tab_mut() {
+                if open_find {
+                    tab.search_query = q_trimmed;
+                }
+                tab.request_navigation(
+                    ContentLocator::from_page_y(page, y),
+                    NavigationPriority::ExplicitUserJump,
+                    false,
+                );
+            }
+            if open_find {
+                self.doc_find_open = true;
             }
         }
         if close_modal {
@@ -1728,9 +1937,7 @@ fn paint_highlighted_snippet(
         let mut hi = m1;
         let slice_str = |a: usize, b: usize| -> String {
             let mut s = String::new();
-            if a > 0 && !snippet.starts_with('…') {
-                s.push('…');
-            } else if a > 0 {
+            if a > 0 {
                 s.push('…');
             }
             let b0 = chars[a].0;

@@ -39,8 +39,15 @@ pub enum FlowLinkTarget {
     Uri(String),
     /// Inline footnote key resolved via `FlowDocument::footnotes` (opens quiet floating preview popover!).
     Footnote(String),
-    /// Local relative document link (e.g. Obsidian `[[Note]]` or `[link](./other.md)`).
+    /// Same-document Markdown/EPUB heading anchor (e.g. `[安装说明](#安装)` — P1-22).
+    HeadingFragment(String),
+    /// Local relative document link (e.g. Obsidian `[[Note#Section]]` or `[link](./other.md#安装)`).
     LocalFile(std::path::PathBuf),
+    /// Local relative document link WITH a heading `#fragment` target (P1-22).
+    LocalFileWithFragment {
+        path: std::path::PathBuf,
+        fragment: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -394,6 +401,7 @@ impl FlowDocument {
     }
 
     /// Extract plain text for a given logical page (used to populate `PageText` for unified Global Search).
+    #[allow(dead_code)]
     pub fn plain_text_for_page(&self, page: usize) -> String {
         let mut out = String::new();
         for blk in &self.blocks {

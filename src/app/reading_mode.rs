@@ -37,6 +37,25 @@ pub(super) struct ReadingSelection {
     pub head: FlowTextPos,
     pub dragging: bool,
     pub toolbar_anchor: Option<Pos2>,
+    /// Exact screen bounding rect covering all selected lines (used for side-avoiding note placement).
+    pub selection_rect: Option<Rect>,
+    /// Pointer release position so the initial selection capsule tracks where the user's cursor stopped.
+    pub release_pos: Option<Pos2>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadingTypoSubmenu {
+    None,
+    FontFamily,
+    LineHeight,
+    ParagraphSpacing,
+    Margins,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ReadingDockPopover {
+    Theme { anchor: Rect },
+    Typography { anchor: Rect, submenu: ReadingTypoSubmenu },
 }
 
 impl ReadingSelection {
@@ -53,18 +72,7 @@ impl ReadingSelection {
     }
 }
 
-/// Live matched annotation range inside a single `FlowBlock` (computed dynamically without re-paginating).
-#[derive(Clone, Copy, Debug)]
-struct LiveAnnoSpan {
-    anno_id: u64,
-    color: AnnoColor,
-    char_start: usize,
-    char_end: usize,
-    is_highlight: bool,
-    is_dashed_note: bool,
-    is_underline: bool,
-    is_strike: bool,
-}
+type LiveAnnoSpan = crate::annotation_resolver::ResolvedBlockSpan;
 
 /// Visible text slice geometry recorded during layout for unified hit-testing, annotation overlays & selection.
 #[derive(Clone)]
@@ -79,7 +87,8 @@ struct RenderedTextSlice {
     has_link: bool,
 }
 
-/// Pagination cache key — intentionally EXCLUDES `anno_rev` so editing notes/highlights NEVER flashes!
+/// Pagination cache key — intentionally EXCLUDES `anno_rev` AND `search_hash` so editing notes
+/// or typing in `Ctrl+F` NEVER repaginates the book (0 repaginations per keystroke — P0-04)!
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct BookLayoutKey {
     flow_rev: u64,
@@ -90,7 +99,6 @@ struct BookLayoutKey {
     para_spacing_pct: i32,
     first_line_indent: bool,
     font_family_hash: u64,
-    search_hash: u64,
     tone: u8,
 }
 
@@ -145,12 +153,38 @@ pub(super) struct CachedBookLayout {
     columns: Vec<BookColumn>,
 }
 
-/// Resolved Reading Mode palette derived strictly from `PaperTone` (serene, book-paper contrast).
+impl CachedBookLayout {
+    pub(super) fn spread_count(&self) -> usize {
+        self.columns.len().div_ceil(2).max(1)
+    }
+}
+
+/// Measured per-block height cache for Single-Column continuous Reading Mode (P0-04 virtualization).
+/// Offscreen blocks with a cached height allocate an O(1) spacer without running `layout_job`!
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SingleColCacheKey {
+    flow_rev: u64,
+    col_w_px: i32,
+    font_size_tenth: i32,
+    line_height_pct: i32,
+    para_spacing_pct: i32,
+    first_line_indent: bool,
+    font_family_hash: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct SingleColHeightCache {
+    key: SingleColCacheKey,
+    heights: Vec<Option<f32>>,
+}
+
+/// Resolved Reading Mode palette derived strictly from `PaperTone`.
+/// All neutral themes (PureWhite, SoftGray, NightInvert) use strictly pure grayscale (`R == G == B`)
+/// with zero blue tint, harmonizing seamlessly with `ThemePalette`'s neutral chrome.
 #[derive(Clone, Copy)]
 struct ReadingColors {
     paper_bg: Color32,
     spine_line: Color32,
-    spine_shadow: Color32,
     ink_primary: Color32,
     ink_secondary: Color32,
     ink_muted: Color32,
@@ -166,63 +200,65 @@ impl ReadingColors {
     fn for_tone(tone: PaperTone, pal: &ThemePalette) -> Self {
         match tone {
             PaperTone::PureWhite => Self {
-                paper_bg: Color32::from_rgb(252, 252, 250),
-                spine_line: Color32::from_black_alpha(18),
-                spine_shadow: Color32::from_black_alpha(10),
-                ink_primary: Color32::from_rgb(26, 26, 28),
-                ink_secondary: Color32::from_rgb(82, 82, 88),
-                ink_muted: Color32::from_rgb(138, 138, 144),
-                code_bg: Color32::from_rgb(243, 243, 244),
-                quote_bar: Color32::from_rgb(196, 198, 204),
-                table_header_bg: Color32::from_rgb(244, 244, 246),
-                divider: Color32::from_black_alpha(18),
+                paper_bg: Color32::from_gray(252),
+                spine_line: Color32::from_black_alpha(16),
+                ink_primary: Color32::from_gray(26),
+                ink_secondary: Color32::from_gray(84),
+                ink_muted: Color32::from_gray(138),
+                code_bg: Color32::from_gray(244),
+                quote_bar: Color32::from_gray(196),
+                table_header_bg: Color32::from_gray(244),
+                divider: Color32::from_black_alpha(16),
                 search_hl: Color32::from_rgba_unmultiplied(255, 214, 64, 115),
                 dark_paper: false,
             },
             PaperTone::WarmPaper => Self {
                 paper_bg: Color32::from_rgb(248, 243, 231),
-                spine_line: Color32::from_rgba_unmultiplied(110, 88, 56, 26),
-                spine_shadow: Color32::from_rgba_unmultiplied(92, 72, 42, 12),
+                spine_line: Color32::from_rgba_unmultiplied(110, 88, 56, 22),
                 ink_primary: Color32::from_rgb(44, 35, 24),
                 ink_secondary: Color32::from_rgb(102, 86, 66),
                 ink_muted: Color32::from_rgb(148, 132, 110),
                 code_bg: Color32::from_rgb(239, 231, 214),
                 quote_bar: Color32::from_rgb(194, 178, 152),
                 table_header_bg: Color32::from_rgb(240, 233, 218),
-                divider: Color32::from_rgba_unmultiplied(92, 74, 48, 24),
+                divider: Color32::from_rgba_unmultiplied(92, 74, 48, 22),
                 search_hl: Color32::from_rgba_unmultiplied(245, 198, 56, 120),
                 dark_paper: false,
             },
             PaperTone::SoftGray => Self {
-                paper_bg: Color32::from_rgb(236, 238, 240),
-                spine_line: Color32::from_black_alpha(20),
-                spine_shadow: Color32::from_black_alpha(10),
-                ink_primary: Color32::from_rgb(30, 32, 35),
-                ink_secondary: Color32::from_rgb(84, 88, 94),
-                ink_muted: Color32::from_rgb(128, 132, 138),
-                code_bg: Color32::from_rgb(226, 228, 231),
-                quote_bar: Color32::from_rgb(176, 180, 186),
-                table_header_bg: Color32::from_rgb(228, 230, 233),
-                divider: Color32::from_black_alpha(20),
+                paper_bg: Color32::from_gray(238),
+                spine_line: Color32::from_black_alpha(18),
+                ink_primary: Color32::from_gray(30),
+                ink_secondary: Color32::from_gray(86),
+                ink_muted: Color32::from_gray(130),
+                code_bg: Color32::from_gray(228),
+                quote_bar: Color32::from_gray(178),
+                table_header_bg: Color32::from_gray(230),
+                divider: Color32::from_black_alpha(18),
                 search_hl: Color32::from_rgba_unmultiplied(255, 214, 64, 110),
                 dark_paper: false,
             },
             PaperTone::NightInvert => Self {
-                paper_bg: Color32::from_rgb(24, 25, 28),
-                spine_line: Color32::from_white_alpha(18),
-                spine_shadow: Color32::from_black_alpha(38),
-                ink_primary: Color32::from_rgb(218, 220, 225),
-                ink_secondary: Color32::from_rgb(154, 158, 166),
-                ink_muted: Color32::from_rgb(108, 112, 120),
-                code_bg: Color32::from_rgb(34, 36, 41),
-                quote_bar: Color32::from_rgb(76, 80, 88),
-                table_header_bg: Color32::from_rgb(32, 34, 39),
-                divider: Color32::from_white_alpha(15),
+                // Deep pure neutral charcoal (#141414), subtly lifted above #0D0D0D canvas, zero blue cast!
+                paper_bg: Color32::from_gray(20),
+                spine_line: Color32::from_white_alpha(14),
+                ink_primary: Color32::from_gray(222),
+                ink_secondary: Color32::from_gray(158),
+                ink_muted: Color32::from_gray(112),
+                code_bg: Color32::from_gray(28),
+                quote_bar: Color32::from_gray(74),
+                table_header_bg: Color32::from_gray(26),
+                divider: Color32::from_white_alpha(14),
                 search_hl: with_alpha_factor(pal.brand_accent, 0.44),
                 dark_paper: true,
             },
         }
     }
+}
+
+/// Single source of truth for paragraph gap in Two-Column pagination AND rendering (prevents bottom-line clipping!).
+fn two_col_para_gap(typo: &crate::settings::ReadingTypography) -> f32 {
+    (typo.font_size * 0.48 * typo.paragraph_spacing.clamp(0.6, 1.6)).clamp(5.0, 24.0)
 }
 
 #[derive(Clone, Copy)]
@@ -242,7 +278,7 @@ struct SelectionMarkupAction {
     color: AnnoColor,
     style: ReadingMarkupStyle,
     open_note_editor: bool,
-    anchor_pos: Pos2,
+    passage_rect: Rect,
 }
 
 impl DocTab {
@@ -267,6 +303,8 @@ impl DocTab {
                 blocks.push(FlowBlock::PageMarker { page: pg });
             }
         }
+        // Stitch sentences split across consecutive PDF page boundaries into continuous Word-like paragraphs!
+        crate::flow_doc::pdf_reflow::merge_cross_page_paragraphs(&mut blocks);
         let mut doc = FlowDocument {
             title: meta.title.clone().or_else(|| Some(meta.display_name.clone())),
             author: meta.author.clone(),
@@ -278,9 +316,11 @@ impl DocTab {
             page_to_block: Vec::new(),
         };
         doc.rebuild_page_index();
-        self.flow_doc = Some(doc);
+        self.flow_doc = Some(Arc::new(doc));
         self.flow_doc_rev = self.flow_doc_rev.wrapping_add(1);
+        self.annotation_resolver.invalidate();
         self.reading_layout_cache = None;
+        self.single_col_heights = None;
         self.pdf_flow_dirty = false;
     }
 
@@ -334,6 +374,8 @@ impl TocoReaderApp {
         self.reading_selection = None;
         self.reading_drag_origin = None;
         self.reading_inspect_anno = None;
+        self.reading_focus_note_id = None;
+        self.reading_dock_popover = None;
         self.reading_hovered_anno = None;
         self.reading_footnote_preview = None;
         self.immersive_engaged = false;
@@ -344,6 +386,8 @@ impl TocoReaderApp {
                 let anchor_y = tab.current_view_top_y_norm();
                 let cur_pg = tab.current_page.min(page_count.saturating_sub(1));
                 tab.reading_mode = true;
+                tab.return_prompt = None;
+                tab.reading_zoom_anchor = None;
                 tab.pending_flow_sync = Some((cur_pg, anchor_y));
                 tab.pdf_flow_dirty = true;
                 tab.reading_layout_cache = None;
@@ -361,6 +405,8 @@ impl TocoReaderApp {
             } else {
                 let (pg, y_norm) = tab.last_flow_anchor;
                 tab.reading_mode = false;
+                tab.return_prompt = None;
+                tab.reading_zoom_anchor = None;
                 tab.jump_to_target(pg.min(page_count.saturating_sub(1)), y_norm);
             }
         }
@@ -443,17 +489,44 @@ impl TocoReaderApp {
             return;
         };
 
-        let search_q = self.tabs[self.active_tab].search_query.trim().to_lowercase();
-        let annos_snapshot = self.tabs[self.active_tab].annotations.items.clone();
+        let search_q = self.tabs[self.active_tab].search_query.trim().to_owned();
         let flow_rev = self.tabs[self.active_tab].flow_doc_rev;
+        // Resolve all annotations once per `(flow_rev, anno_rev)` via drift-proof `AnnotationResolverCache` (P0-03 & P0-04)!
+        {
+            let tab = &mut self.tabs[self.active_tab];
+            let reflowed_set: HashSet<usize> = tab.pdf_reflow_pages.keys().copied().collect();
+            let anno_rev = tab.annotations.revision;
+            tab.annotation_resolver.ensure_resolved(
+                &flow,
+                flow_rev,
+                &tab.annotations.items,
+                anno_rev,
+                is_pdf,
+                &reflowed_set,
+            );
+        }
+        let pending_nav_dest = self.tabs[self.active_tab]
+            .pending_nav
+            .as_ref()
+            .map(|n| n.destination.clone());
         let pending_sync = self.tabs[self.active_tab].pending_flow_sync;
-        let target_block_idx = pending_sync.and_then(|(pg, yn)| {
-            if is_pdf && !self.tabs[self.active_tab].pdf_reflow_pages.contains_key(&pg) {
+        let target_pos: Option<(usize, usize)> = if let Some(ref dest) = pending_nav_dest {
+            if is_pdf && !self.tabs[self.active_tab].pdf_reflow_pages.contains_key(&dest.page) {
                 None
             } else {
-                flow.block_for_page_y(pg, yn)
+                crate::locator::resolve_locator_in_flow(&flow, dest)
             }
-        });
+        } else {
+            pending_sync.and_then(|(pg, yn)| {
+                if is_pdf && !self.tabs[self.active_tab].pdf_reflow_pages.contains_key(&pg) {
+                    None
+                } else {
+                    flow.block_for_page_y(pg, yn).map(|bi| (bi, 0))
+                }
+            })
+        };
+        let target_block_idx = target_pos.map(|(bi, _)| bi);
+        let target_char_offset = target_pos.map_or(0, |(_, c)| c);
         let clear_sync = target_block_idx.is_some();
 
         let mut req_reflow_pages: Vec<usize> = Vec::new();
@@ -463,14 +536,17 @@ impl TocoReaderApp {
         let mut jump_to_block: Option<usize> = None;
         let mut jump_to_page: Option<(usize, f32)> = None;
         let mut open_uri: Option<String> = None;
-        let mut open_local_file: Option<PathBuf> = None;
+        let mut open_local_file: Option<(PathBuf, Option<String>)> = None;
         let mut open_footnote: Option<(String, Pos2)> = None;
         let mut trigger_immersive = false;
+        let mut suppress_locator_writeback = false;
+        let mut pill_bounds_rect = ctx.content_rect();
         let mut visible_pages_range: (usize, usize) = (
             self.tabs[self.active_tab].current_page,
             self.tabs[self.active_tab].current_page,
         );
         let mut first_visible_anchor: Option<(usize, f32)> = None;
+        let mut first_visible_block: Option<(usize, usize)> = None;
         let mut rendered_slices: Vec<RenderedTextSlice> = Vec::new();
         // Map `anno_id -> vertical screen Y` so right-margin notes align 1:1 with their passage!
         let mut anno_screen_y: HashMap<u64, f32> = HashMap::new();
@@ -509,6 +585,7 @@ impl TocoReaderApp {
                     full_rect.min,
                     Pos2::new(full_rect.right() - two_col_margin_w, full_rect.bottom()),
                 );
+                pill_bounds_rect = book_rect;
                 let mut single_col_right_edge = book_rect.right();
 
                 if is_pdf
@@ -547,7 +624,6 @@ impl TocoReaderApp {
                         para_spacing_pct: (typo.paragraph_spacing * 100.0).round() as i32,
                         first_line_indent: typo.first_line_indent,
                         font_family_hash: hash_str(typo.resolved_font_family()),
-                        search_hash: hash_str(&search_q),
                         tone: tone as u8,
                     };
 
@@ -557,12 +633,29 @@ impl TocoReaderApp {
                         .is_none_or(|c| c.key != layout_key);
 
                     if needs_rebuild {
-                        let prev_block = self.tabs[self.active_tab]
-                            .reading_layout_cache
-                            .as_ref()
-                            .and_then(|c| {
-                                let col_i = self.tabs[self.active_tab].reading_spread_idx * 2;
-                                c.columns.get(col_i).map(|col| col.first_block)
+                        // Drift-proof sticky zoom anchor:
+                        // During rapid/repeated zoom in & out, ALWAYS resolve against the EXACT original
+                        // top `(block_idx, char_offset)` captured at the start of the zoom burst — NEVER
+                        // ratchet backward when an odd-column landing temporarily shifts `left_col.first_block`!
+                        let existing_sticky = self.tabs[self.active_tab]
+                            .reading_zoom_anchor
+                            .filter(|&(_, _, ts)| (now_t - ts).abs() < 1.6)
+                            .map(|(b, c, _)| (b, c));
+                        let prev_pos: Option<(usize, usize)> = existing_sticky
+                            .or_else(|| {
+                                self.tabs[self.active_tab]
+                                    .current_locator
+                                    .as_ref()
+                                    .and_then(|loc| crate::locator::resolve_locator_in_flow(&flow, loc))
+                            })
+                            .or_else(|| {
+                                self.tabs[self.active_tab]
+                                    .reading_layout_cache
+                                    .as_ref()
+                                    .and_then(|c| {
+                                        let col_i = self.tabs[self.active_tab].reading_spread_idx * 2;
+                                        c.columns.get(col_i).map(first_block_and_char_of_column)
+                                    })
                             });
                         let columns = paginate_flow_document(
                             &ctx,
@@ -572,36 +665,40 @@ impl TocoReaderApp {
                             &typo,
                             &rc,
                             pal.accent_ink,
-                            &search_q,
+                            "",
                         );
                         let new_spread_count = columns.len().div_ceil(2).max(1);
                         let tab = &mut self.tabs[self.active_tab];
-                        if let Some(pb) = prev_block
+                        if let Some((pb, pc)) = prev_pos
                             && target_block_idx.is_none()
                         {
-                            let col_pos = columns
-                                .iter()
-                                .position(|c| c.slices.iter().any(|s| s.block_idx() >= pb))
-                                .unwrap_or(0);
+                            let col_pos = find_column_for_block_char(&columns, pb, pc);
                             tab.reading_spread_idx = (col_pos / 2).min(new_spread_count - 1);
+                            tab.reading_zoom_anchor = Some((pb, pc, now_t));
+                            suppress_locator_writeback = true;
                         } else {
                             tab.reading_spread_idx =
                                 tab.reading_spread_idx.min(new_spread_count - 1);
+                            tab.reading_zoom_anchor = None;
                         }
                         tab.reading_layout_cache = Some(CachedBookLayout {
                             key: layout_key,
                             columns,
                         });
                     }
+                    // Keep `current_locator` protected while sticky zoom anchor is hot (cleared on any manual turn/jump)
+                    if self.tabs[self.active_tab]
+                        .reading_zoom_anchor
+                        .is_some_and(|(_, _, ts)| (now_t - ts).abs() < 1.6)
+                    {
+                        suppress_locator_writeback = true;
+                    }
 
                     if let Some(t_bi) = target_block_idx
                         && let Some(cache) = &self.tabs[self.active_tab].reading_layout_cache
                     {
-                        let col_pos = cache
-                            .columns
-                            .iter()
-                            .position(|c| c.slices.iter().any(|s| s.block_idx() >= t_bi))
-                            .unwrap_or(0);
+                        let col_pos =
+                            find_column_for_block_char(&cache.columns, t_bi, target_char_offset);
                         let max_sp = cache.columns.len().div_ceil(2).saturating_sub(1);
                         self.tabs[self.active_tab].reading_spread_idx = (col_pos / 2).min(max_sp);
                     }
@@ -623,6 +720,7 @@ impl TocoReaderApp {
                         .is_some_and(|s| s.dragging);
                     let overlay_blocking = self.has_blocking_overlay()
                         || self.toolbar_dropdown.is_some()
+                        || self.reading_dock_popover.is_some()
                         || self.reading_inspect_anno.is_some()
                         || self.reading_footnote_preview.is_some()
                         || is_dragging_sel;
@@ -644,25 +742,44 @@ impl TocoReaderApp {
                             .input(|i| i.pointer.hover_pos())
                             .is_some_and(|p| book_rect.contains(p));
                         if hover_in_book && turn_delta == 0 {
-                            let wheel_y = ctx.input(|i| {
-                                if i.modifiers.ctrl || i.modifiers.command {
-                                    0.0
-                                } else {
-                                    i.smooth_scroll_delta.y
+                            let (ctrl_held, wheel_y) = ctx.input(|i| {
+                                let c = i.modifiers.ctrl || i.modifiers.command;
+                                let mut dy = 0.0f32;
+                                if !c {
+                                    for ev in &i.events {
+                                        if let egui::Event::MouseWheel {
+                                            unit,
+                                            delta,
+                                            modifiers,
+                                            ..
+                                        } = ev
+                                            && !(modifiers.ctrl || modifiers.command)
+                                        {
+                                            dy += match unit {
+                                                egui::MouseWheelUnit::Point => delta.y,
+                                                egui::MouseWheelUnit::Line => delta.y * 40.0,
+                                                egui::MouseWheelUnit::Page => delta.y * 120.0,
+                                            };
+                                        }
+                                    }
                                 }
+                                (c, dy)
                             });
-                            if wheel_y.abs() > 0.1 {
+                            let recent_zoom = (now_t - self.last_wheel_zoom_time) < 0.28;
+                            if ctrl_held || recent_zoom {
+                                self.tabs[self.active_tab].reading_wheel_accum = 0.0;
+                            } else if wheel_y.abs() > 0.1 {
                                 let tab = &mut self.tabs[self.active_tab];
                                 tab.reading_wheel_accum += wheel_y;
-                                if tab.reading_wheel_accum <= -42.0 {
+                                if tab.reading_wheel_accum <= -38.0 {
                                     turn_delta = 1;
                                     tab.reading_wheel_accum = 0.0;
-                                } else if tab.reading_wheel_accum >= 42.0 {
+                                } else if tab.reading_wheel_accum >= 38.0 {
                                     turn_delta = -1;
                                     tab.reading_wheel_accum = 0.0;
                                 }
                             } else {
-                                self.tabs[self.active_tab].reading_wheel_accum *= 0.82;
+                                self.tabs[self.active_tab].reading_wheel_accum *= 0.78;
                             }
                         }
                     }
@@ -748,9 +865,13 @@ impl TocoReaderApp {
                             let tab = &mut self.tabs[self.active_tab];
                             tab.reading_spread_idx = next;
                             tab.reading_spread_anim = (turn_delta as f32, now_t);
+                            tab.reading_zoom_anchor = None;
+                            tab.observe_return_prompt_activity(0.0, turn_delta, now_t);
+                            suppress_locator_writeback = false;
                             self.reading_selection = None;
                             self.reading_drag_origin = None;
                             self.reading_inspect_anno = None;
+                            self.reading_dock_popover = None;
                             self.reading_footnote_preview = None;
                             trigger_immersive = true;
                             ctx.request_repaint();
@@ -789,6 +910,7 @@ impl TocoReaderApp {
                         .map_or(left_col.last_page, |rc_col| rc_col.last_page);
                     visible_pages_range = (spread_first_pg, spread_last_pg);
                     first_visible_anchor = Some((left_col.first_page, left_col.first_y_norm));
+                    first_visible_block = Some(first_block_and_char_of_column(&left_col));
 
                     if is_pdf {
                         let prefetch_end = (spread_last_pg + 4).min(flow.page_count.saturating_sub(1));
@@ -801,30 +923,9 @@ impl TocoReaderApp {
                         }
                     }
 
-                    // 1) Delicate center book-spine crease
-                    let spine_x = (spread_left + col_w + spine_gap * 0.5).round() + 0.5;
+                    // 1) Whisper-thin full-bleed center hairline (no boxy bordered card, no faux-book shadows!)
                     let p = ui.painter();
-                    for step in 0..5 {
-                        let dist = step as f32 * 2.2;
-                        let a = (1.0 - step as f32 / 5.0) * 0.55;
-                        let col = with_alpha_factor(rc.spine_shadow, a);
-                        p.rect_filled(
-                            Rect::from_min_max(
-                                Pos2::new(spine_x - dist - 2.2, col_top - 4.0),
-                                Pos2::new(spine_x - dist, col_top + col_h + 4.0),
-                            ),
-                            CornerRadius::ZERO,
-                            col,
-                        );
-                        p.rect_filled(
-                            Rect::from_min_max(
-                                Pos2::new(spine_x + dist, col_top - 4.0),
-                                Pos2::new(spine_x + dist + 2.2, col_top + col_h + 4.0),
-                            ),
-                            CornerRadius::ZERO,
-                            col,
-                        );
-                    }
+                    let spine_x = (spread_left + col_w + spine_gap * 0.5).round() + 0.5;
                     p.line_segment(
                         [
                             Pos2::new(spine_x, col_top - 4.0),
@@ -833,7 +934,7 @@ impl TocoReaderApp {
                         Stroke::new(crate::theme::HAIRLINE_WIDTH, rc.spine_line),
                     );
 
-                    // 2) Quiet Book Running Header
+                    // 2) Quiet Book Running Header (deduplicated — never repeats book title on both sides!)
                     let hdr_y = book_rect.top() + top_pad + header_h * 0.36;
                     let book_title = flow
                         .title
@@ -848,14 +949,13 @@ impl TocoReaderApp {
                         caption(),
                         with_alpha_factor(rc.ink_muted, 0.72),
                     );
-                    let chap_lbl = find_chapter_title_for_page(&flow, spread_first_pg)
-                        .unwrap_or_else(|| {
-                            if is_en {
-                                format!("Page {}", spread_first_pg + 1)
-                            } else {
-                                format!("第 {} 页", spread_first_pg + 1)
-                            }
-                        });
+                    let chap_lbl = resolve_running_header_right(
+                        &flow,
+                        book_title,
+                        spread_first_pg,
+                        is_pdf,
+                        is_en,
+                    );
                     let chap_clipped =
                         truncate_to_width(p, &chap_lbl, &caption(), col_w * 0.82);
                     let right_edge_x = spread_left + spread_total_w;
@@ -914,7 +1014,6 @@ impl TocoReaderApp {
                                     &rc,
                                     &typo,
                                     &flow,
-                                    &annos_snapshot,
                                     col_data,
                                     col_rect,
                                     is_pdf,
@@ -932,17 +1031,17 @@ impl TocoReaderApp {
                         );
                     }
 
-                    // 4) Whisper-Quiet Bottom Folio + Hover-Revealed Interactive Progress Scrubber
+                    // 4) Whisper-Quiet Bottom Folio + Hover-Revealed Scrubber + Quiet Bottom Reading Dock
                     let foot_y = book_rect.bottom() - bot_pad - footer_h * 0.36;
                     let progress = ((active_spread + 1) as f32 / total_spreads as f32).clamp(0.0, 1.0);
                     let foot_zone = Rect::from_min_max(
                         Pos2::new(spread_left, book_rect.bottom() - bot_pad - footer_h),
                         Pos2::new(spread_left + spread_total_w, book_rect.bottom()),
                     );
-                    let scrub_bar_y = book_rect.bottom() - bot_pad - footer_h + 12.0;
+                    let scrub_bar_y = book_rect.bottom() - bot_pad - footer_h + 10.0;
                     let scrub_hit = Rect::from_min_max(
-                        Pos2::new(spread_left, scrub_bar_y - 9.0),
-                        Pos2::new(spread_left + spread_total_w, scrub_bar_y + 9.0),
+                        Pos2::new(spread_left, scrub_bar_y - 8.0),
+                        Pos2::new(spread_left + spread_total_w, scrub_bar_y + 8.0),
                     );
                     let scrub_resp = ui.interact(
                         scrub_hit,
@@ -993,8 +1092,11 @@ impl TocoReaderApp {
                                 let tab = &mut self.tabs[self.active_tab];
                                 tab.reading_spread_idx = target_sp;
                                 tab.reading_spread_anim = (0.0, 0.0);
+                                tab.reading_zoom_anchor = None;
+                                suppress_locator_writeback = false;
                                 self.reading_selection = None;
                                 self.reading_inspect_anno = None;
+                                self.reading_dock_popover = None;
                                 self.reading_footnote_preview = None;
                                 ctx.request_repaint();
                             }
@@ -1015,60 +1117,36 @@ impl TocoReaderApp {
                             (progress * 100.0).round() as i32
                         )
                     };
-                    ui.painter().text(
-                        Pos2::new(book_rect.center().x, foot_y),
-                        Align2::CENTER_CENTER,
-                        folio,
-                        tabular_caption(),
-                        with_alpha_factor(rc.ink_muted, if hover_footer { 0.92 } else { 0.62 }),
+                    self.render_reading_bottom_bar(
+                        ui,
+                        &ctx,
+                        pal,
+                        &rc,
+                        doc_id,
+                        spread_left,
+                        right_edge_x,
+                        foot_y,
+                        &folio,
+                        hover_footer,
+                        is_pdf,
+                        is_en,
+                        spread_first_pg,
+                        left_col.first_y_norm,
+                        &mut jump_to_original,
                     );
-
-                    if is_pdf {
-                        let pdf_lbl = if is_en {
-                            format!("Original P.{}", spread_first_pg + 1)
-                        } else {
-                            format!("原版 P.{}", spread_first_pg + 1)
-                        };
-                        let tw = ui
-                            .painter()
-                            .layout_no_wrap(pdf_lbl.clone(), tabular_caption(), rc.ink_muted)
-                            .size()
-                            .x;
-                        let pr = Rect::from_min_size(
-                            Pos2::new(right_edge_x - tw - 12.0, foot_y - 11.0),
-                            Vec2::new(tw + 12.0, 22.0),
-                        );
-                        let presp = ui
-                            .interact(pr, Id::new(("rm_orig_jump", doc_id)), Sense::click())
-                            .on_hover_cursor(CursorIcon::PointingHand);
-                        if presp.hovered() {
-                            ui.painter().rect_filled(pr, MICRO_RADIUS, rc.divider);
-                        }
-                        ui.painter().text(
-                            pr.center(),
-                            Align2::CENTER_CENTER,
-                            pdf_lbl,
-                            tabular_caption(),
-                            if presp.hovered() {
-                                pal.accent_ink
-                            } else {
-                                with_alpha_factor(rc.ink_muted, 0.82)
-                            },
-                        );
-                        if presp.clicked() {
-                            jump_to_original = Some((spread_first_pg, left_col.first_y_norm));
-                        }
-                    }
                 } else {
                     // =============================================================
-                    // SINGLE-COLUMN CONTINUOUS BOOK FLOW (Full-Bleed Paper)
+                    // SINGLE-COLUMN FULL-BLEED EDITORIAL FLOW (Zero borders, calm neutral canvas + O(visible) cache)
                     // =============================================================
-                    let min_side = (36.0 * typo.page_margin.clamp(0.6, 1.45)).round();
+                    // Root-cause fix: clear Two-Column cache immediately upon entering Single-Column so
+                    // toolbar `<`/`>` and keyboard stepping ALWAYS operate in Single-Column mode!
+                    let switched_from_two_col =
+                        self.tabs[self.active_tab].reading_layout_cache.take().is_some();
+
+                    let min_side = (48.0 * typo.page_margin.clamp(0.6, 1.45)).round();
                     let col_w = typo
                         .column_width
-                        .clamp(440.0, (book_rect.width() - min_side * 2.0).max(280.0));
-                    // When RightMargin is active on a moderate window, gently offset the column slightly
-                    // left so there is room for per-paragraph right-margin notes without layout jitter!
+                        .clamp(460.0, (book_rect.width() - min_side * 2.0).max(280.0));
                     let natural_pad = ((book_rect.width() - col_w) * 0.5).max(min_side);
                     let side_pad = if want_margin
                         && natural_pad < 228.0
@@ -1080,66 +1158,270 @@ impl TocoReaderApp {
                     };
                     single_col_right_edge = book_rect.left() + side_pad + col_w;
 
+                    // Quiet editorial running header directly on the full-bleed surface (zero box border!)
+                    let sc_header_h = 34.0f32;
+                    let sc_footer_h = 38.0f32;
+                    let sc_header_r = Rect::from_min_max(
+                        book_rect.min,
+                        Pos2::new(book_rect.right(), book_rect.top() + sc_header_h),
+                    );
+                    let sc_body_r = Rect::from_min_max(
+                        Pos2::new(book_rect.left(), sc_header_r.bottom()),
+                        Pos2::new(
+                            book_rect.right(),
+                            (book_rect.bottom() - sc_footer_h).max(sc_header_r.bottom() + 80.0),
+                        ),
+                    );
+                    {
+                        let p = ui.painter();
+                        let hdr_left = book_rect.left() + side_pad;
+                        let hdr_right = hdr_left + col_w;
+                        let hdr_y = sc_header_r.center().y + 1.0;
+                        let book_title = flow
+                            .title
+                            .as_deref()
+                            .unwrap_or_else(|| self.tabs[self.active_tab].display_name());
+                        let title_clipped =
+                            truncate_to_width(p, book_title, &caption(), (col_w * 0.56).max(90.0));
+                        p.text(
+                            Pos2::new(hdr_left, hdr_y),
+                            Align2::LEFT_CENTER,
+                            title_clipped,
+                            caption(),
+                            with_alpha_factor(rc.ink_muted, 0.78),
+                        );
+                        let cur_pg = self.tabs[self.active_tab].current_page;
+                        let chap_lbl = resolve_running_header_right(
+                            &flow,
+                            book_title,
+                            cur_pg,
+                            is_pdf,
+                            is_en,
+                        );
+                        let is_bm = self.tabs[self.active_tab]
+                            .annotations
+                            .has_bookmark_on_page(cur_pg);
+                        let bm_off = if is_bm { 18.0 } else { 0.0 };
+                        let chap_clipped = truncate_to_width(
+                            p,
+                            &chap_lbl,
+                            &caption(),
+                            (col_w * 0.40 - bm_off).max(60.0),
+                        );
+                        p.text(
+                            Pos2::new(hdr_right - bm_off, hdr_y),
+                            Align2::RIGHT_CENTER,
+                            chap_clipped,
+                            caption(),
+                            with_alpha_factor(rc.ink_muted, 0.78),
+                        );
+                        if is_bm {
+                            paint_icon_solid(
+                                p,
+                                Rect::from_center_size(
+                                    Pos2::new(hdr_right - 6.5, hdr_y),
+                                    Vec2::splat(12.0),
+                                ),
+                                Icon::Bookmark,
+                                pal.accent_ink,
+                            );
+                        }
+                        p.line_segment(
+                            [
+                                Pos2::new(hdr_left, sc_header_r.bottom() - 0.5),
+                                Pos2::new(hdr_right, sc_header_r.bottom() - 0.5),
+                            ],
+                            Stroke::new(crate::theme::HAIRLINE_WIDTH, with_alpha_factor(rc.divider, 0.75)),
+                        );
+                    }
+
+                    // Ensure per-block single-column height cache matches current typography & width (P0-04).
+                    // When font size / typography changes (or after switching from Two-Column), re-anchor to
+                    // `current_locator` so zooming NEVER jumps to a different page!
+                    let sc_key = SingleColCacheKey {
+                        flow_rev,
+                        col_w_px: col_w.round() as i32,
+                        font_size_tenth: (typo.font_size * 10.0).round() as i32,
+                        line_height_pct: (typo.line_height * 100.0).round() as i32,
+                        para_spacing_pct: (typo.paragraph_spacing * 100.0).round() as i32,
+                        first_line_indent: typo.first_line_indent,
+                        font_family_hash: hash_str(typo.resolved_font_family()),
+                    };
+                    let had_prev_sc = self.tabs[self.active_tab].single_col_heights.is_some();
+                    let sc_layout_changed = self.tabs[self.active_tab]
+                        .single_col_heights
+                        .as_ref()
+                        .is_none_or(|c| c.key != sc_key || c.heights.len() != flow.blocks.len());
+                    if sc_layout_changed {
+                        self.tabs[self.active_tab].single_col_heights = Some(SingleColHeightCache {
+                            key: sc_key,
+                            heights: vec![None; flow.blocks.len()],
+                        });
+                    }
+                    let reanchor_pos: Option<(usize, usize)> = if (switched_from_two_col
+                        || (had_prev_sc && sc_layout_changed))
+                        && target_block_idx.is_none()
+                    {
+                        let sticky = self.tabs[self.active_tab]
+                            .reading_zoom_anchor
+                            .filter(|&(_, _, ts)| (now_t - ts).abs() < 1.6)
+                            .map(|(b, c, _)| (b, c));
+                        let pos = sticky.or_else(|| {
+                            self.tabs[self.active_tab]
+                                .current_locator
+                                .as_ref()
+                                .and_then(|loc| crate::locator::resolve_locator_in_flow(&flow, loc))
+                        });
+                        if let Some((pb, pc)) = pos {
+                            self.tabs[self.active_tab].reading_zoom_anchor = Some((pb, pc, now_t));
+                            // Protect `current_locator` for 2 frames while `scroll_to_rect` settles!
+                            self.tabs[self.active_tab].reading_anchor_lock_frames = 2;
+                        }
+                        pos
+                    } else {
+                        None
+                    };
+                    let sc_sync_block = target_block_idx.or_else(|| reanchor_pos.map(|(bi, _)| bi));
+                    let sc_sync_char = if target_block_idx.is_some() {
+                        target_char_offset
+                    } else {
+                        reanchor_pos.map_or(0, |(_, c)| c)
+                    };
+                    if sc_sync_block.is_some() {
+                        self.tabs[self.active_tab].reading_anchor_lock_frames =
+                            self.tabs[self.active_tab].reading_anchor_lock_frames.max(2);
+                        suppress_locator_writeback = true;
+                    } else if self.tabs[self.active_tab].reading_anchor_lock_frames > 0 {
+                        self.tabs[self.active_tab].reading_anchor_lock_frames -= 1;
+                        suppress_locator_writeback = true;
+                    }
+                    if self.tabs[self.active_tab]
+                        .reading_zoom_anchor
+                        .is_some_and(|(_, _, ts)| (now_t - ts).abs() < 1.6)
+                    {
+                        suppress_locator_writeback = true;
+                    }
+
+                    // Prevent egui's `ScrollArea` from leaking Ctrl+Wheel zoom inertia into vertical scroll!
+                    let suppress_sc_wheel = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command)
+                        || (now_t - self.last_wheel_zoom_time) < 0.22;
+                    if suppress_sc_wheel {
+                        ctx.input_mut(|i| {
+                            i.smooth_scroll_delta = Vec2::ZERO;
+                        });
+                    }
+
+                    self.tabs[self.active_tab].last_reading_viewport_h = sc_body_r.height().max(240.0);
+                    let scroll_delta_req =
+                        std::mem::take(&mut self.tabs[self.active_tab].pending_reading_scroll_delta);
+                    let explicit_scroll_y = self.tabs[self.active_tab].pending_reading_scroll_y.take();
+                    // Handle PageUp / PageDown / Space / ArrowLeft / ArrowRight in Single-Column mode
+                    let kb_scroll_delta = if !ctx.egui_wants_keyboard_input()
+                        && !self.has_blocking_overlay()
+                        && self.toolbar_dropdown.is_none()
+                        && self.reading_dock_popover.is_none()
+                        && self.reading_inspect_anno.is_none()
+                    {
+                        let step = (sc_body_r.height() * 0.88).max(200.0);
+                        ctx.input(|i| {
+                            if i.key_pressed(Key::PageDown)
+                                || i.key_pressed(Key::ArrowRight)
+                                || (i.key_pressed(Key::Space) && !i.modifiers.shift)
+                            {
+                                step
+                            } else if i.key_pressed(Key::PageUp)
+                                || i.key_pressed(Key::ArrowLeft)
+                                || (i.key_pressed(Key::Space) && i.modifiers.shift)
+                            {
+                                -step
+                            } else {
+                                0.0
+                            }
+                        })
+                    } else {
+                        0.0
+                    };
+                    let total_delta = scroll_delta_req + kb_scroll_delta;
+                    let apply_scroll_y = if sc_sync_block.is_some() {
+                        None
+                    } else {
+                        explicit_scroll_y.or_else(|| {
+                            (total_delta.abs() > 0.5).then(|| {
+                                (self.tabs[self.active_tab].reading_scroll_y + total_delta).max(0.0)
+                            })
+                        })
+                    };
+
                     ui.scope_builder(
                         egui::UiBuilder::new()
                             .id_salt(("rm_single_host", doc_id))
-                            .max_rect(book_rect)
+                            .max_rect(sc_body_r)
                             .layout(Layout::top_down(Align::Min)),
                         |ui| {
-                            let scroll_out = ScrollArea::vertical()
+                            let mut sa = ScrollArea::vertical()
                                 .id_salt(("reading_mode_scroll", doc_id))
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.add_space(30.0);
+                                .animated(false)
+                                .auto_shrink([false, false]);
+                            if let Some(sy_target) = apply_scroll_y {
+                                sa = sa.vertical_scroll_offset(sy_target);
+                            }
+                            let scroll_out = sa.show(ui, |ui| {
+                                    ui.add_space(34.0);
                                     ui.horizontal(|ui| {
                                         ui.add_space(side_pad);
                                         ui.vertical(|ui| {
                                             ui.set_width(col_w);
                                             let para_gap_s = (typo.font_size
-                                                * 0.68
+                                                * 0.72
                                                 * typo.paragraph_spacing.clamp(0.6, 1.6))
-                                            .clamp(6.0, 32.0);
+                                            .clamp(8.0, 34.0);
                                             ui.spacing_mut().item_spacing = Vec2::new(6.0, para_gap_s);
 
+                                            // Editorial Title Page Opener (centered display title, quiet author, delicate rule ornament)
                                             if !is_pdf
                                                 && let Some(ref title) = flow.title
                                                 && !title.trim().is_empty()
                                             {
-                                                ui.label(
-                                                    RichText::new(title)
-                                                        .font(reading_font_named(
-                                                            (typo.font_size * 1.48).clamp(20.0, 38.0),
-                                                            typo.resolved_font_family(),
-                                                            true,
-                                                        ))
-                                                        .color(rc.ink_primary),
-                                                );
-                                                if let Some(ref author) = flow.author
-                                                    && !author.trim().is_empty()
-                                                {
+                                                ui.add_space(10.0);
+                                                ui.vertical_centered(|ui| {
                                                     ui.label(
-                                                        RichText::new(author)
+                                                        RichText::new(title.trim())
                                                             .font(reading_font_named(
-                                                                (typo.font_size * 0.85).max(12.5),
+                                                                (typo.font_size * 1.62).clamp(22.0, 42.0),
                                                                 typo.resolved_font_family(),
-                                                                false,
+                                                                true,
                                                             ))
-                                                            .color(rc.ink_muted),
+                                                            .color(rc.ink_primary),
                                                     );
-                                                }
-                                                ui.add_space(6.0);
+                                                    if let Some(ref author) = flow.author
+                                                        && !author.trim().is_empty()
+                                                    {
+                                                        ui.add_space(6.0);
+                                                        ui.label(
+                                                            RichText::new(author.trim())
+                                                                .font(reading_font_named(
+                                                                    (typo.font_size * 0.86).max(12.5),
+                                                                    typo.resolved_font_family(),
+                                                                    false,
+                                                                ))
+                                                                .color(rc.ink_muted),
+                                                        );
+                                                    }
+                                                });
+                                                ui.add_space(14.0);
                                                 let (dr, _) = ui.allocate_exact_size(
-                                                    Vec2::new(col_w, 1.0),
+                                                    Vec2::new(col_w, 12.0),
                                                     Sense::hover(),
                                                 );
+                                                let rule_half = (col_w * 0.14).clamp(36.0, 84.0);
                                                 ui.painter().line_segment(
-                                                    [dr.left_center(), dr.right_center()],
-                                                    Stroke::new(
-                                                        crate::theme::HAIRLINE_WIDTH,
-                                                        rc.divider,
-                                                    ),
+                                                    [
+                                                        Pos2::new(dr.center().x - rule_half, dr.center().y),
+                                                        Pos2::new(dr.center().x + rule_half, dr.center().y),
+                                                    ],
+                                                    Stroke::new(1.0, rc.quote_bar),
                                                 );
-                                                ui.add_space(10.0);
+                                                ui.add_space(18.0);
                                             }
 
                                             let clip_r = ui.clip_rect();
@@ -1147,7 +1429,7 @@ impl TocoReaderApp {
                                                 .expand2(Vec2::new(0.0, clip_r.height() * 1.2));
 
                                             for (bi, blk) in flow.blocks.iter().enumerate() {
-                                                let is_sync_target = target_block_idx == Some(bi);
+                                                let is_sync_target = sc_sync_block == Some(bi);
                                                 let anchor = blk.anchor();
 
                                                 if is_pdf
@@ -1167,13 +1449,32 @@ impl TocoReaderApp {
                                                     }
                                                 }
 
+                                                // O(1) Offscreen Virtualization: skip `layout_job` completely
+                                                // for offscreen blocks whose height is already cached!
+                                                let cached_h = self.tabs[self.active_tab]
+                                                    .single_col_heights
+                                                    .as_ref()
+                                                    .and_then(|c| c.heights.get(bi).copied().flatten());
+                                                let cur_y = ui.cursor().top();
+                                                if !is_sync_target
+                                                    && let Some(h) = cached_h
+                                                    && (cur_y + h < clip_r.top() - 280.0
+                                                        || cur_y > clip_r.bottom() + 280.0)
+                                                {
+                                                    let _ = ui.allocate_exact_size(
+                                                        Vec2::new(col_w, h),
+                                                        Sense::hover(),
+                                                    );
+                                                    continue;
+                                                }
+
+                                                let y_before = ui.cursor().top();
                                                 let block_resp = self.render_single_col_block(
                                                     ui,
                                                     pal,
                                                     &rc,
                                                     &typo,
                                                     &flow,
-                                                    &annos_snapshot,
                                                     bi,
                                                     blk,
                                                     col_w,
@@ -1189,17 +1490,61 @@ impl TocoReaderApp {
                                                     &mut decode_flow_images,
                                                     &mut jump_to_original,
                                                 );
+                                                let measured_h =
+                                                    (ui.cursor().top() - y_before - para_gap_s).max(1.0);
+                                                if let Some(ref mut hc) =
+                                                    self.tabs[self.active_tab].single_col_heights
+                                                    && bi < hc.heights.len()
+                                                {
+                                                    hc.heights[bi] = Some(measured_h);
+                                                }
 
                                                 if is_sync_target {
-                                                    block_resp.scroll_to_me(Some(Align::TOP));
+                                                    if sc_sync_char > 0
+                                                        && let Some(sl) = rendered_slices
+                                                            .iter()
+                                                            .rev()
+                                                            .find(|s| s.block_idx == bi)
+                                                    {
+                                                        let c_rect = sl.galley.pos_from_cursor(
+                                                            egui::text::CCursor::new(sc_sync_char),
+                                                        );
+                                                        let sub_r = Rect::from_min_size(
+                                                            Pos2::new(
+                                                                block_resp.rect.left(),
+                                                                sl.galley_origin.y + c_rect.top(),
+                                                            ),
+                                                            Vec2::new(
+                                                                block_resp.rect.width(),
+                                                                c_rect.height().max(24.0),
+                                                            ),
+                                                        );
+                                                        ui.scroll_to_rect(sub_r, Some(Align::TOP));
+                                                    } else {
+                                                        block_resp.scroll_to_me(Some(Align::TOP));
+                                                    }
                                                 }
 
                                                 if block_resp.rect.bottom() >= clip_r.top() + 12.0
                                                     && block_resp.rect.top() <= clip_r.bottom()
                                                 {
-                                                    if first_visible_anchor.is_none() {
+                                                    if first_visible_anchor.is_none()
+                                                        && !matches!(blk, FlowBlock::PageMarker { .. })
+                                                    {
+                                                        let char_off = rendered_slices
+                                                            .iter()
+                                                            .rev()
+                                                            .find(|s| s.block_idx == bi)
+                                                            .map(|sl| {
+                                                                first_visible_char_in_slice(
+                                                                    sl,
+                                                                    clip_r.top() + 10.0,
+                                                                )
+                                                            })
+                                                            .unwrap_or(0);
                                                         first_visible_anchor =
                                                             Some((anchor.page, anchor.norm_rect.y0));
+                                                        first_visible_block = Some((bi, char_off));
                                                         visible_pages_range.0 = anchor.page;
                                                     }
                                                     visible_pages_range.1 = anchor.page;
@@ -1213,16 +1558,87 @@ impl TocoReaderApp {
                             let sy = scroll_out.state.offset.y;
                             let prev_sy = self.tabs[self.active_tab].reading_scroll_y;
                             self.tabs[self.active_tab].reading_scroll_y = sy;
-                            let user_scrolled_down = ui.input(|i| {
-                                !i.modifiers.ctrl
-                                    && !i.modifiers.command
-                                    && i.smooth_scroll_delta.y < -4.0
-                                    && i.pointer.hover_pos().is_some_and(|p| book_rect.contains(p))
-                            });
-                            if user_scrolled_down && sy > prev_sy + 10.0 && sy > 48.0 {
+                            let scroll_dy = sy - prev_sy;
+                            // Clear sticky zoom anchor on genuine manual scroll & inform return prompt
+                            if sc_sync_block.is_none()
+                                && explicit_scroll_y.is_none()
+                                && !suppress_sc_wheel
+                                && (total_delta.abs() > 0.5 || scroll_dy.abs() > 2.0)
+                            {
+                                let tab = &mut self.tabs[self.active_tab];
+                                tab.reading_zoom_anchor = None;
+                                tab.reading_anchor_lock_frames = 0;
+                                suppress_locator_writeback = false;
+                                tab.observe_return_prompt_activity(
+                                    if total_delta.abs() > 0.5 {
+                                        total_delta
+                                    } else {
+                                        scroll_dy
+                                    },
+                                    0,
+                                    now_t,
+                                );
+                            }
+                            // Reliable Auto-Immersive detection in Single-Column mode:
+                            // accumulates genuine downward scroll delta independent of `ScrollArea` event
+                            // consumption and high-refresh frame rates (works with wheel, trackpad, PageDown, toolbar)!
+                            if sc_sync_block.is_some() || explicit_scroll_y.is_some() {
+                                self.tabs[self.active_tab].reading_scroll_down_accum = 0.0;
+                            } else if total_delta > 0.5 {
                                 trigger_immersive = true;
+                                self.tabs[self.active_tab].reading_scroll_down_accum = 0.0;
+                            } else if sy > prev_sy + 0.5 {
+                                let acc = &mut self.tabs[self.active_tab].reading_scroll_down_accum;
+                                *acc += sy - prev_sy;
+                                if *acc >= 28.0 && sy > 36.0 {
+                                    trigger_immersive = true;
+                                    *acc = 0.0;
+                                }
+                            } else if sy + 2.0 < prev_sy {
+                                self.tabs[self.active_tab].reading_scroll_down_accum = 0.0;
                             }
                         },
+                    );
+
+                    // Unified Whisper-Quiet Bottom Folio + Quiet Reading Dock in Single-Column mode!
+                    let sc_cur_pg = first_visible_anchor
+                        .map(|(p, _)| p)
+                        .unwrap_or(self.tabs[self.active_tab].current_page);
+                    let sc_cur_yn = first_visible_anchor
+                        .map(|(_, y)| y)
+                        .unwrap_or(self.tabs[self.active_tab].last_flow_anchor.1);
+                    let sc_total = flow.page_count.max(1);
+                    let sc_pct = (((sc_cur_pg + 1) as f32 / sc_total as f32) * 100.0)
+                        .round()
+                        .clamp(1.0, 100.0) as i32;
+                    let sc_folio = format!("{} / {sc_total}  ·  {sc_pct}%", sc_cur_pg + 1);
+                    let sc_left_x = book_rect.left() + side_pad;
+                    let sc_right_x = sc_left_x + col_w;
+                    let sc_foot_y = (book_rect.bottom() - sc_footer_h * 0.5).round();
+                    let sc_foot_zone = Rect::from_min_max(
+                        Pos2::new(sc_left_x, sc_body_r.bottom()),
+                        Pos2::new(sc_right_x, book_rect.bottom()),
+                    );
+                    let sc_hover_footer = ui
+                        .ctx()
+                        .input(|i| i.pointer.hover_pos())
+                        .is_some_and(|p| sc_foot_zone.contains(p));
+                    self.render_reading_bottom_bar(
+                        ui,
+                        &ctx,
+                        pal,
+                        &rc,
+                        doc_id,
+                        sc_left_x,
+                        sc_right_x,
+                        sc_foot_y,
+                        &sc_folio,
+                        sc_hover_footer,
+                        is_pdf,
+                        is_en,
+                        sc_cur_pg,
+                        sc_cur_yn,
+                        &mut jump_to_original,
                     );
                 }
 
@@ -1294,6 +1710,20 @@ impl TocoReaderApp {
                     None
                 };
 
+                // P1-15: Record whether the right-margin lane ACTUALLY fit this frame so clicking
+                // "笔记" in a narrow window or split pane automatically falls back to the floating bubble!
+                self.tabs[self.active_tab].last_margin_lane_available = margin_rect.is_some();
+                if margin_rect.is_none()
+                    && let Some(edit_id) = self.reading_margin_editing_id.take()
+                {
+                    let fallback_r = Rect::from_center_size(
+                        Pos2::new(book_rect.center().x, book_rect.top() + 120.0),
+                        Vec2::new(160.0, 24.0),
+                    );
+                    self.reading_inspect_anno = Some((edit_id, fallback_r));
+                    self.reading_focus_note_id = Some(edit_id);
+                }
+
                 if want_margin
                     && let Some(mrect) = margin_rect
                     && (!anno_screen_y.is_empty() || !visible_footnotes.is_empty())
@@ -1343,8 +1773,18 @@ impl TocoReaderApp {
                         TextureOptions::LINEAR,
                     );
                     let tab = &mut self.tabs[self.active_tab];
-                    if tab.flow_textures.len() >= 32 {
-                        tab.flow_textures.clear();
+                    // Proper LRU eviction (cap 48) instead of clearing all visible textures at 32!
+                    while tab.flow_textures.len() >= 48 {
+                        let oldest = tab
+                            .flow_textures
+                            .iter()
+                            .min_by_key(|(_, (_, last_f))| *last_f)
+                            .map(|(k, _)| k.clone());
+                        if let Some(k) = oldest {
+                            tab.flow_textures.remove(&k);
+                        } else {
+                            break;
+                        }
                     }
                     tab.flow_textures.insert(img_id, (tex, self.frame_counter));
                 }
@@ -1366,11 +1806,21 @@ impl TocoReaderApp {
         }
 
         if clear_sync {
-            self.tabs[self.active_tab].pending_flow_sync = None;
+            let tab = &mut self.tabs[self.active_tab];
+            tab.pending_flow_sync = None;
+            tab.pending_nav = None;
         }
         if let Some((vis_pg, vis_y)) = first_visible_anchor {
             let tab = &mut self.tabs[self.active_tab];
-            tab.last_flow_anchor = (vis_pg, vis_y);
+            if !suppress_locator_writeback {
+                tab.last_flow_anchor = (vis_pg, vis_y);
+                if let Some((fbi, fchar)) = first_visible_block
+                    && let Some(mut loc) = ContentLocator::from_flow_position(&flow, fbi, fchar)
+                {
+                    loc.scroll_y = tab.reading_scroll_y;
+                    tab.current_locator = Some(loc);
+                }
+            }
             if !ctx.egui_wants_keyboard_input() && vis_pg != tab.current_page {
                 tab.current_page = vis_pg;
                 tab.page_input = (vis_pg + 1).to_string();
@@ -1380,6 +1830,7 @@ impl TocoReaderApp {
         if let Some((pg, yn)) = jump_to_original {
             let tab = &mut self.tabs[self.active_tab];
             tab.reading_mode = false;
+            tab.arm_return_prompt(ReturnPromptKind::ReadingMode, pg, now_t, is_en);
             self.immersive_engaged = false;
             self.reading_selection = None;
             tab.jump_to_target(pg, yn);
@@ -1387,18 +1838,46 @@ impl TocoReaderApp {
         if let Some(bi) = jump_to_block
             && let Some(blk) = flow.blocks.get(bi)
         {
+            let target_visible = rendered_slices.iter().any(|s| s.block_idx == bi);
             let a = blk.anchor();
-            self.tabs[self.active_tab].pending_flow_sync = Some((a.page, a.norm_rect.y0));
+            let tab = &mut self.tabs[self.active_tab];
+            if !target_visible {
+                tab.arm_return_prompt(ReturnPromptKind::JumpOrigin, a.page, now_t, is_en);
+            }
+            let dest_loc = ContentLocator::from_flow_position(&flow, bi, 0)
+                .unwrap_or_else(|| ContentLocator::from_page_y(a.page, a.norm_rect.y0));
+            tab.request_navigation(dest_loc, NavigationPriority::ExplicitUserJump, true);
         }
         if let Some((pg, yn)) = jump_to_page {
-            self.tabs[self.active_tab].pending_flow_sync = Some((pg, yn));
+            let tab = &mut self.tabs[self.active_tab];
+            if pg != tab.current_page || (yn - tab.last_flow_anchor.1).abs() > 0.35 {
+                tab.arm_return_prompt(ReturnPromptKind::JumpOrigin, pg, now_t, is_en);
+            }
+            tab.request_navigation(
+                ContentLocator::from_page_y(pg, yn),
+                NavigationPriority::ExplicitUserJump,
+                true,
+            );
         }
         if let Some(url) = open_uri {
             let _ = crate::sys_integration::open_external_url(&url);
         }
-        if let Some(path) = open_local_file {
+        if let Some((path, frag_opt)) = open_local_file {
             if path.exists() {
                 self.open_file_path(path);
+                if let Some(frag) = frag_opt
+                    && let Some(tab) = self.current_tab_mut()
+                {
+                    if let Some(ref loaded_flow) = tab.flow_doc {
+                        if let Some(bi) = find_heading_block_by_fragment(loaded_flow, &frag)
+                            && let Some(loc) = ContentLocator::from_flow_position(loaded_flow, bi, 0)
+                        {
+                            tab.request_navigation(loc, NavigationPriority::ExplicitUserJump, true);
+                        }
+                    } else {
+                        tab.pending_heading_fragment = Some(frag);
+                    }
+                }
             } else {
                 self.show_toast(
                     &ctx,
@@ -1417,6 +1896,8 @@ impl TocoReaderApp {
         self.show_reading_selection_bar(&ctx, pal, &flow, is_pdf);
         self.show_reading_anno_inspector(&ctx, pal, is_pdf);
         self.show_reading_footnote_popover(&ctx, pal);
+        self.show_reading_dock_popover(&ctx, pal);
+        self.show_return_origin_pill(&ctx, pal, pill_bounds_rect, true);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1427,7 +1908,6 @@ impl TocoReaderApp {
         rc: &ReadingColors,
         typo: &crate::settings::ReadingTypography,
         flow: &FlowDocument,
-        annos: &[Annotation],
         col: &BookColumn,
         col_rect: Rect,
         is_pdf: bool,
@@ -1466,12 +1946,17 @@ impl TocoReaderApp {
                     let p = ui.painter();
 
                     if *kind == TextSliceKind::Quote {
+                        p.rect_filled(
+                            r.expand2(Vec2::new(0.0, 2.0)),
+                            CONTROL_RADIUS,
+                            with_alpha_factor(rc.code_bg, if rc.dark_paper { 0.55 } else { 0.48 }),
+                        );
                         p.line_segment(
                             [
-                                Pos2::new(r.left() + 4.0, r.top() + 2.0),
-                                Pos2::new(r.left() + 4.0, r.bottom() - 2.0),
+                                Pos2::new(r.left() + 4.0, r.top() + 3.0),
+                                Pos2::new(r.left() + 4.0, r.bottom() - 3.0),
                             ],
-                            Stroke::new(2.2, rc.quote_bar),
+                            Stroke::new(2.4, rc.quote_bar),
                         );
                     }
                     if let Some(pref) = prefix
@@ -1495,9 +1980,12 @@ impl TocoReaderApp {
                         Pos2::new(r.right() + 2.0, r.bottom() + 2.0),
                     );
                     let blk = &flow.blocks[*block_idx];
-                    let live_annos = match_block_annotations_live(*block_idx, blk, annos, !is_pdf);
+                    let live_annos: Vec<LiveAnnoSpan> = self.tabs[self.active_tab]
+                        .annotation_resolver
+                        .spans_for_block(*block_idx)
+                        .to_vec();
 
-                    // 1) Paint smooth seam-free highlight fills BEHIND the text galley
+                    // 1) Paint smooth seam-free highlight fills & cross-style search hits BEHIND text
                     paint_live_annotation_fills(
                         &p.with_clip_rect(text_clip),
                         galley,
@@ -1509,6 +1997,18 @@ impl TocoReaderApp {
                         rc.dark_paper,
                         anno_screen_y,
                     );
+                    if !search_q.is_empty() {
+                        paint_live_search_highlights(
+                            &p.with_clip_rect(text_clip),
+                            galley,
+                            galley_origin,
+                            *row_start,
+                            *row_end,
+                            &blk.plain_text(),
+                            search_q,
+                            rc.search_hl,
+                        );
+                    }
 
                     // 2) Paint crisp book text galley
                     p.with_clip_rect(text_clip).galley(
@@ -1543,10 +2043,11 @@ impl TocoReaderApp {
                         has_link,
                     });
 
-                    let para_gap =
-                        (typo.font_size * 0.42 * typo.paragraph_spacing.clamp(0.6, 1.6))
-                            .clamp(4.0, 22.0);
-                    ui.add_space(para_gap);
+                    // Match `paginate_flow_document` 1:1 (only add gap after final slice of a block!)
+                    let para_gap = two_col_para_gap(typo);
+                    if *row_end >= galley.rows.len() {
+                        ui.add_space(para_gap);
+                    }
                 }
                 BookSlice::Atomic { block_idx, height } => {
                     let blk = &flow.blocks[*block_idx];
@@ -1584,7 +2085,6 @@ impl TocoReaderApp {
         rc: &ReadingColors,
         typo: &crate::settings::ReadingTypography,
         flow: &FlowDocument,
-        annos: &[Annotation],
         bi: usize,
         blk: &FlowBlock,
         col_w: f32,
@@ -1613,21 +2113,49 @@ impl TocoReaderApp {
                         .allocate_exact_size(Vec2::new(col_w, 4.0), Sense::hover())
                         .1;
                 }
-                let (mr, resp) = ui.allocate_exact_size(Vec2::new(col_w, 26.0), Sense::click());
+                ui.add_space(6.0);
+                let (mr, resp) = ui.allocate_exact_size(Vec2::new(col_w, 28.0), Sense::click());
                 let lbl = if !loaded {
                     if is_en {
                         format!("Page {} · Loading…", page + 1)
                     } else {
-                        format!("第 {} 页 · 正在解析…", page + 1)
+                        format!("第 {} 页 · 正在排版…", page + 1)
+                    }
+                } else if is_pdf && resp.hovered() {
+                    if is_en {
+                        format!("Page {} · View Original", page + 1)
+                    } else {
+                        format!("第 {} 页 · 查看原版", page + 1)
                     }
                 } else if is_en {
                     format!("Page {}", page + 1)
                 } else {
-                    format!("P.{}", page + 1)
+                    format!("第 {} 页", page + 1)
                 };
-                ui.painter().text(
-                    Pos2::new(mr.right(), mr.center().y),
-                    Align2::RIGHT_CENTER,
+                let p = ui.painter();
+                let tw = p
+                    .layout_no_wrap(lbl.clone(), tabular_caption(), rc.ink_muted)
+                    .size()
+                    .x;
+                let pill_w = tw + 18.0;
+                let pill_r = Rect::from_center_size(mr.center(), Vec2::new(pill_w, 20.0));
+                let cy = mr.center().y;
+                if pill_r.left() > mr.left() + 14.0 {
+                    p.line_segment(
+                        [Pos2::new(mr.left(), cy), Pos2::new(pill_r.left() - 10.0, cy)],
+                        Stroke::new(crate::theme::HAIRLINE_WIDTH, with_alpha_factor(rc.divider, 0.72)),
+                    );
+                    p.line_segment(
+                        [Pos2::new(pill_r.right() + 10.0, cy), Pos2::new(mr.right(), cy)],
+                        Stroke::new(crate::theme::HAIRLINE_WIDTH, with_alpha_factor(rc.divider, 0.72)),
+                    );
+                }
+                if is_pdf && resp.hovered() {
+                    p.rect_filled(pill_r, PILL_RADIUS, pal.brand_accent_soft);
+                }
+                p.text(
+                    mr.center(),
+                    Align2::CENTER_CENTER,
                     lbl,
                     tabular_caption(),
                     if is_pdf && resp.hovered() {
@@ -1640,7 +2168,7 @@ impl TocoReaderApp {
                     let resp = resp
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(if is_en {
-                            "View original PDF page"
+                            "Switch to original PDF page"
                         } else {
                             "切回原版 PDF 查看此页"
                         });
@@ -1653,21 +2181,22 @@ impl TocoReaderApp {
                 }
             }
             FlowBlock::Heading { level, runs, .. } => {
-                let mult = match level {
-                    1 => 1.42,
-                    2 => 1.24,
-                    3 => 1.12,
-                    _ => 1.04,
+                let (mult, top_sp, bot_sp, draw_rule) = match level {
+                    1 => (1.50, 26.0, 10.0, true),
+                    2 => (1.28, 20.0, 6.0, false),
+                    3 => (1.14, 14.0, 3.0, false),
+                    _ => (1.05, 8.0, 2.0, false),
                 };
-                let sz = (typo.font_size * mult).clamp(15.0, 38.0);
-                ui.add_space(if *level <= 2 { 12.0 } else { 6.0 });
+                let sz = (typo.font_size * mult).clamp(15.5, 40.0);
+                let h_ink = if *level >= 4 { rc.ink_secondary } else { rc.ink_primary };
+                ui.add_space(top_sp);
                 let job = build_flow_layout_job(
                     runs,
                     sz,
                     family,
                     true,
-                    typo.line_height * 0.85,
-                    rc.ink_primary,
+                    typo.line_height * 0.84,
+                    h_ink,
                     pal.accent_ink,
                     rc.code_bg,
                     rc.search_hl,
@@ -1675,10 +2204,16 @@ impl TocoReaderApp {
                     col_w,
                 );
                 let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
-                let (r, resp) =
-                    ui.allocate_exact_size(Vec2::new(col_w, galley.size().y), Sense::hover());
+                let rule_h = if draw_rule { 10.0 } else { 0.0 };
+                let (r, resp) = ui.allocate_exact_size(
+                    Vec2::new(col_w, galley.size().y + rule_h),
+                    Sense::hover(),
+                );
                 if r.intersects(viewport_clip) {
-                    let live_annos = match_block_annotations_live(bi, blk, annos, !is_pdf);
+                    let live_annos: Vec<LiveAnnoSpan> = self.tabs[self.active_tab]
+                        .annotation_resolver
+                        .spans_for_block(bi)
+                        .to_vec();
                     let row_end = galley.rows.len();
                     let clip_p = ui.painter().with_clip_rect(r.intersect(viewport_clip).expand(2.0));
                     paint_live_annotation_fills(
@@ -1692,7 +2227,19 @@ impl TocoReaderApp {
                         rc.dark_paper,
                         anno_screen_y,
                     );
-                    clip_p.galley(r.min, galley.clone(), rc.ink_primary);
+                    if !search_q.is_empty() {
+                        paint_live_search_highlights(
+                            &clip_p,
+                            &galley,
+                            r.min,
+                            0,
+                            row_end,
+                            &blk.plain_text(),
+                            search_q,
+                            rc.search_hl,
+                        );
+                    }
+                    clip_p.galley(r.min, galley.clone(), h_ink);
                     paint_live_annotation_strokes(
                         &clip_p,
                         &galley,
@@ -1703,6 +2250,13 @@ impl TocoReaderApp {
                         hovered_anno_id,
                         anno_screen_y,
                     );
+                    if draw_rule {
+                        let ry = r.bottom() - 2.0;
+                        clip_p.line_segment(
+                            [Pos2::new(r.left(), ry), Pos2::new(r.right(), ry)],
+                            Stroke::new(crate::theme::HAIRLINE_WIDTH, rc.divider),
+                        );
+                    }
                     rendered_slices.push(RenderedTextSlice {
                         block_idx: bi,
                         galley,
@@ -1713,6 +2267,9 @@ impl TocoReaderApp {
                         annos: live_annos,
                         has_link: runs.iter().any(|run| run.link.is_some()),
                     });
+                }
+                if bot_sp > 0.0 {
+                    ui.add_space(bot_sp);
                 }
                 resp
             }
@@ -1735,7 +2292,10 @@ impl TocoReaderApp {
                 let (r, resp) =
                     ui.allocate_exact_size(Vec2::new(col_w, galley.size().y), Sense::hover());
                 if r.intersects(viewport_clip) {
-                    let live_annos = match_block_annotations_live(bi, blk, annos, !is_pdf);
+                    let live_annos: Vec<LiveAnnoSpan> = self.tabs[self.active_tab]
+                        .annotation_resolver
+                        .spans_for_block(bi)
+                        .to_vec();
                     let row_end = galley.rows.len();
                     let clip_p = ui.painter().with_clip_rect(r.intersect(viewport_clip).expand(2.0));
                     paint_live_annotation_fills(
@@ -1749,6 +2309,18 @@ impl TocoReaderApp {
                         rc.dark_paper,
                         anno_screen_y,
                     );
+                    if !search_q.is_empty() {
+                        paint_live_search_highlights(
+                            &clip_p,
+                            &galley,
+                            r.min,
+                            0,
+                            row_end,
+                            &blk.plain_text(),
+                            search_q,
+                            rc.search_hl,
+                        );
+                    }
                     clip_p.galley(r.min, galley.clone(), rc.ink_primary);
                     paint_live_annotation_strokes(
                         &clip_p,
@@ -1774,35 +2346,48 @@ impl TocoReaderApp {
                 resp
             }
             FlowBlock::Quote { runs, .. } => {
-                let indent = 16.0;
+                let pad_left = 18.0;
+                let pad_right = 14.0;
+                let pad_v = 11.0;
                 let job = build_flow_layout_job(
                     runs,
-                    (typo.font_size * 0.96).max(13.0),
+                    (typo.font_size * 0.95).max(13.0),
                     family,
                     false,
-                    typo.line_height,
+                    typo.line_height * 0.98,
                     rc.ink_secondary,
                     pal.accent_ink,
                     rc.code_bg,
                     rc.search_hl,
                     search_q,
-                    (col_w - indent - 4.0).max(160.0),
+                    (col_w - pad_left - pad_right).max(160.0),
                 );
                 let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
-                let (r, resp) =
-                    ui.allocate_exact_size(Vec2::new(col_w, galley.size().y + 4.0), Sense::hover());
+                let (r, resp) = ui.allocate_exact_size(
+                    Vec2::new(col_w, galley.size().y + pad_v * 2.0),
+                    Sense::hover(),
+                );
                 if r.intersects(viewport_clip) {
-                    let live_annos = match_block_annotations_live(bi, blk, annos, !is_pdf);
+                    let live_annos: Vec<LiveAnnoSpan> = self.tabs[self.active_tab]
+                        .annotation_resolver
+                        .spans_for_block(bi)
+                        .to_vec();
                     let row_end = galley.rows.len();
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(r.left() + 4.0, r.top() + 2.0),
-                            Pos2::new(r.left() + 4.0, r.bottom() - 2.0),
-                        ],
-                        Stroke::new(2.2, rc.quote_bar),
+                    let p = ui.painter();
+                    p.rect_filled(
+                        r,
+                        CONTROL_RADIUS,
+                        with_alpha_factor(rc.code_bg, if rc.dark_paper { 0.58 } else { 0.48 }),
                     );
-                    let origin = Pos2::new(r.left() + indent, r.top() + 2.0);
-                    let clip_p = ui.painter().with_clip_rect(r.intersect(viewport_clip).expand(2.0));
+                    p.line_segment(
+                        [
+                            Pos2::new(r.left() + 5.0, r.top() + 8.0),
+                            Pos2::new(r.left() + 5.0, r.bottom() - 8.0),
+                        ],
+                        Stroke::new(2.5, rc.quote_bar),
+                    );
+                    let origin = Pos2::new(r.left() + pad_left, r.top() + pad_v);
+                    let clip_p = p.with_clip_rect(r.intersect(viewport_clip).expand(2.0));
                     paint_live_annotation_fills(
                         &clip_p,
                         &galley,
@@ -1814,6 +2399,18 @@ impl TocoReaderApp {
                         rc.dark_paper,
                         anno_screen_y,
                     );
+                    if !search_q.is_empty() {
+                        paint_live_search_highlights(
+                            &clip_p,
+                            &galley,
+                            origin,
+                            0,
+                            row_end,
+                            &blk.plain_text(),
+                            search_q,
+                            rc.search_hl,
+                        );
+                    }
                     clip_p.galley(origin, galley.clone(), rc.ink_secondary);
                     paint_live_annotation_strokes(
                         &clip_p,
@@ -1870,7 +2467,10 @@ impl TocoReaderApp {
                 let (r, resp) =
                     ui.allocate_exact_size(Vec2::new(col_w, galley.size().y), Sense::hover());
                 if r.intersects(viewport_clip) {
-                    let live_annos = match_block_annotations_live(bi, blk, annos, !is_pdf);
+                    let live_annos: Vec<LiveAnnoSpan> = self.tabs[self.active_tab]
+                        .annotation_resolver
+                        .spans_for_block(bi)
+                        .to_vec();
                     let row_end = galley.rows.len();
                     ui.painter().text(
                         Pos2::new(r.left() + (indent - 18.0).max(0.0), r.top() + typo.font_size * 0.55),
@@ -1960,7 +2560,7 @@ impl TocoReaderApp {
         jump_to_block: &mut Option<usize>,
         jump_to_page: &mut Option<(usize, f32)>,
         open_uri: &mut Option<String>,
-        open_local_file: &mut Option<PathBuf>,
+        open_local_file: &mut Option<(PathBuf, Option<String>)>,
         open_footnote: &mut Option<(String, Pos2)>,
     ) {
         let ctx = ui.ctx();
@@ -2032,6 +2632,8 @@ impl TocoReaderApp {
                             },
                             dragging: false,
                             toolbar_anchor: None,
+                            selection_rect: None,
+                            release_pos: Some(hp),
                         });
                     }
                 } else {
@@ -2046,6 +2648,8 @@ impl TocoReaderApp {
                         head: pos,
                         dragging: true,
                         toolbar_anchor: None,
+                        selection_rect: None,
+                        release_pos: None,
                     });
                 }
             } else {
@@ -2087,6 +2691,7 @@ impl TocoReaderApp {
             if !sel.is_empty() {
                 self.reading_selection = Some(ReadingSelection {
                     dragging: false,
+                    release_pos: hover_pos,
                     ..sel
                 });
             } else if let Some(hp) = hover_pos
@@ -2120,21 +2725,55 @@ impl TocoReaderApp {
                         }
                         FlowLinkTarget::Page { page, y_norm } => *jump_to_page = Some((*page, *y_norm)),
                         FlowLinkTarget::Uri(u) => *open_uri = Some(u.clone()),
-                        FlowLinkTarget::LocalFile(p) => *open_local_file = Some(p.clone()),
+                        FlowLinkTarget::HeadingFragment(frag) => {
+                            if let Some(bi) = find_heading_block_by_fragment(flow, frag) {
+                                *jump_to_block = Some(bi);
+                            }
+                        }
+                        FlowLinkTarget::LocalFile(p) => *open_local_file = Some((p.clone(), None)),
+                        FlowLinkTarget::LocalFileWithFragment { path, fragment } => {
+                            *open_local_file = Some((path.clone(), Some(fragment.clone())));
+                        }
                     }
                 } else if let Some(aid) = find_anno_at_char(slice, hit_char) {
-                    self.on_click_reading_annotation(aid, hp);
+                    // Compute exact screen bounding rect of the clicked annotation so the note card avoids it!
+                    let mut anno_bounds: Option<Rect> = None;
+                    for sl in slices {
+                        for sp in &sl.annos {
+                            if sp.anno_id == aid {
+                                for r in galley_span_rects(
+                                    &sl.galley,
+                                    sl.galley_origin,
+                                    sl.row_start,
+                                    sl.row_end,
+                                    sp.char_start,
+                                    sp.char_end,
+                                ) {
+                                    let cr = r.intersect(sl.clip_rect);
+                                    if cr.is_positive() {
+                                        anno_bounds = Some(anno_bounds.map_or(cr, |b| b.union(cr)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let passage_r = anno_bounds.unwrap_or_else(|| {
+                        Rect::from_center_size(hp, Vec2::new(140.0, 24.0))
+                    });
+                    self.on_click_reading_annotation(aid, passage_r);
                 }
             }
         }
 
-        // 5) Paint crisp selection rectangles and compute exact floating selection toolbar anchor
+        // 5) Paint crisp selection rectangles, capture full passage bounding rect,
+        //    and anchor the selection capsule naturally near the pointer release location!
         if let Some(sel) = &mut self.reading_selection
             && !sel.is_empty()
         {
             let (lo, hi) = sel.ordered();
             let p = ui.painter();
             let mut first_rect: Option<Rect> = None;
+            let mut union_rect: Option<Rect> = None;
 
             for slice in slices {
                 if slice.block_idx < lo.block_idx || slice.block_idx > hi.block_idx {
@@ -2164,13 +2803,25 @@ impl TocoReaderApp {
                     c1,
                 ) {
                     clip_p.rect_filled(sel_r, 2.0, pal.selection_fill);
-                    if first_rect.is_none() {
-                        first_rect = Some(sel_r.intersect(slice.clip_rect));
+                    let cr = sel_r.intersect(slice.clip_rect);
+                    if cr.is_positive() {
+                        if first_rect.is_none() {
+                            first_rect = Some(cr);
+                        }
+                        union_rect = Some(union_rect.map_or(cr, |u| u.union(cr)));
                     }
                 }
             }
-            if let Some(fr) = first_rect {
-                sel.toolbar_anchor = Some(Pos2::new(fr.center().x, fr.top()));
+            sel.selection_rect = union_rect;
+            if let Some(ur) = union_rect {
+                let anchor_pt = if let Some(rp) = sel.release_pos {
+                    Pos2::new(rp.x.clamp(ur.left(), ur.right()), ur.top())
+                } else if let Some(fr) = first_rect {
+                    Pos2::new(fr.center().x, fr.top())
+                } else {
+                    Pos2::new(ur.center().x, ur.top())
+                };
+                sel.toolbar_anchor = Some(anchor_pt);
             }
         }
     }
@@ -2260,105 +2911,276 @@ impl TocoReaderApp {
                     })
                     .response
             }
-            FlowBlock::MathBlock { display_text, .. } => Frame::NONE
-                .fill(with_alpha_factor(rc.code_bg, 0.72))
-                .corner_radius(CONTROL_RADIUS)
-                .inner_margin(Margin::symmetric(16, 12))
-                .show(ui, |ui| {
-                    ui.set_width((col_w - 32.0).max(140.0));
-                    ui.vertical_centered(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(display_text)
-                                    .font(reading_font_named(
-                                        (typo.font_size * 1.04).clamp(14.0, 26.0),
-                                        "serif",
-                                        false,
-                                    ))
-                                    .color(rc.ink_primary),
-                            )
-                            .selectable(true),
-                        );
-                    });
-                })
-                .response,
-            FlowBlock::CodeBlock { language, code, .. } => Frame::NONE
-                .fill(rc.code_bg)
-                .corner_radius(CONTROL_RADIUS)
-                .stroke(Stroke::new(crate::theme::HAIRLINE_WIDTH, rc.divider))
-                .inner_margin(Margin::same(12))
-                .show(ui, |ui| {
-                    ui.set_width((col_w - 24.0).max(140.0));
-                    if !language.is_empty() {
-                        ui.label(RichText::new(language).font(caption()).color(rc.ink_muted));
-                    }
-                    let code_sz = (typo.font_size * 0.82).clamp(11.0, 18.0);
-                    let job = build_syntax_code_job(code, language, code_sz, rc);
-                    ui.add(egui::Label::new(job).selectable(true));
-                })
-                .response,
-            FlowBlock::Table { headers, rows, .. } => Frame::NONE
-                .corner_radius(CONTROL_RADIUS)
-                .stroke(Stroke::new(crate::theme::HAIRLINE_WIDTH, rc.divider))
-                .inner_margin(Margin::same(8))
-                .show(ui, |ui| {
-                    let cols = headers
-                        .len()
-                        .max(rows.iter().map(Vec::len).max().unwrap_or(1))
-                        .max(1);
-                    let cell_w = ((col_w - 24.0) / cols as f32).max(52.0);
-                    let cell_sz = (typo.font_size * 0.85).clamp(11.5, 20.0);
-                    egui::Grid::new(("flow_tbl", doc_id, bi, slot))
-                        .striped(true)
-                        .spacing(Vec2::new(8.0, 5.0))
-                        .show(ui, |ui| {
-                            if !headers.is_empty() {
-                                for cell in headers {
-                                    let job = build_flow_layout_job(
-                                        cell,
-                                        cell_sz,
-                                        family,
-                                        true,
-                                        1.4,
-                                        rc.ink_primary,
-                                        pal.accent_ink,
-                                        rc.code_bg,
-                                        rc.search_hl,
-                                        search_q,
-                                        cell_w,
+            FlowBlock::MathBlock { display_text, .. } => {
+                let mut copy_math = false;
+                let inner_w = (col_w - 32.0).max(140.0);
+                let resp = Frame::NONE
+                    .fill(with_alpha_factor(rc.code_bg, if rc.dark_paper { 0.72 } else { 0.62 }))
+                    .corner_radius(CONTROL_RADIUS)
+                    .stroke(Stroke::new(crate::theme::HAIRLINE_WIDTH, with_alpha_factor(rc.divider, 0.75)))
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(inner_w);
+                        ScrollArea::horizontal()
+                            .id_salt(("flow_math_scroll", doc_id, bi, slot))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.set_min_width(inner_w);
+                                ui.vertical_centered(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(display_text)
+                                                .font(reading_font_named(
+                                                    (typo.font_size * 1.06).clamp(14.5, 26.0),
+                                                    "serif",
+                                                    false,
+                                                ))
+                                                .color(rc.ink_primary),
+                                        )
+                                        .selectable(true),
                                     );
+                                });
+                            });
+                    })
+                    .response;
+                if resp.hovered() {
+                    let c_r = Rect::from_min_size(
+                        Pos2::new(resp.rect.right() - 28.0, resp.rect.top() + 6.0),
+                        Vec2::splat(22.0),
+                    );
+                    let c_resp = ui
+                        .interact(c_r, Id::new(("math_copy", doc_id, bi, slot)), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(if is_en { "Copy equation" } else { "复制公式" });
+                    if c_resp.hovered() {
+                        ui.painter().rect_filled(c_r, MICRO_RADIUS, pal.hover_gray);
+                    }
+                    paint_icon(
+                        ui.painter(),
+                        Rect::from_center_size(c_r.center(), Vec2::splat(12.0)),
+                        Icon::Copy,
+                        if c_resp.hovered() { pal.ink_primary } else { rc.ink_muted },
+                    );
+                    if c_resp.clicked() {
+                        copy_math = true;
+                    }
+                }
+                if copy_math {
+                    ui.ctx().copy_text(display_text.clone());
+                    let msg = self.tr().toast_copied;
+                    self.show_toast(ui.ctx(), msg);
+                }
+                resp
+            }
+            FlowBlock::CodeBlock { language, code, .. } => {
+                let mut copy_code = false;
+                let inner_w = (col_w - 24.0).max(140.0);
+                let resp = Frame::NONE
+                    .fill(rc.code_bg)
+                    .corner_radius(CONTROL_RADIUS)
+                    .stroke(Stroke::new(crate::theme::HAIRLINE_WIDTH, rc.divider))
+                    .inner_margin(Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(inner_w);
+                        // Editorial code header bar: language label on left + subtle one-click copy button on right
+                        ui.horizontal(|ui| {
+                            let lang_lbl = if language.trim().is_empty() {
+                                "code"
+                            } else {
+                                language.trim()
+                            };
+                            ui.label(
+                                RichText::new(lang_lbl)
+                                    .font(FontId::monospace(11.0))
+                                    .color(rc.ink_muted),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let cp_lbl = if is_en { "Copy" } else { "复制" };
+                                let tw = ui
+                                    .painter()
+                                    .layout_no_wrap(cp_lbl.to_owned(), caption(), rc.ink_muted)
+                                    .size()
+                                    .x;
+                                let (cr, cresp) = ui.allocate_exact_size(
+                                    Vec2::new(tw + 24.0, 20.0),
+                                    Sense::click(),
+                                );
+                                if cresp.hovered() {
+                                    ui.painter().rect_filled(cr, MICRO_RADIUS, pal.hover_gray);
+                                }
+                                let ink = if cresp.hovered() {
+                                    rc.ink_primary
+                                } else {
+                                    rc.ink_muted
+                                };
+                                paint_icon(
+                                    ui.painter(),
+                                    Rect::from_center_size(
+                                        Pos2::new(cr.left() + 9.0, cr.center().y),
+                                        Vec2::splat(11.0),
+                                    ),
+                                    Icon::Copy,
+                                    ink,
+                                );
+                                ui.painter().text(
+                                    Pos2::new(cr.left() + 18.0, cr.center().y),
+                                    Align2::LEFT_CENTER,
+                                    cp_lbl,
+                                    caption(),
+                                    ink,
+                                );
+                                if cresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    copy_code = true;
+                                }
+                            });
+                        });
+                        let (hr, _) = ui.allocate_exact_size(Vec2::new(inner_w, 5.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [hr.left_center(), hr.right_center()],
+                            Stroke::new(crate::theme::HAIRLINE_WIDTH, with_alpha_factor(rc.divider, 0.85)),
+                        );
+                        let code_sz = (typo.font_size * 0.82).clamp(11.5, 17.5);
+                        let job = build_syntax_code_job(code, language, code_sz, rc);
+                        ScrollArea::horizontal()
+                            .id_salt(("flow_code_scroll", doc_id, bi, slot))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(job).selectable(true).extend());
+                            });
+                    })
+                    .response;
+                if copy_code {
+                    ui.ctx().copy_text(code.clone());
+                    let msg = self.tr().toast_copied;
+                    self.show_toast(ui.ctx(), msg);
+                }
+                resp
+            }
+            FlowBlock::Table { headers, rows, .. } => {
+                // Editorial Booktabs Three-Line Table with horizontal scrolling for wide tables (P1-23)!
+                let cols = headers
+                    .len()
+                    .max(rows.iter().map(Vec::len).max().unwrap_or(1))
+                    .max(1);
+                // Minimum readable column width of 96px — wide tables scroll horizontally instead of crushing text!
+                let cell_w = ((col_w - 16.0) / cols as f32).max(96.0);
+                let cell_sz = (typo.font_size * 0.86).clamp(12.0, 19.0);
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(0, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(col_w);
+                        ScrollArea::horizontal()
+                            .id_salt(("flow_tbl_scroll", doc_id, bi, slot))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                let tbl_w = (cell_w * cols as f32 + (cols.saturating_sub(1)) as f32 * 12.0)
+                                    .max(col_w);
+                                // Top booktabs rule (1.25px)
+                                let (top_r, _) =
+                                    ui.allocate_exact_size(Vec2::new(tbl_w, 2.0), Sense::hover());
+                                ui.painter().line_segment(
+                                    [top_r.left_center(), top_r.right_center()],
+                                    Stroke::new(1.25, with_alpha_factor(rc.ink_secondary, 0.55)),
+                                );
+
+                                // Header row (only when explicit `<th>` / Markdown header exists!)
+                                if !headers.is_empty() {
                                     Frame::NONE
-                                        .fill(rc.table_header_bg)
-                                        .corner_radius(MICRO_RADIUS)
-                                        .inner_margin(Margin::symmetric(6, 3))
+                                        .fill(with_alpha_factor(rc.table_header_bg, 0.72))
+                                        .inner_margin(Margin::symmetric(4, 6))
                                         .show(ui, |ui| {
-                                            ui.add(egui::Label::new(job).selectable(true));
+                                            ui.horizontal_top(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 12.0;
+                                                for cell in headers {
+                                                    let job = build_flow_layout_job(
+                                                        cell,
+                                                        cell_sz,
+                                                        family,
+                                                        true,
+                                                        1.42,
+                                                        rc.ink_primary,
+                                                        pal.accent_ink,
+                                                        rc.code_bg,
+                                                        rc.search_hl,
+                                                        search_q,
+                                                        cell_w,
+                                                    );
+                                                    ui.allocate_ui_with_layout(
+                                                        Vec2::new(cell_w, 0.0),
+                                                        Layout::top_down(Align::Min),
+                                                        |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(job).selectable(true),
+                                                            );
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                        });
+                                    // Mid booktabs rule (0.8px)
+                                    let (mid_r, _) =
+                                        ui.allocate_exact_size(Vec2::new(tbl_w, 1.5), Sense::hover());
+                                    ui.painter().line_segment(
+                                        [mid_r.left_center(), mid_r.right_center()],
+                                        Stroke::new(0.8, with_alpha_factor(rc.ink_secondary, 0.35)),
+                                    );
+                                }
+
+                                // Data rows with subtle editorial alternating tint
+                                for (ri, row) in rows.iter().enumerate() {
+                                    let row_fill = if ri % 2 == 1 {
+                                        with_alpha_factor(rc.code_bg, if rc.dark_paper { 0.34 } else { 0.32 })
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    Frame::NONE
+                                        .fill(row_fill)
+                                        .inner_margin(Margin::symmetric(4, 5))
+                                        .show(ui, |ui| {
+                                            ui.horizontal_top(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 12.0;
+                                                for ci in 0..cols {
+                                                    ui.allocate_ui_with_layout(
+                                                        Vec2::new(cell_w, 0.0),
+                                                        Layout::top_down(Align::Min),
+                                                        |ui| {
+                                                            if let Some(cell) = row.get(ci) {
+                                                                let job = build_flow_layout_job(
+                                                                    cell,
+                                                                    cell_sz,
+                                                                    family,
+                                                                    false,
+                                                                    1.48,
+                                                                    rc.ink_primary,
+                                                                    pal.accent_ink,
+                                                                    rc.code_bg,
+                                                                    rc.search_hl,
+                                                                    search_q,
+                                                                    cell_w,
+                                                                );
+                                                                ui.add(
+                                                                    egui::Label::new(job)
+                                                                        .selectable(true),
+                                                                );
+                                                            }
+                                                        },
+                                                    );
+                                                }
+                                            });
                                         });
                                 }
-                                ui.end_row();
-                            }
-                            for row in rows {
-                                for cell in row {
-                                    let job = build_flow_layout_job(
-                                        cell,
-                                        cell_sz,
-                                        family,
-                                        false,
-                                        1.45,
-                                        rc.ink_primary,
-                                        pal.accent_ink,
-                                        rc.code_bg,
-                                        rc.search_hl,
-                                        search_q,
-                                        cell_w,
-                                    );
-                                    ui.add(egui::Label::new(job).selectable(true));
-                                }
-                                ui.end_row();
-                            }
-                        });
-                })
-                .response,
+
+                                // Bottom booktabs rule (1.25px)
+                                let (bot_r, _) =
+                                    ui.allocate_exact_size(Vec2::new(tbl_w, 2.0), Sense::hover());
+                                ui.painter().line_segment(
+                                    [bot_r.left_center(), bot_r.right_center()],
+                                    Stroke::new(1.25, with_alpha_factor(rc.ink_secondary, 0.55)),
+                                );
+                            });
+                    })
+                    .response
+            }
             FlowBlock::Figure {
                 image_id,
                 caption,
@@ -2451,14 +3273,21 @@ impl TocoReaderApp {
         }
     }
 
-    fn on_click_reading_annotation(&mut self, anno_id: u64, pos: Pos2) {
+    fn on_click_reading_annotation(&mut self, anno_id: u64, passage_rect: Rect) {
         self.reading_selection = None;
         self.reading_drag_origin = None;
-        if self.settings.reading_typography.note_display == ReadingNoteDisplay::RightMargin {
+        let use_margin = self.settings.reading_typography.note_display
+            == ReadingNoteDisplay::RightMargin
+            && self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(|tb| tb.last_margin_lane_available);
+        if use_margin {
             self.reading_margin_editing_id = Some(anno_id);
         } else {
-            self.reading_inspect_anno = Some((anno_id, pos));
+            self.reading_inspect_anno = Some((anno_id, passage_rect));
         }
+        self.reading_focus_note_id = Some(anno_id);
     }
 
     fn apply_reading_markup(&mut self, ctx: &egui::Context, act: SelectionMarkupAction) {
@@ -2494,11 +3323,18 @@ impl TocoReaderApp {
                 })
                 .map(|a| a.id);
             if let Some(eid) = existing_id {
-                if self.settings.reading_typography.note_display == ReadingNoteDisplay::RightMargin {
+                let use_margin = self.settings.reading_typography.note_display
+                    == ReadingNoteDisplay::RightMargin
+                    && self
+                        .tabs
+                        .get(self.active_tab)
+                        .is_some_and(|tb| tb.last_margin_lane_available);
+                if use_margin {
                     self.reading_margin_editing_id = Some(eid);
                 } else {
-                    self.reading_inspect_anno = Some((eid, act.anchor_pos));
+                    self.reading_inspect_anno = Some((eid, act.passage_rect));
                 }
+                self.reading_focus_note_id = Some(eid);
                 return;
             }
         }
@@ -2542,13 +3378,33 @@ impl TocoReaderApp {
         };
         let id = tab.annotations.add(act.page, act.color, kind);
         tab.annotations.set_flow_span(id, act.flow_span);
+        if let Some(ref flow) = tab.flow_doc {
+            let sr = crate::annotation_resolver::build_source_range_from_selection(
+                flow,
+                act.flow_span.start_block,
+                act.flow_span.start_char,
+                act.flow_span.end_block,
+                act.flow_span.end_char,
+                &tab.page_texts,
+                tab.annotations.document_id.clone(),
+                tab.annotations.content_fingerprint.clone(),
+            );
+            tab.annotations.set_source_range(id, sr);
+        }
         tab.auto_save(auto_save);
         if act.open_note_editor {
-            if self.settings.reading_typography.note_display == ReadingNoteDisplay::RightMargin {
+            let use_margin = self.settings.reading_typography.note_display
+                == ReadingNoteDisplay::RightMargin
+                && self
+                    .tabs
+                    .get(self.active_tab)
+                    .is_some_and(|tb| tb.last_margin_lane_available);
+            if use_margin {
                 self.reading_margin_editing_id = Some(id);
             } else {
-                self.reading_inspect_anno = Some((id, act.anchor_pos));
+                self.reading_inspect_anno = Some((id, act.passage_rect));
             }
+            self.reading_focus_note_id = Some(id);
         } else {
             let msg = match act.style {
                 ReadingMarkupStyle::Highlight => if is_en { "Highlighted" } else { "已高亮" },
@@ -2561,8 +3417,7 @@ impl TocoReaderApp {
         }
     }
 
-    /// Horizontal morphing Selection Capsule (icon + concise text label, 1 active color dot + expandable
-    /// horizontal color & style tray — zero rainbow clutter, zero tall vertical dropdown!).
+    /// Unified 2-Row Orthogonal Selection Capsule (delegates to `selection_bar::show_selection_capsule`).
     fn show_reading_selection_bar(
         &mut self,
         ctx: &egui::Context,
@@ -2571,13 +3426,11 @@ impl TocoReaderApp {
         is_pdf: bool,
     ) {
         let Some(sel) = self.reading_selection.clone() else {
-            self.sel_bar_palette_open = false;
-            reset_entrance(ctx, Id::new("rm_sel_bar_enter"));
+            reset_entrance(ctx, Id::new(("rm_selection_toolbar", "enter")));
             return;
         };
         if sel.dragging || sel.is_empty() || !self.settings.show_selection_popover {
-            self.sel_bar_palette_open = false;
-            reset_entrance(ctx, Id::new("rm_sel_bar_enter"));
+            reset_entrance(ctx, Id::new(("rm_selection_toolbar", "enter")));
             return;
         }
         let Some(anchor_pos) = sel.toolbar_anchor else {
@@ -2603,283 +3456,87 @@ impl TocoReaderApp {
             first_blk.pdf_glyph_range_for_chars(lo.char_idx, full_c)
         };
 
-        let is_en = self.lang() == ResolvedLang::EnUs;
         let has_lookup = !self.settings.selection_lookup_url.trim().is_empty();
+        // Clamp strictly within the left reading pane when Split View is open!
         let screen = ctx.content_rect();
-        let enter = entrance_progress(ctx, Id::new("rm_sel_bar_enter"), 0.11);
-        let tray_open = self.sel_bar_palette_open;
-        let tray_t = ctx.animate_bool_with_time(
-            Id::new("rm_sel_tray_anim"),
-            tray_open,
-            motion_duration(ctx, 0.12),
-        );
-        if tray_t > 0.002 && tray_t < 0.998 {
-            ctx.request_repaint();
-        }
-        let est_w = if is_en { 430.0 } else { 378.0 }
-            + if is_pdf { 58.0 } else { 0.0 }
-            + if has_lookup { 56.0 } else { 0.0 };
-        let est_h = 42.0 + if tray_open { 38.0 } else { 0.0 };
-        let px = (anchor_pos.x - est_w * 0.5)
-            .clamp(12.0, (screen.right() - est_w - 12.0).max(12.0));
-        let py = if anchor_pos.y - est_h - 10.0 >= screen.top() + 12.0 {
-            anchor_pos.y - est_h - 10.0 + (1.0 - enter) * 4.0
+        let bounds_rect = if let Some(sp) = &self.split_pane
+            && sp.last_canvas_inner_rect.left() > screen.left() + 260.0
+        {
+            Rect::from_min_max(
+                screen.min,
+                Pos2::new(sp.last_canvas_inner_rect.left() - 6.0, screen.bottom()),
+            )
         } else {
-            (anchor_pos.y + 28.0 - (1.0 - enter) * 4.0).min(screen.bottom() - est_h - 12.0)
+            screen
         };
 
-        let mut close_sel = false;
-        let mut do_markup: Option<SelectionMarkupAction> = None;
-        let mut do_copy = false;
-        let mut do_card = false;
-        let mut do_lookup = false;
-        let mut do_orig = false;
+        let out = selection_bar::show_selection_capsule(
+            ctx,
+            &selection_bar::SelectionCapsuleSpec {
+                id_salt: "rm_selection_toolbar",
+                anchor_pos,
+                bounds_rect,
+                prefer_above: true,
+                active_color: self.anno_color,
+                show_peek_pdf: is_pdf,
+                show_lookup: has_lookup,
+                lang: self.lang(),
+                pal,
+            },
+        );
+
+        if let Some(c) = out.picked_color {
+            self.anno_color = c;
+        }
         let active_col = self.anno_color;
 
-        egui::Area::new(Id::new("rm_selection_toolbar"))
-            .order(Order::Foreground)
-            .fixed_pos(Pos2::new(px, py))
-            .show(ctx, |ui| {
-                ui.multiply_opacity(enter);
-                Frame::NONE
-                    .fill(pal.bg_dropdown)
-                    .corner_radius(POPOVER_RADIUS)
-                    .stroke(Stroke::new(1.0, pal.dropdown_border))
-                    .shadow(pal.popover_shadow)
-                    .inner_margin(Margin::symmetric(8, 5))
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(2.0, 5.0);
-
-                        // Row 1: Crisp Horizontal Action Strip (Icon + Text, 1 default color + 1 default underline)
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-
-                            // 1) Split Primary Highlight button: `[● 高亮]` + `[▾]`
-                            if sel_color_pill(
-                                ui,
-                                pal,
-                                active_col.swatch(),
-                                if is_en { "Highlight" } else { "高亮" },
-                            ) {
-                                do_markup = Some(SelectionMarkupAction {
-                                    page: anchor.page,
-                                    text: selected_text.clone(),
-                                    anchor_rect: anchor.norm_rect,
-                                    glyph_range,
-                                    flow_span,
-                                    color: active_col,
-                                    style: ReadingMarkupStyle::Highlight,
-                                    open_note_editor: false,
-                                    anchor_pos,
-                                });
-                                close_sel = true;
-                            }
-                            let (chev_r, chev_resp) =
-                                ui.allocate_exact_size(Vec2::new(20.0, 28.0), Sense::click());
-                            if tray_open || chev_resp.hovered() {
-                                ui.painter().rect_filled(
-                                    chev_r,
-                                    CONTROL_RADIUS,
-                                    if tray_open { pal.active_gray } else { pal.hover_gray },
-                                );
-                            }
-                            paint_icon(
-                                ui.painter(),
-                                Rect::from_center_size(chev_r.center(), Vec2::splat(11.0)),
-                                if tray_open { Icon::ChevronUp } else { Icon::ChevronDown },
-                                if tray_open || chev_resp.hovered() {
-                                    pal.ink_primary
-                                } else {
-                                    pal.ink_muted
-                                },
-                            );
-                            if chev_resp
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(if is_en {
-                                    "Colors & styles"
-                                } else {
-                                    "展开更多颜色与样式"
-                                })
-                                .clicked()
-                            {
-                                self.sel_bar_palette_open = !self.sel_bar_palette_open;
-                            }
-
-                            subtle_v_sep(ui, pal);
-
-                            // 2) Default Underline (`U 划线`)
-                            if sel_action_pill(
-                                ui,
-                                pal,
-                                Icon::Underline,
-                                if is_en { "Underline" } else { "划线" },
-                            ) {
-                                do_markup = Some(SelectionMarkupAction {
-                                    page: anchor.page,
-                                    text: selected_text.clone(),
-                                    anchor_rect: anchor.norm_rect,
-                                    glyph_range,
-                                    flow_span,
-                                    color: active_col,
-                                    style: ReadingMarkupStyle::Underline,
-                                    open_note_editor: false,
-                                    anchor_pos,
-                                });
-                                close_sel = true;
-                            }
-
-                            // 3) Note (`✎ 笔记` -> preserves existing underline/highlight, or creates calm dashed underline)
-                            if sel_action_pill(
-                                ui,
-                                pal,
-                                Icon::Comment,
-                                if is_en { "Note" } else { "笔记" },
-                            ) {
-                                do_markup = Some(SelectionMarkupAction {
-                                    page: anchor.page,
-                                    text: selected_text.clone(),
-                                    anchor_rect: anchor.norm_rect,
-                                    glyph_range,
-                                    flow_span,
-                                    color: active_col,
-                                    style: ReadingMarkupStyle::DashedNote,
-                                    open_note_editor: true,
-                                    anchor_pos,
-                                });
-                                close_sel = true;
-                            }
-
-                            // 4) Copy (`❐ 复制`)
-                            if sel_action_pill(
-                                ui,
-                                pal,
-                                Icon::Copy,
-                                if is_en { "Copy" } else { "复制" },
-                            ) {
-                                do_copy = true;
-                                close_sel = true;
-                            }
-
-                            // 5) Excerpt Card (`▤ 卡片`)
-                            if sel_action_pill(
-                                ui,
-                                pal,
-                                Icon::SaveCard,
-                                if is_en { "Card" } else { "卡片" },
-                            ) {
-                                do_card = true;
-                                close_sel = true;
-                            }
-
-                            if has_lookup
-                                && sel_action_pill(
-                                    ui,
-                                    pal,
-                                    Icon::ColGlobe,
-                                    if is_en { "Lookup" } else { "查词" },
-                                )
-                            {
-                                do_lookup = true;
-                                close_sel = true;
-                            }
-
-                            if is_pdf
-                                && sel_action_pill(
-                                    ui,
-                                    pal,
-                                    Icon::Document,
-                                    if is_en { "Original" } else { "原版" },
-                                )
-                            {
-                                do_orig = true;
-                                close_sel = true;
-                            }
-                        });
-
-                        // Row 2 (Expandable Horizontal Color & Style Tray — sleek horizontal layout!)
-                        if tray_t > 0.04 {
-                            ui.scope(|ui| {
-                                ui.multiply_opacity(tray_t);
-                                hairline_h(ui, pal);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    for c in AnnoColor::ALL {
-                                        let (cr, cresp) = ui.allocate_exact_size(
-                                            Vec2::splat(24.0),
-                                            Sense::click(),
-                                        );
-                                        if c == active_col || cresp.hovered() {
-                                            ui.painter().circle_stroke(
-                                                cr.center(),
-                                                9.2,
-                                                Stroke::new(
-                                                    if c == active_col { 1.6 } else { 1.2 },
-                                                    c.stroke(),
-                                                ),
-                                            );
-                                        }
-                                        ui.painter().circle_filled(cr.center(), 6.2, c.swatch());
-                                        if cresp
-                                            .on_hover_cursor(CursorIcon::PointingHand)
-                                            .on_hover_text(c.name_for(self.lang()))
-                                            .clicked()
-                                        {
-                                            self.anno_color = c;
-                                            do_markup = Some(SelectionMarkupAction {
-                                                page: anchor.page,
-                                                text: selected_text.clone(),
-                                                anchor_rect: anchor.norm_rect,
-                                                glyph_range,
-                                                flow_span,
-                                                color: c,
-                                                style: ReadingMarkupStyle::Highlight,
-                                                open_note_editor: false,
-                                                anchor_pos,
-                                            });
-                                            close_sel = true;
-                                        }
-                                    }
-                                    subtle_v_sep(ui, pal);
-                                    for (st, ico, zh, en) in [
-                                        (ReadingMarkupStyle::Highlight, Icon::Highlight, "高亮", "Highlight"),
-                                        (ReadingMarkupStyle::Underline, Icon::Underline, "下划线", "Underline"),
-                                        (ReadingMarkupStyle::Strikeout, Icon::Strikeout, "删除线", "Strike"),
-                                    ] {
-                                        if sel_action_pill(
-                                            ui,
-                                            pal,
-                                            ico,
-                                            if is_en { en } else { zh },
-                                        ) {
-                                            do_markup = Some(SelectionMarkupAction {
-                                                page: anchor.page,
-                                                text: selected_text.clone(),
-                                                anchor_rect: anchor.norm_rect,
-                                                glyph_range,
-                                                flow_span,
-                                                color: active_col,
-                                                style: st,
-                                                open_note_editor: false,
-                                                anchor_pos,
-                                            });
-                                            close_sel = true;
-                                        }
-                                    }
-                                });
-                            });
-                        }
-                    });
-            });
-
-        if let Some(act) = do_markup {
-            self.apply_reading_markup(ctx, act);
-        }
-        if do_copy {
+        let passage_rect = sel
+            .selection_rect
+            .unwrap_or_else(|| Rect::from_center_size(anchor_pos, Vec2::new(160.0, 26.0)));
+        let mut close_sel = false;
+        if let Some(style_choice) = out.apply_style {
+            let style = match style_choice {
+                selection_bar::MarkupStyleChoice::Highlight => ReadingMarkupStyle::Highlight,
+                selection_bar::MarkupStyleChoice::Underline => ReadingMarkupStyle::Underline,
+                selection_bar::MarkupStyleChoice::Strikeout => ReadingMarkupStyle::Strikeout,
+            };
+            self.apply_reading_markup(
+                ctx,
+                SelectionMarkupAction {
+                    page: anchor.page,
+                    text: selected_text.clone(),
+                    anchor_rect: anchor.norm_rect,
+                    glyph_range,
+                    flow_span,
+                    color: active_col,
+                    style,
+                    open_note_editor: false,
+                    passage_rect,
+                },
+            );
+            close_sel = true;
+        } else if out.open_note {
+            self.apply_reading_markup(
+                ctx,
+                SelectionMarkupAction {
+                    page: anchor.page,
+                    text: selected_text.clone(),
+                    anchor_rect: anchor.norm_rect,
+                    glyph_range,
+                    flow_span,
+                    color: active_col,
+                    style: ReadingMarkupStyle::DashedNote,
+                    open_note_editor: true,
+                    passage_rect,
+                },
+            );
+            close_sel = true;
+        } else if out.copy {
             ctx.copy_text(selected_text.clone());
             let msg = self.tr().toast_copied;
             self.show_toast(ctx, msg);
-        }
-        if do_card {
+            close_sel = true;
+        } else if out.card {
             let doc_title = self.tabs[self.active_tab].display_name().to_owned();
             let draft = card_studio::CardDraft::new(
                 selected_text.clone(),
@@ -2890,8 +3547,8 @@ impl TocoReaderApp {
                 self.lang(),
             );
             self.open_card_studio(draft);
-        }
-        if do_lookup {
+            close_sel = true;
+        } else if out.lookup {
             let enc = percent_encode_url_param(selected_text.trim());
             let tmpl = self.settings.selection_lookup_url.trim();
             let url = if tmpl.contains("{text}") {
@@ -2902,17 +3559,24 @@ impl TocoReaderApp {
             if let Err(e) = open_external_url(&url) {
                 self.show_toast(ctx, e);
             }
+            close_sel = true;
+        } else if out.peek_pdf {
+            let doc_id = self.tabs[self.active_tab].doc_id;
+            let now = ctx.input(|i| i.time);
+            let hint: String = selected_text.trim().chars().take(40).collect();
+            self.open_peek_original_pdf(
+                doc_id,
+                anchor.page,
+                anchor.norm_rect,
+                anchor_pos,
+                (!hint.is_empty()).then_some(hint),
+                now,
+            );
         }
-        if do_orig {
-            let tab = &mut self.tabs[self.active_tab];
-            tab.reading_mode = false;
-            self.immersive_engaged = false;
-            tab.jump_to_target(anchor.page, anchor.norm_rect.y0);
-        }
+
         if close_sel {
             self.reading_selection = None;
             self.reading_drag_origin = None;
-            self.sel_bar_palette_open = false;
         }
     }
 
@@ -2977,15 +3641,17 @@ impl TocoReaderApp {
         }
     }
 
-    /// Mode 1 (`ClickPopup` — default): Clean large-rounded Speech-Bubble Annotation Card with
-    /// triangular pointer beak `"小啾啾"` pointing directly at the clicked passage. Zero colored vertical lines.
+    /// Mode 1 (`ClickPopup`): Side-Avoiding Floating Note Card.
+    /// - Strictly avoids covering `passage_rect` so the reader can read the full excerpt while writing a note!
+    ///   Prefers left/right side beside the passage first, falling back strictly above or below the passage.
+    /// - No redundant excerpt quote line; auto-focuses the note cursor immediately upon opening.
     fn show_reading_anno_inspector(
         &mut self,
         ctx: &egui::Context,
         pal: &ThemePalette,
         is_pdf: bool,
     ) {
-        let Some((anno_id, anchor_pos)) = self.reading_inspect_anno else {
+        let Some((anno_id, passage_rect)) = self.reading_inspect_anno else {
             reset_entrance(ctx, Id::new("rm_anno_pop_enter"));
             return;
         };
@@ -3003,19 +3669,41 @@ impl TocoReaderApp {
         let auto_save = self.settings.auto_save_annotations;
         let screen = ctx.content_rect();
         let enter = entrance_progress(ctx, Id::new("rm_anno_pop_enter"), 0.11);
-        let card_w = 328.0f32.min((screen.width() - 24.0).max(240.0));
-        let est_h = 196.0;
-        let px = (anchor_pos.x - card_w * 0.5)
-            .clamp(12.0, (screen.right() - card_w - 12.0).max(12.0));
-        let place_below = anchor_pos.y + 18.0 + est_h <= screen.bottom() - 12.0;
-        let py = if place_below {
-            anchor_pos.y + 16.0 - (1.0 - enter) * 4.0
+        let card_w = 316.0f32.min((screen.width() - 28.0).max(230.0));
+        let est_h = 168.0;
+        let top_min = (screen.top() + TITLEBAR_HEIGHT + 12.0).min(screen.bottom() - est_h - 12.0);
+        let bot_max = (screen.bottom() - est_h - 16.0).max(top_min);
+        let gap = 16.0;
+
+        // Side-first non-occluding placement:
+        // 1) Right of passage (ideal for left column or single-column with right margin)
+        // 2) Left of passage (ideal for right column in two-column spread!)
+        // 3) Strictly below passage (never covering highlighted text)
+        // 4) Strictly above passage
+        let room_right = screen.right() - 12.0 - (passage_rect.right() + gap);
+        let room_left = (passage_rect.left() - gap) - (screen.left() + 12.0);
+        let (px, py) = if room_right >= card_w {
+            (
+                passage_rect.right() + gap + (1.0 - enter) * 4.0,
+                (passage_rect.top() - 6.0).clamp(top_min, bot_max),
+            )
+        } else if room_left >= card_w {
+            (
+                passage_rect.left() - gap - card_w - (1.0 - enter) * 4.0,
+                (passage_rect.top() - 6.0).clamp(top_min, bot_max),
+            )
         } else {
-            (anchor_pos.y - est_h - 16.0 + (1.0 - enter) * 4.0).max(screen.top() + 12.0)
+            let cx = (passage_rect.center().x - card_w * 0.5)
+                .clamp(screen.left() + 12.0, (screen.right() - card_w - 12.0).max(screen.left() + 12.0));
+            if passage_rect.bottom() + 12.0 + est_h <= screen.bottom() - 12.0 {
+                (cx, passage_rect.bottom() + 12.0 - (1.0 - enter) * 4.0)
+            } else {
+                (cx, (passage_rect.top() - est_h - 12.0 + (1.0 - enter) * 4.0).max(top_min))
+            }
         };
 
         let mut comment = anno_snap.comment.clone();
-        let quote = anno_snap.summary_for(self.lang());
+        let quote = anno_snap.excerpt_text();
         let mut close_pop = false;
         let mut delete_anno = false;
         let mut open_card = false;
@@ -3023,17 +3711,17 @@ impl TocoReaderApp {
 
         let resp = egui::Area::new(Id::new(("rm_anno_inspector", anno_id)))
             .order(Order::Foreground)
-            .fixed_pos(Pos2::new(px, py))
+            .fixed_pos(Pos2::new(px.round(), py.round()))
             .show(ctx, |ui| {
                 ui.multiply_opacity(enter);
-                let inner = Frame::NONE
+                Frame::NONE
                     .fill(pal.bg_dropdown)
-                    .corner_radius(POPOVER_RADIUS)
+                    .corner_radius(CornerRadius::same(12))
                     .stroke(Stroke::new(1.0, pal.dropdown_border))
                     .shadow(pal.popover_shadow)
-                    .inner_margin(Margin::symmetric(14, 12))
+                    .inner_margin(Margin::symmetric(13, 11))
                     .show(ui, |ui| {
-                        ui.set_width(card_w - 28.0);
+                        ui.set_width(card_w - 26.0);
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
 
                         // Top quiet utility strip: 5 color dots + minimal icon actions
@@ -3120,25 +3808,14 @@ impl TocoReaderApp {
                             });
                         });
 
-                        // Clean muted excerpt reference (ZERO colored vertical bar!)
-                        if !quote.trim().is_empty() {
-                            let q_trunc =
-                                truncate_to_width(ui.painter(), &quote, &caption(), card_w - 32.0);
-                            ui.label(
-                                RichText::new(q_trunc)
-                                    .font(caption())
-                                    .color(pal.ink_muted),
-                            );
-                        }
-
-                        // Clean rounded note input inside the speech bubble
+                        // Clean rounded note input (zero redundant quote repetition; auto-focused immediately!)
                         let edit_resp = Frame::NONE
                             .fill(pal.bg_input)
                             .corner_radius(CONTROL_RADIUS)
                             .inner_margin(Margin::symmetric(10, 8))
                             .show(ui, |ui| {
                                 ui.add_sized(
-                                    Vec2::new(card_w - 48.0, 74.0),
+                                    Vec2::new(card_w - 46.0, 76.0),
                                     TextEdit::multiline(&mut comment)
                                         .id_salt(("rm_anno_note_edit", anno_id))
                                         .frame(Frame::NONE)
@@ -3155,20 +3832,77 @@ impl TocoReaderApp {
                                 )
                             })
                             .inner;
+                        if self.reading_focus_note_id == Some(anno_id) {
+                            edit_resp.request_focus();
+                            self.reading_focus_note_id = None;
+                        }
                         if edit_resp.changed() {
                             let tab = &mut self.tabs[self.active_tab];
                             tab.annotations.update_comment(anno_id, comment.clone());
                             tab.auto_save(auto_save);
                         }
+
+                        // Compact `#tag` chips + quick add input
+                        let mut remove_tag: Option<String> = None;
+                        let mut add_tag_val: Option<String> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                            for tg in &anno_snap.tags {
+                                let lbl = format!("#{tg} ×");
+                                let tw = ui
+                                    .painter()
+                                    .layout_no_wrap(lbl.clone(), caption(), pal.ink_secondary)
+                                    .size()
+                                    .x;
+                                let (tr, tresp) = ui.allocate_exact_size(
+                                    Vec2::new(tw + 14.0, 21.0),
+                                    Sense::click(),
+                                );
+                                ui.painter().rect_filled(
+                                    tr,
+                                    CONTROL_RADIUS,
+                                    if tresp.hovered() { pal.hover_gray } else { pal.bg_subtle },
+                                );
+                                ui.painter().text(
+                                    tr.center(),
+                                    Align2::CENTER_CENTER,
+                                    lbl,
+                                    caption(),
+                                    if tresp.hovered() { pal.ink_primary } else { pal.ink_secondary },
+                                );
+                                if tresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    remove_tag = Some(tg.clone());
+                                }
+                            }
+                            let tab = &mut self.tabs[self.active_tab];
+                            let tag_edit = centered_singleline_input_with_font(
+                                ui,
+                                pal,
+                                &mut tab.tag_input_buf,
+                                Vec2::new(96.0, 22.0),
+                                false,
+                                if is_en { "+ #tag" } else { "+ 添加标签" },
+                                Id::new(("rm_anno_tag_input", anno_id)),
+                                caption(),
+                            );
+                            if tag_edit.lost_focus()
+                                && ui.input(|i| i.key_pressed(Key::Enter))
+                                && !tab.tag_input_buf.trim().is_empty()
+                            {
+                                add_tag_val = Some(std::mem::take(&mut tab.tag_input_buf));
+                            }
+                        });
+                        if let Some(tg) = remove_tag {
+                            let tab = &mut self.tabs[self.active_tab];
+                            tab.annotations.toggle_tag(anno_id, &tg);
+                            tab.auto_save(auto_save);
+                        }
+                        if let Some(tg) = add_tag_val {
+                            let tab = &mut self.tabs[self.active_tab];
+                            tab.annotations.add_tag(anno_id, &tg);
+                            tab.auto_save(auto_save);
+                        }
                     });
-                paint_speech_bubble_beak(
-                    ui.painter(),
-                    inner.response.rect,
-                    anchor_pos.x,
-                    place_below,
-                    pal.bg_dropdown,
-                    pal.dropdown_border,
-                );
             });
 
         if delete_anno {
@@ -3190,8 +3924,10 @@ impl TocoReaderApp {
         }
         if jump_orig {
             let y0 = anno_snap.anchor_norm()[1];
+            let now_t = ctx.input(|i| i.time);
             let tab = &mut self.tabs[self.active_tab];
             tab.reading_mode = false;
+            tab.arm_return_prompt(ReturnPromptKind::ReadingMode, anno_snap.page, now_t, is_en);
             self.immersive_engaged = false;
             tab.jump_to_target(anno_snap.page, y0);
         }
@@ -3315,7 +4051,8 @@ impl TocoReaderApp {
                         }
                         MarginEntry::Anno { item, .. } => {
                             let is_editing = self.reading_margin_editing_id == Some(item.id);
-                            let quote = item.summary_for(self.lang());
+                            let pure_excerpt = item.excerpt_text();
+                            let has_comment = !item.comment.trim().is_empty();
                             let probe_rect = Rect::from_min_size(
                                 Pos2::new(slot_rect.left() - 6.0, slot_rect.top() - 4.0),
                                 Vec2::new(inner_w + 12.0, 90.0),
@@ -3339,33 +4076,10 @@ impl TocoReaderApp {
                                     ui.set_width((inner_w - 16.0).max(110.0));
                                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
 
-                                    // Quiet excerpt anchor (ZERO vertical colored bars!)
-                                    if !quote.is_empty() {
-                                        let q_shown = truncate_to_width(
-                                            ui.painter(),
-                                            &quote,
-                                            &caption(),
-                                            (inner_w - 18.0).max(80.0),
-                                        );
-                                        let qresp = ui
-                                            .add(
-                                                egui::Label::new(
-                                                    RichText::new(q_shown)
-                                                        .font(caption())
-                                                        .color(with_alpha_factor(
-                                                            rc.ink_muted,
-                                                            if item_hov { 0.88 } else { 0.56 },
-                                                        )),
-                                                )
-                                                .sense(Sense::click()),
-                                            )
-                                            .on_hover_cursor(CursorIcon::PointingHand);
-                                        if qresp.clicked() {
-                                            self.reading_margin_editing_id = Some(item.id);
-                                        }
-                                    }
-
-                                    // Note text (monochrome editorial ink, inline click-to-edit)
+                                    // Root-cause fix: when the user has a note (or is writing one) right beside
+                                    // the highlighted passage, show ONLY the note — NEVER duplicate comment or
+                                    // repeat the passage quote above it! Only pure highlights with no note yet
+                                    // show a quiet single-line pure excerpt anchor.
                                     if is_editing {
                                         let mut buf = item.comment.clone();
                                         let ed = ui.add(
@@ -3374,7 +4088,7 @@ impl TocoReaderApp {
                                                 .desired_rows(2)
                                                 .desired_width((inner_w - 18.0).max(100.0))
                                                 .frame(Frame::NONE)
-                                                .font(caption())
+                                                .font(body())
                                                 .text_color(rc.ink_primary)
                                                 .hint_text(
                                                     RichText::new(if is_en {
@@ -3385,15 +4099,19 @@ impl TocoReaderApp {
                                                     .color(with_alpha_factor(rc.ink_muted, 0.65)),
                                                 ),
                                         );
+                                        if self.reading_focus_note_id == Some(item.id) {
+                                            ed.request_focus();
+                                            self.reading_focus_note_id = None;
+                                        }
                                         if ed.changed() {
                                             update_comment = Some((item.id, buf));
                                         }
-                                    } else if !item.comment.trim().is_empty() {
+                                    } else if has_comment {
                                         let nresp = ui
                                             .add(
                                                 egui::Label::new(
                                                     RichText::new(item.comment.trim())
-                                                        .font(caption())
+                                                        .font(body())
                                                         .color(rc.ink_secondary),
                                                 )
                                                 .sense(Sense::click()),
@@ -3401,27 +4119,56 @@ impl TocoReaderApp {
                                             .on_hover_cursor(CursorIcon::PointingHand);
                                         if nresp.clicked() {
                                             self.reading_margin_editing_id = Some(item.id);
+                                            self.reading_focus_note_id = Some(item.id);
                                         }
-                                    } else if ctrl_t > 0.05 {
-                                        let nresp = ui
-                                            .add(
-                                                egui::Label::new(
-                                                    RichText::new(if is_en {
-                                                        "Add note…"
-                                                    } else {
-                                                        "添加批注…"
-                                                    })
-                                                    .font(caption())
-                                                    .color(with_alpha_factor(
-                                                        rc.ink_muted,
-                                                        0.68 * ctrl_t,
-                                                    )),
+                                    } else {
+                                        if !pure_excerpt.is_empty() {
+                                            let q_shown = truncate_to_width(
+                                                ui.painter(),
+                                                &pure_excerpt,
+                                                &caption(),
+                                                (inner_w - 18.0).max(80.0),
+                                            );
+                                            let qresp = ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        RichText::new(q_shown)
+                                                            .font(caption())
+                                                            .color(with_alpha_factor(
+                                                                rc.ink_muted,
+                                                                if item_hov { 0.88 } else { 0.56 },
+                                                            )),
+                                                    )
+                                                    .sense(Sense::click()),
                                                 )
-                                                .sense(Sense::click()),
-                                            )
-                                            .on_hover_cursor(CursorIcon::PointingHand);
-                                        if nresp.clicked() {
-                                            self.reading_margin_editing_id = Some(item.id);
+                                                .on_hover_cursor(CursorIcon::PointingHand);
+                                            if qresp.clicked() {
+                                                self.reading_margin_editing_id = Some(item.id);
+                                                self.reading_focus_note_id = Some(item.id);
+                                            }
+                                        }
+                                        if ctrl_t > 0.05 {
+                                            let nresp = ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        RichText::new(if is_en {
+                                                            "Add note…"
+                                                        } else {
+                                                            "添加批注…"
+                                                        })
+                                                        .font(caption())
+                                                        .color(with_alpha_factor(
+                                                            rc.ink_muted,
+                                                            0.68 * ctrl_t,
+                                                        )),
+                                                    )
+                                                    .sense(Sense::click()),
+                                                )
+                                                .on_hover_cursor(CursorIcon::PointingHand);
+                                            if nresp.clicked() {
+                                                self.reading_margin_editing_id = Some(item.id);
+                                                self.reading_focus_note_id = Some(item.id);
+                                            }
                                         }
                                     }
 
@@ -3537,7 +4284,7 @@ impl TocoReaderApp {
         if let Some(item) = open_card {
             let doc_title = self.tabs[self.active_tab].display_name().to_owned();
             let draft = card_studio::CardDraft::new(
-                item.summary_for(self.lang()),
+                item.excerpt_text(),
                 item.comment,
                 item.tags,
                 doc_title,
@@ -3550,349 +4297,595 @@ impl TocoReaderApp {
         self.reading_hovered_anno = next_hovered_anno;
     }
 
-    /// High-craft Reading Appearance & Personalization Popover (`Aa`):
-    /// Generous spacing, unified segmented tracks, tactile paper tiles, and full personalization
-    /// (Font Picker, Text Size, Line Spacing, Paragraph Spacing, Margins/Width, Columns, Notes Mode,
-    /// First-Line Indent, Auto-Immersive, and Paper Tone).
-    pub(super) fn reading_typography_popover(&mut self, ui: &mut Ui, pal: &ThemePalette) -> bool {
+    /// Unified Whisper-Quiet Bottom Reading Bar shared by Single-Column & Two-Column Reading Mode:
+    /// - Clear, comfortable typography (`13px` tabular folio, `14px` standard `Aa` glyph, `16px` crisp icons).
+    /// - Generous breathing room between folio and controls (`10px` button gaps, `30px` targets).
+    /// - Solid filled bookmark icon when bookmarked (NEVER a checkmark!).
+    /// - Column layout lives cleanly in the invariant top toolbar `[View ▾]`, NOT duplicated here.
+    #[allow(clippy::too_many_arguments)]
+    fn render_reading_bottom_bar(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+        rc: &ReadingColors,
+        doc_id: u64,
+        left_x: f32,
+        right_x: f32,
+        foot_y: f32,
+        folio: &str,
+        hover_footer: bool,
+        is_pdf: bool,
+        is_en: bool,
+        cur_page: usize,
+        cur_y_norm: f32,
+        jump_to_original: &mut Option<(usize, f32)>,
+    ) {
+        let folio_font = crate::theme::tabular(13.0);
+        let center_x = (left_x + right_x) * 0.5;
+        let folio_w = ui
+            .painter()
+            .layout_no_wrap(folio.to_owned(), folio_font.clone(), rc.ink_muted)
+            .size()
+            .x;
+        let dock_open = self.reading_dock_popover.is_some();
+
+        // 1) Centered progress folio (legible 13px tabular numeral, quiet yet effortless to read)
+        ui.painter().text(
+            Pos2::new(center_x, foot_y),
+            Align2::CENTER_CENTER,
+            folio,
+            folio_font.clone(),
+            with_alpha_factor(rc.ink_secondary, if hover_footer || dock_open { 0.96 } else { 0.74 }),
+        );
+
+        // 2) Spacious quiet controls to the right of progress folio:
+        //    Unified visual grammar: ALL active icons render Solid (实色) in `pal.accent_ink` with ZERO
+        //    mismatched blue square boxes; ALL inactive icons render Linear (线性) in quiet `idle_ink`!
+        let btn_sz = 30.0f32;
+        let btn_gap = 10.0f32;
+        let total_dock_w = btn_sz * 4.0 + btn_gap * 3.0;
+        let mut bx = (center_x + folio_w * 0.5 + 24.0).round();
+        let max_right = if is_pdf { right_x - 86.0 } else { right_x - 4.0 };
+        if bx + total_dock_w > max_right {
+            bx = (max_right - total_dock_w).max(left_x + 4.0);
+        }
+
+        let idle_ink = with_alpha_factor(rc.ink_secondary, if hover_footer || dock_open { 0.90 } else { 0.68 });
+        let paint_dock_icon = |ui: &mut Ui,
+                               id_tag: &str,
+                               x: f32,
+                               ico: Icon,
+                               active: bool,
+                               tip: &str|
+         -> (Rect, bool) {
+            let r = Rect::from_center_size(Pos2::new(x + btn_sz * 0.5, foot_y), Vec2::splat(btn_sz));
+            let resp = ui
+                .interact(r, Id::new(("rm_dock_btn", doc_id, id_tag)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            let p = ui.painter();
+            if resp.hovered() {
+                p.rect_filled(r, CONTROL_RADIUS, rc.divider);
+            }
+            let col = if active {
+                pal.accent_ink
+            } else if resp.hovered() {
+                rc.ink_primary
+            } else {
+                idle_ink
+            };
+            paint_icon_animated(
+                p,
+                Rect::from_center_size(r.center(), Vec2::splat(16.0)),
+                Id::new(("rm_dock_ico", doc_id, id_tag)),
+                ico,
+                IconVisualState {
+                    active,
+                    hovered: resp.hovered(),
+                    down: resp.is_pointer_button_down_on(),
+                    value: None,
+                },
+                col,
+            );
+            (r, resp.clicked())
+        };
+
+        let cur_pop = self.reading_dock_popover;
+
+        // 1) Theme / Paper Tone (Solid when open, Linear when closed)
+        let theme_open = matches!(cur_pop, Some(ReadingDockPopover::Theme { .. }));
+        let (tr, theme_clicked) = paint_dock_icon(
+            ui,
+            "theme",
+            bx,
+            Icon::Palette,
+            theme_open,
+            if is_en { "Paper theme" } else { "阅读主题" },
+        );
+        if theme_clicked {
+            self.reading_dock_popover = (!theme_open).then_some(ReadingDockPopover::Theme { anchor: tr });
+        }
+        bx += btn_sz + btn_gap;
+
+        // 2) Typography & Spacing (`Aa` standard typographic mark)
+        let typo_open = matches!(cur_pop, Some(ReadingDockPopover::Typography { .. }));
+        {
+            let r = Rect::from_center_size(Pos2::new(bx + btn_sz * 0.5, foot_y), Vec2::splat(btn_sz));
+            let resp = ui
+                .interact(r, Id::new(("rm_dock_btn", doc_id, "typo")), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(if is_en { "Font & spacing" } else { "字体与间距" });
+            let p = ui.painter();
+            if resp.hovered() || typo_open {
+                p.rect_filled(r, CONTROL_RADIUS, rc.divider);
+            }
+            let col = if typo_open {
+                pal.accent_ink
+            } else if resp.hovered() {
+                rc.ink_primary
+            } else {
+                idle_ink
+            };
+            p.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                "Aa",
+                if typo_open { heading(14.0) } else { body() },
+                col,
+            );
+            if resp.clicked() {
+                self.reading_dock_popover = (!typo_open).then_some(ReadingDockPopover::Typography {
+                    anchor: r,
+                    submenu: ReadingTypoSubmenu::None,
+                });
+            }
+        }
+        bx += btn_sz + btn_gap;
+
+        // 3) Companion Notes Toggle (Solid when RightMargin active, Linear when inactive)
+        let margin_on = self.settings.reading_typography.note_display == ReadingNoteDisplay::RightMargin;
+        let (_, notes_clicked) = paint_dock_icon(
+            ui,
+            "notes",
+            bx,
+            Icon::Annotations,
+            margin_on,
+            if margin_on {
+                if is_en { "Margin notes on (click for popup)" } else { "右侧伴读批注已开启（点击切换气泡）" }
+            } else if is_en {
+                "Show notes in right margin"
+            } else {
+                "开启右侧伴读批注"
+            },
+        );
+        if notes_clicked {
+            self.settings.reading_typography.note_display = if margin_on {
+                ReadingNoteDisplay::ClickPopup
+            } else {
+                ReadingNoteDisplay::RightMargin
+            };
+            self.reading_inspect_anno = None;
+            self.reading_dock_popover = None;
+            self.settings.save();
+        }
+        bx += btn_sz + btn_gap;
+
+        // 4) Quick Bookmark Toggle (Solid when bookmarked, Linear when not)
+        let is_bm = self.tabs[self.active_tab].annotations.has_bookmark_on_page(cur_page);
+        let (_, bm_clicked) = paint_dock_icon(
+            ui,
+            "bookmark",
+            bx,
+            Icon::Bookmark,
+            is_bm,
+            if is_bm {
+                if is_en { "Remove bookmark" } else { "取消此页书签" }
+            } else if is_en {
+                "Add bookmark"
+            } else {
+                "添加书签"
+            },
+        );
+        if bm_clicked {
+            self.toggle_page_bookmark(ctx);
+        }
+
+        // 3) PDF-only readable "原版 P.X" link on far right
+        if is_pdf {
+            let pdf_lbl = if is_en {
+                format!("Original P.{}", cur_page + 1)
+            } else {
+                format!("原版 P.{}", cur_page + 1)
+            };
+            let tw = ui
+                .painter()
+                .layout_no_wrap(pdf_lbl.clone(), folio_font.clone(), rc.ink_secondary)
+                .size()
+                .x;
+            let pr = Rect::from_min_size(
+                Pos2::new(right_x - tw - 14.0, foot_y - 13.0),
+                Vec2::new(tw + 14.0, 26.0),
+            );
+            let presp = ui
+                .interact(pr, Id::new(("rm_orig_jump", doc_id)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(if is_en {
+                    "View this page in Original PDF"
+                } else {
+                    "查看原版 PDF 对应页"
+                });
+            if presp.hovered() {
+                ui.painter().rect_filled(pr, CONTROL_RADIUS, rc.divider);
+            }
+            ui.painter().text(
+                pr.center(),
+                Align2::CENTER_CENTER,
+                pdf_lbl,
+                folio_font,
+                if presp.hovered() {
+                    pal.accent_ink
+                } else {
+                    idle_ink
+                },
+            );
+            if presp.clicked() {
+                *jump_to_original = Some((cur_page, cur_y_norm));
+            }
+        }
+    }
+
+    /// Clean, spacious upward-opening popovers for the Quiet Bottom Reading Dock:
+    /// - Standard `14px` `body()` menu rows (`34px` row height, generous padding)
+    /// - Theme: 4 clean swatch rows
+    /// - Typography (`Aa`): 4 single-responsibility cascading menus (`阅读字体 ▸`, `行距 ▸`, `段距 ▸`, `页边距 ▸`)
+    ///   where EVERY submenu is a clean checkmarked vertical list (ZERO crammed multi-row boxes!)
+    fn show_reading_dock_popover(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        let Some(pop) = self.reading_dock_popover else {
+            return;
+        };
         let is_en = self.lang() == ResolvedLang::EnUs;
+        let screen = ctx.content_rect();
+        let mut close_pop = false;
         let mut dirty = false;
         let mut tone_changed = false;
-        let w = ui.available_width();
-        ui.spacing_mut().item_spacing = Vec2::new(6.0, 10.0);
+        let mut next_pop: Option<ReadingDockPopover> = None;
+        let mut sub_anchor: Option<(Pos2, ReadingTypoSubmenu)> = None;
 
-        // 1) Font Family Cards (spacious 2-column grid, never crowded into corners)
-        ui.label(
-            RichText::new(if is_en { "Typeface" } else { "阅读字体" })
-                .font(caption())
-                .color(pal.ink_muted),
-        );
-        let choices = available_reading_fonts();
-        let cur_fam = self
-            .settings
-            .reading_typography
-            .resolved_font_family()
-            .to_owned();
-        let font_items: Vec<(String, String)> = if choices.len() <= 2 {
-            vec![
-                ("sans".into(), if is_en { "Noto Sans".into() } else { "默认黑体".into() }),
-                ("serif".into(), if is_en { "System Serif".into() } else { "系统宋体".into() }),
-            ]
-        } else {
-            choices
-                .iter()
-                .map(|c| {
-                    (
-                        c.id.clone(),
-                        if is_en { c.label_en.clone() } else { c.label_zh.clone() },
-                    )
-                })
-                .collect()
+        let (anchor, menu_w, est_h) = match pop {
+            ReadingDockPopover::Theme { anchor } => (anchor, if is_en { 176.0 } else { 156.0 }, 160.0),
+            ReadingDockPopover::Typography { anchor, .. } => {
+                (anchor, if is_en { 196.0 } else { 176.0 }, 156.0)
+            }
         };
-        let card_gap = 6.0;
-        let card_w = ((w - card_gap) * 0.5).floor();
-        for pair in font_items.chunks(2) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = card_gap;
-                for (id, lbl) in pair {
-                    let active = cur_fam == *id;
-                    let (r, resp) =
-                        ui.allocate_exact_size(Vec2::new(card_w, 34.0), Sense::click());
-                    let bg = if active {
-                        pal.brand_accent_soft
-                    } else if resp.hovered() {
-                        pal.hover_gray
-                    } else {
-                        pal.bg_subtle
-                    };
-                    ui.painter().rect_filled(r, CONTROL_RADIUS, bg);
-                    if active {
-                        ui.painter().rect_stroke(
-                            r,
-                            CONTROL_RADIUS,
-                            Stroke::new(1.1, pal.brand_accent),
-                            StrokeKind::Inside,
-                        );
-                    }
-                    ui.painter().text(
-                        r.center(),
-                        Align2::CENTER_CENTER,
-                        lbl,
-                        reading_font_named(13.0, id, active),
-                        if active { pal.accent_ink } else { pal.ink_primary },
-                    );
-                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !active {
-                        self.settings.reading_typography.font_family = id.clone();
-                        self.settings.reading_typography.serif = id == "serif";
-                        dirty = true;
-                    }
-                }
-            });
-        }
+        let px = (anchor.center().x - menu_w * 0.5)
+            .clamp(10.0, (screen.right() - menu_w - 10.0).max(10.0))
+            .round();
+        let py = (anchor.top() - est_h - 10.0)
+            .clamp(TITLEBAR_HEIGHT + 8.0, (screen.bottom() - est_h - 10.0).max(TITLEBAR_HEIGHT + 8.0))
+            .round();
 
-        // 2) Full-Width Segmented Text Size Stepper (`[ A-  |  18 pt · 100%  |  A+ ]`)
-        {
-            let cur_fs = self.settings.reading_typography.font_size;
-            let cur_step = ((cur_fs / 18.0) * 10.0).round();
-            let pct = ((cur_fs / 18.0) * 100.0).round() as i32;
-            let (track_r, _) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::hover());
-            ui.painter().rect_filled(track_r, CONTROL_RADIUS, pal.bg_subtle);
-            let btn_w = 56.0;
-            let minus_r = Rect::from_min_size(track_r.min, Vec2::new(btn_w, 32.0));
-            let plus_r = Rect::from_min_size(
-                Pos2::new(track_r.right() - btn_w, track_r.top()),
-                Vec2::new(btn_w, 32.0),
-            );
-            let mid_r = Rect::from_min_max(
-                Pos2::new(minus_r.right(), track_r.top()),
-                Pos2::new(plus_r.left(), track_r.bottom()),
-            );
-            let can_dec = cur_fs > 12.8;
-            let can_inc = cur_fs < 33.8;
-            let mresp = ui.interact(
-                minus_r,
-                Id::new("aa_fs_dec"),
-                if can_dec { Sense::click() } else { Sense::hover() },
-            );
-            let presp = ui.interact(
-                plus_r,
-                Id::new("aa_fs_inc"),
-                if can_inc { Sense::click() } else { Sense::hover() },
-            );
-            let cresp = ui
-                .interact(mid_r, Id::new("aa_fs_reset"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(if is_en { "Reset to 100%" } else { "点击还原默认字号" });
-            if can_dec && mresp.hovered() {
-                ui.painter().rect_filled(minus_r.shrink(2.0), CONTROL_RADIUS, pal.hover_gray);
-            }
-            if can_inc && presp.hovered() {
-                ui.painter().rect_filled(plus_r.shrink(2.0), CONTROL_RADIUS, pal.hover_gray);
-            }
-            ui.painter().text(
-                minus_r.center(),
-                Align2::CENTER_CENTER,
-                "A-",
-                body(),
-                if can_dec { pal.ink_primary } else { pal.ink_muted },
-            );
-            ui.painter().text(
-                plus_r.center(),
-                Align2::CENTER_CENTER,
-                "A+",
-                body(),
-                if can_inc { pal.ink_primary } else { pal.ink_muted },
-            );
-            ui.painter().text(
-                mid_r.center(),
-                Align2::CENTER_CENTER,
-                format!("{:.0} pt  ·  {pct}%", cur_fs),
-                tabular_caption(),
-                if cresp.hovered() { pal.ink_primary } else { pal.ink_secondary },
-            );
-            if can_dec && mresp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                let next = (cur_step - 1.0).clamp(7.0, 19.0);
-                self.settings.reading_typography.font_size = (next * 1.8).clamp(12.6, 34.2);
-                dirty = true;
-            }
-            if can_inc && presp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                let next = (cur_step + 1.0).clamp(7.0, 19.0);
-                self.settings.reading_typography.font_size = (next * 1.8).clamp(12.6, 34.2);
-                dirty = true;
-            }
-            if cresp.clicked() && (cur_fs - 18.0).abs() > 0.1 {
-                self.settings.reading_typography.font_size = 18.0;
-                dirty = true;
-            }
-        }
-
-        // 3) Unified Segmented Control Rows (Line Spacing, Paragraph Spacing, Margins/Width, Layout, Notes)
-        let seg_w = 186.0f32.min(w - 72.0);
-        // Line Spacing
-        if let Some(v) = typo_segmented_row(
-            ui,
-            pal,
-            if is_en { "Line Space" } else { "行距" },
-            seg_w,
-            &[
-                (1.48f32, if is_en { "Tight" } else { "紧凑" }),
-                (1.78f32, if is_en { "Normal" } else { "适中" }),
-                (2.04f32, if is_en { "Wide" } else { "宽松" }),
-            ],
-            |v| (self.settings.reading_typography.line_height - *v).abs() < 0.12,
-        ) {
-            self.settings.reading_typography.line_height = v;
-            dirty = true;
-        }
-        // Paragraph Spacing
-        if let Some(v) = typo_segmented_row(
-            ui,
-            pal,
-            if is_en { "Paragraph" } else { "段距" },
-            seg_w,
-            &[
-                (0.65f32, if is_en { "Tight" } else { "紧凑" }),
-                (1.0f32, if is_en { "Normal" } else { "适中" }),
-                (1.45f32, if is_en { "Wide" } else { "宽松" }),
-            ],
-            |v| (self.settings.reading_typography.paragraph_spacing - *v).abs() < 0.18,
-        ) {
-            self.settings.reading_typography.paragraph_spacing = v;
-            dirty = true;
-        }
-        // Page Margins & Column Width
-        if let Some((cw, pm)) = typo_segmented_row(
-            ui,
-            pal,
-            if is_en { "Margins" } else { "页边距" },
-            seg_w,
-            &[
-                ((820.0f32, 0.72f32), if is_en { "Narrow" } else { "窄" }),
-                ((680.0f32, 1.0f32), if is_en { "Medium" } else { "适中" }),
-                ((560.0f32, 1.32f32), if is_en { "Wide" } else { "宽" }),
-            ],
-            |(cw, _)| (self.settings.reading_typography.column_width - *cw).abs() < 55.0,
-        ) {
-            self.settings.reading_typography.column_width = cw;
-            self.settings.reading_typography.page_margin = pm;
-            dirty = true;
-        }
-        // Columns / Spread Layout
-        if let Some(lay) = typo_segmented_row(
-            ui,
-            pal,
-            if is_en { "Layout" } else { "排版" },
-            seg_w,
-            &[
-                (ReadingLayout::Auto, if is_en { "Auto" } else { "自适应" }),
-                (ReadingLayout::Single, if is_en { "1-Col" } else { "单栏" }),
-                (ReadingLayout::TwoColumn, if is_en { "2-Col" } else { "双栏" }),
-            ],
-            |l| self.settings.reading_typography.layout == *l,
-        ) {
-            self.settings.reading_typography.layout = lay;
-            dirty = true;
-        }
-        // Annotation Display Mode (Default Speech Bubble vs Right Margin)
-        if let Some(mode) = typo_segmented_row(
-            ui,
-            pal,
-            if is_en { "Notes" } else { "批注" },
-            seg_w,
-            &[
-                (ReadingNoteDisplay::ClickPopup, if is_en { "Bubble" } else { "气泡显示" }),
-                (ReadingNoteDisplay::RightMargin, if is_en { "Margin" } else { "右侧伴读" }),
-            ],
-            |m| self.settings.reading_typography.note_display == *m,
-        ) {
-            self.settings.reading_typography.note_display = mode;
-            self.reading_inspect_anno = None;
-            dirty = true;
-        }
-
-        hairline_h(ui, pal);
-
-        // 4) Personalization Toggle Switches (First-Line Indent + Auto-Immersive)
-        if typo_switch_row(
-            ui,
-            pal,
-            "aa_sw_indent",
-            if is_en { "First-Line Indent" } else { "段落首行缩进" },
-            self.settings.reading_typography.first_line_indent,
-        ) {
-            self.settings.reading_typography.first_line_indent =
-                !self.settings.reading_typography.first_line_indent;
-            dirty = true;
-        }
-        if typo_switch_row(
-            ui,
-            pal,
-            "aa_sw_imm",
-            if is_en { "Auto-Immersive Bar" } else { "自动隐藏顶栏" },
-            self.settings.auto_immersive,
-        ) {
-            self.settings.auto_immersive = !self.settings.auto_immersive;
-            if !self.settings.auto_immersive {
-                self.immersive_engaged = false;
-                self.immersive_peek = false;
-            }
-            dirty = true;
-        }
-
-        hairline_h(ui, pal);
-
-        // 5) Paper Tone Tactile Tiles (4 full-width tiles with crisp labels)
         let is_flow_book = self
             .current_tab()
             .and_then(|t| t.meta.as_ref())
             .is_some_and(|m| m.kind.is_flow_native());
-        let cur_tone = self
-            .current_tab()
-            .map(|t| self.effective_paper_tone_for_tab(t))
-            .unwrap_or(self.settings.paper_tone);
-        ui.horizontal(|ui| {
-            let tgap = 6.0;
-            let tw = ((w - tgap * 3.0) / 4.0).floor();
-            ui.spacing_mut().item_spacing.x = tgap;
-            for tone in PaperTone::ALL {
-                let active = cur_tone == tone;
-                let (bg, fg, lbl) = match tone {
-                    PaperTone::PureWhite => (
-                        Color32::from_rgb(252, 252, 250),
-                        Color32::from_rgb(36, 36, 40),
-                        if is_en { "White" } else { "纯白" },
-                    ),
-                    PaperTone::WarmPaper => (
-                        Color32::from_rgb(245, 236, 215),
-                        Color32::from_rgb(56, 44, 28),
-                        if is_en { "Warm" } else { "暖纸" },
-                    ),
-                    PaperTone::SoftGray => (
-                        Color32::from_rgb(228, 230, 233),
-                        Color32::from_rgb(42, 44, 48),
-                        if is_en { "Gray" } else { "柔灰" },
-                    ),
-                    PaperTone::NightInvert => (
-                        Color32::from_rgb(26, 28, 32),
-                        Color32::from_rgb(218, 220, 226),
-                        if is_en { "Night" } else { "夜间" },
-                    ),
-                };
-                let (tr, resp) = ui.allocate_exact_size(Vec2::new(tw, 32.0), Sense::click());
-                ui.painter().rect_filled(tr, CONTROL_RADIUS, bg);
-                ui.painter().rect_stroke(
-                    tr,
-                    CONTROL_RADIUS,
-                    Stroke::new(
-                        if active { 1.6 } else { 0.8 },
-                        if active { pal.brand_accent } else { pal.line_strong },
-                    ),
-                    StrokeKind::Inside,
-                );
-                ui.painter().text(
-                    tr.center(),
-                    Align2::CENTER_CENTER,
-                    lbl,
-                    caption(),
-                    fg,
-                );
-                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !active {
-                    if is_flow_book {
-                        self.settings.book_paper_tone = Some(tone);
-                        if let Some(tab) = self.current_tab_mut() {
-                            tab.paper_tone_override = Some(tone);
+
+        let main_resp = egui::Area::new(Id::new("tocoreader_rm_dock_popover"))
+            .order(Order::Foreground)
+            .fixed_pos(Pos2::new(px, py))
+            .show(ctx, |ui| {
+                Frame::NONE
+                    .fill(pal.bg_dropdown)
+                    .corner_radius(CornerRadius::same(12))
+                    .stroke(Stroke::new(1.0, pal.dropdown_border))
+                    .shadow(pal.popover_shadow)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        let inner_w = menu_w - 16.0;
+                        ui.set_width(inner_w);
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+
+                        match pop {
+                            ReadingDockPopover::Theme { .. } => {
+                                let cur_tone = self
+                                    .current_tab()
+                                    .map(|t| self.effective_paper_tone_for_tab(t))
+                                    .unwrap_or(self.settings.paper_tone);
+                                for tone in PaperTone::ALL {
+                                    let active = cur_tone == tone;
+                                    let (dot_col, lbl) = match tone {
+                                        PaperTone::PureWhite => (
+                                            Color32::from_gray(248),
+                                            if is_en { "Pure White" } else { "纯白" },
+                                        ),
+                                        PaperTone::WarmPaper => (
+                                            Color32::from_rgb(245, 234, 210),
+                                            if is_en { "Warm Paper" } else { "暖纸" },
+                                        ),
+                                        PaperTone::SoftGray => (
+                                            Color32::from_gray(224),
+                                            if is_en { "Soft Gray" } else { "柔灰" },
+                                        ),
+                                        PaperTone::NightInvert => (
+                                            Color32::from_gray(26),
+                                            if is_en { "Night" } else { "夜间" },
+                                        ),
+                                    };
+                                    let (r, resp) = ui.allocate_exact_size(
+                                        Vec2::new(inner_w, 34.0),
+                                        Sense::click(),
+                                    );
+                                    let hov = ui.ctx().animate_bool_with_time(
+                                        resp.id.with("tmh"),
+                                        resp.hovered(),
+                                        0.09,
+                                    );
+                                    if hov > 0.01 {
+                                        ui.painter().rect_filled(
+                                            r,
+                                            POPOVER_ITEM_RADIUS,
+                                            with_alpha_factor(pal.hover_gray, hov),
+                                        );
+                                    }
+                                    let dc = Pos2::new(r.left() + 16.0, r.center().y);
+                                    ui.painter().circle_filled(dc, 6.5, dot_col);
+                                    ui.painter().circle_stroke(
+                                        dc,
+                                        6.5,
+                                        Stroke::new(0.9, pal.line_strong),
+                                    );
+                                    ui.painter().text(
+                                        Pos2::new(r.left() + 34.0, r.center().y),
+                                        Align2::LEFT_CENTER,
+                                        lbl,
+                                        body(),
+                                        pal.ink_primary,
+                                    );
+                                    if active {
+                                        paint_thin_checkmark(
+                                            ui.painter(),
+                                            Pos2::new(r.right() - 12.0, r.center().y),
+                                            pal.accent_ink,
+                                        );
+                                    }
+                                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                        if !active {
+                                            if is_flow_book {
+                                                self.settings.book_paper_tone = Some(tone);
+                                                if let Some(tab) = self.current_tab_mut() {
+                                                    tab.paper_tone_override = Some(tone);
+                                                }
+                                            } else {
+                                                self.settings.paper_tone = tone;
+                                                if let Some(tab) = self.current_tab_mut() {
+                                                    tab.paper_tone_override = None;
+                                                }
+                                            }
+                                            dirty = true;
+                                            tone_changed = true;
+                                        }
+                                        close_pop = true;
+                                    }
+                                }
+                            }
+                            ReadingDockPopover::Typography { anchor: a, submenu } => {
+                                // 1) 阅读字体 ▸ (clean Aa mark on the standard left+16 icon axis)
+                                let font_open = submenu == ReadingTypoSubmenu::FontFamily;
+                                let (fr, fresp) = ui.allocate_exact_size(
+                                    Vec2::new(inner_w, 34.0),
+                                    Sense::click(),
+                                );
+                                let fhov = ui.ctx().animate_bool_with_time(
+                                    fresp.id.with("fh"),
+                                    fresp.hovered() || font_open,
+                                    0.09,
+                                );
+                                if font_open {
+                                    ui.painter().rect_filled(fr, POPOVER_ITEM_RADIUS, pal.hover_gray);
+                                } else if fhov > 0.01 {
+                                    ui.painter().rect_filled(
+                                        fr,
+                                        POPOVER_ITEM_RADIUS,
+                                        with_alpha_factor(pal.hover_gray, fhov),
+                                    );
+                                }
+                                ui.painter().text(
+                                    Pos2::new(fr.left() + 16.0, fr.center().y),
+                                    Align2::CENTER_CENTER,
+                                    "Aa",
+                                    caption(),
+                                    lerp_color(pal.ink_secondary, pal.ink_primary, fhov),
+                                );
+                                ui.painter().text(
+                                    Pos2::new(fr.left() + 38.0, fr.center().y),
+                                    Align2::LEFT_CENTER,
+                                    if is_en { "Typeface" } else { "阅读字体" },
+                                    body(),
+                                    pal.ink_primary,
+                                );
+                                paint_icon(
+                                    ui.painter(),
+                                    Rect::from_center_size(
+                                        Pos2::new(fr.right() - 12.0, fr.center().y),
+                                        Vec2::splat(12.0),
+                                    ),
+                                    Icon::ChevronRight,
+                                    lerp_color(pal.ink_muted, pal.ink_secondary, fhov),
+                                );
+                                let fresp = fresp.on_hover_cursor(CursorIcon::PointingHand);
+                                if fresp.hovered() || fresp.clicked() {
+                                    next_pop = Some(ReadingDockPopover::Typography {
+                                        anchor: a,
+                                        submenu: ReadingTypoSubmenu::FontFamily,
+                                    });
+                                }
+                                if font_open || fresp.hovered() {
+                                    sub_anchor = Some((
+                                        Pos2::new(px + menu_w + 6.0, fr.top() - 8.0),
+                                        ReadingTypoSubmenu::FontFamily,
+                                    ));
+                                }
+
+                                hairline_h(ui, pal);
+
+                                // 2) 行距 ▸  3) 段距 ▸  4) 页边距 ▸ (each cascades its own airy 3-row menu!)
+                                for (which, ico, lbl) in [
+                                    (
+                                        ReadingTypoSubmenu::LineHeight,
+                                        Icon::Outline,
+                                        if is_en { "Line Spacing" } else { "行距" },
+                                    ),
+                                    (
+                                        ReadingTypoSubmenu::ParagraphSpacing,
+                                        Icon::Pages,
+                                        if is_en { "Paragraphs" } else { "段距" },
+                                    ),
+                                    (
+                                        ReadingTypoSubmenu::Margins,
+                                        Icon::FitWidth,
+                                        if is_en { "Page Margins" } else { "页边距" },
+                                    ),
+                                ] {
+                                    let is_open = submenu == which;
+                                    let r = menu_row_submenu(ui, pal, ico, lbl, is_open);
+                                    if r.hovered() || r.clicked() {
+                                        next_pop = Some(ReadingDockPopover::Typography {
+                                            anchor: a,
+                                            submenu: which,
+                                        });
+                                    }
+                                    if is_open || r.hovered() {
+                                        sub_anchor = Some((
+                                            Pos2::new(px + menu_w + 6.0, r.rect.top() - 8.0),
+                                            which,
+                                        ));
+                                    }
+                                }
+                            }
                         }
-                    } else {
-                        self.settings.paper_tone = tone;
-                        if let Some(tab) = self.current_tab_mut() {
-                            tab.paper_tone_override = None;
-                        }
-                    }
-                    dirty = true;
-                    tone_changed = true;
-                }
-            }
-        });
+                    });
+            });
+
+        // Clean single-responsibility cascading submenu (all standard 34px rows at 14px `body()` font!)
+        let mut sub_rect: Option<Rect> = None;
+        if let Some((spos, which)) = sub_anchor
+            && which != ReadingTypoSubmenu::None
+        {
+            let sub_w = match which {
+                ReadingTypoSubmenu::FontFamily => if is_en { 176.0 } else { 156.0 },
+                _ => if is_en { 148.0 } else { 132.0 },
+            };
+            let sub_est_h = match which {
+                ReadingTypoSubmenu::FontFamily => 156.0,
+                _ => 124.0,
+            };
+            let sx = if spos.x + sub_w + 10.0 <= screen.right() {
+                spos.x
+            } else {
+                (px - sub_w - 6.0).max(10.0)
+            };
+            let sy = spos.y.clamp(
+                TITLEBAR_HEIGHT + 8.0,
+                (screen.bottom() - sub_est_h - 10.0).max(TITLEBAR_HEIGHT + 8.0),
+            );
+            let sresp = egui::Area::new(Id::new("tocoreader_rm_dock_submenu"))
+                .order(Order::Tooltip)
+                .fixed_pos(Pos2::new(sx.round(), sy.round()))
+                .show(ctx, |ui| {
+                    Frame::NONE
+                        .fill(pal.bg_dropdown)
+                        .corner_radius(CornerRadius::same(12))
+                        .stroke(Stroke::new(1.0, pal.dropdown_border))
+                        .shadow(pal.popover_shadow)
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            let sw = sub_w - 16.0;
+                            ui.set_width(sw);
+                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+
+                            match which {
+                                ReadingTypoSubmenu::FontFamily => {
+                                    let choices = available_reading_fonts();
+                                    let cur_fam = self
+                                        .settings
+                                        .reading_typography
+                                        .resolved_font_family()
+                                        .to_owned();
+                                    let font_items: Vec<(String, String)> = if choices.len() <= 2 {
+                                        vec![
+                                            ("sans".into(), if is_en { "Noto Sans".into() } else { "默认黑体".into() }),
+                                            ("serif".into(), if is_en { "System Serif".into() } else { "系统宋体".into() }),
+                                        ]
+                                    } else {
+                                        choices
+                                            .iter()
+                                            .map(|c| {
+                                                (
+                                                    c.id.clone(),
+                                                    if is_en { c.label_en.clone() } else { c.label_zh.clone() },
+                                                )
+                                            })
+                                            .collect()
+                                    };
+                                    for (id, lbl) in &font_items {
+                                        let active = cur_fam == *id;
+                                        if menu_row_option(ui, pal, None, lbl, active) {
+                                            self.settings.reading_typography.font_family = id.clone();
+                                            self.settings.reading_typography.serif = id == "serif";
+                                            dirty = true;
+                                            close_pop = true;
+                                        }
+                                    }
+                                }
+                                ReadingTypoSubmenu::LineHeight => {
+                                    for (v, lbl) in [
+                                        (1.48f32, if is_en { "Tight" } else { "紧凑" }),
+                                        (1.78f32, if is_en { "Normal" } else { "适中" }),
+                                        (2.04f32, if is_en { "Relaxed" } else { "宽松" }),
+                                    ] {
+                                        let active = (self.settings.reading_typography.line_height - v).abs() < 0.12;
+                                        if menu_row_option(ui, pal, None, lbl, active) {
+                                            self.settings.reading_typography.line_height = v;
+                                            dirty = true;
+                                            close_pop = true;
+                                        }
+                                    }
+                                }
+                                ReadingTypoSubmenu::ParagraphSpacing => {
+                                    for (v, lbl) in [
+                                        (0.65f32, if is_en { "Tight" } else { "紧凑" }),
+                                        (1.0f32, if is_en { "Normal" } else { "适中" }),
+                                        (1.45f32, if is_en { "Relaxed" } else { "宽松" }),
+                                    ] {
+                                        let active = (self.settings.reading_typography.paragraph_spacing - v).abs() < 0.18;
+                                        if menu_row_option(ui, pal, None, lbl, active) {
+                                            self.settings.reading_typography.paragraph_spacing = v;
+                                            dirty = true;
+                                            close_pop = true;
+                                        }
+                                    }
+                                }
+                                ReadingTypoSubmenu::Margins => {
+                                    for ((cw, pm), lbl) in [
+                                        ((820.0f32, 0.72f32), if is_en { "Narrow" } else { "窄" }),
+                                        ((680.0f32, 1.0f32), if is_en { "Normal" } else { "适中" }),
+                                        ((560.0f32, 1.32f32), if is_en { "Wide" } else { "宽" }),
+                                    ] {
+                                        let active = (self.settings.reading_typography.column_width - cw).abs() < 55.0;
+                                        if menu_row_option(ui, pal, None, lbl, active) {
+                                            self.settings.reading_typography.column_width = cw;
+                                            self.settings.reading_typography.page_margin = pm;
+                                            dirty = true;
+                                            close_pop = true;
+                                        }
+                                    }
+                                }
+                                ReadingTypoSubmenu::None => {}
+                            }
+                        });
+                });
+            sub_rect = Some(sresp.response.rect);
+        }
 
         if dirty {
             self.settings.save();
@@ -3916,7 +4909,23 @@ impl TocoReaderApp {
                 self.invalidate_all_link_previews();
             }
         }
-        false
+
+        if close_pop {
+            self.reading_dock_popover = None;
+        } else {
+            if let Some(np) = next_pop {
+                self.reading_dock_popover = Some(np);
+            }
+            if ctx.input(|i| i.pointer.any_pressed()) {
+                let ptr = ctx.input(|i| i.pointer.interact_pos()).unwrap_or(Pos2::ZERO);
+                let in_main = main_resp.response.rect.contains(ptr);
+                let in_sub = sub_rect.is_some_and(|r| r.contains(ptr));
+                let in_trig = anchor.contains(ptr);
+                if !in_main && !in_sub && !in_trig {
+                    self.reading_dock_popover = None;
+                }
+            }
+        }
     }
 }
 
@@ -4050,6 +5059,30 @@ fn paint_live_annotation_strokes(
     }
 }
 
+/// Paint live cross-style search highlights directly over galley rows (P0-04 + §8.2):
+/// - Works across styled runs (e.g., bold `"机器"` + plain `"学习"` matches `"机器学习"` cleanly!).
+/// - Requires ZERO repagination when typing in `Ctrl+F`!
+#[allow(clippy::too_many_arguments)]
+fn paint_live_search_highlights(
+    painter: &egui::Painter,
+    galley: &egui::Galley,
+    galley_origin: Pos2,
+    row_start: usize,
+    row_end: usize,
+    plain: &str,
+    query: &str,
+    fill: Color32,
+) {
+    if query.is_empty() || plain.is_empty() {
+        return;
+    }
+    for (c0, c1) in crate::locator::find_all_normalized_matches(plain, query) {
+        for r in galley_span_rects(galley, galley_origin, row_start, row_end, c0, c1) {
+            painter.rect_filled(r.shrink2(Vec2::new(0.0, 1.0)), 2.5, fill);
+        }
+    }
+}
+
 fn paint_dashed_hline(painter: &egui::Painter, x0: f32, x1: f32, y: f32, stroke: Stroke) {
     const DASH: f32 = 4.0;
     const GAP: f32 = 3.0;
@@ -4059,144 +5092,6 @@ fn paint_dashed_hline(painter: &egui::Painter, x0: f32, x1: f32, y: f32, stroke:
         painter.line_segment([Pos2::new(x, y), Pos2::new(end, y)], stroke);
         x += DASH + GAP;
     }
-}
-
-/// Match annotations to a specific `FlowBlock` with 100% precision:
-/// 1. Exact `flow_span` when created in Reading Mode (zero bleeding into adjacent paragraphs!).
-/// 2. Exact substring match when imported from PDF canvas / older sidecar.
-/// 3. Strict containment fallback ONLY for text-less PDF highlights (never on flow-native docs!).
-fn match_block_annotations_live(
-    bi: usize,
-    blk: &FlowBlock,
-    annos: &[Annotation],
-    is_flow_native: bool,
-) -> Vec<LiveAnnoSpan> {
-    let anchor = blk.anchor();
-    let plain = blk.plain_text();
-    let total_chars = plain.chars().count();
-    if total_chars == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-
-    for a in annos {
-        let (text, rects, is_hl, is_ul, ul_w, is_st) = match &a.kind {
-            AnnotationKind::Highlight { text, rects } => {
-                (text.as_str(), rects.as_slice(), true, false, 0.0, false)
-            }
-            AnnotationKind::Underline { text, rects, width } => {
-                (text.as_str(), rects.as_slice(), false, true, *width, false)
-            }
-            AnnotationKind::Strikeout { text, rects, .. } => {
-                (text.as_str(), rects.as_slice(), false, false, 0.0, true)
-            }
-            _ => continue,
-        };
-        // Explicit Underline (`width = 2.0`) NEVER degrades into dashed even after adding a note!
-        // Only fresh notes created on plain text (`width <= 1.25`) render as subtle dashed underlines.
-        let is_dashed_note = is_ul && ul_w <= 1.25;
-
-        // 1) Authoritative exact `FlowSpan` match (immune to duplicate words or adjacent block y-overlap)
-        if let Some(span) = a.flow_span {
-            if bi >= span.start_block && bi <= span.end_block {
-                let c0 = if bi == span.start_block {
-                    span.start_char.min(total_chars)
-                } else {
-                    0
-                };
-                let c1 = if bi == span.end_block {
-                    span.end_char.min(total_chars)
-                } else {
-                    total_chars
-                };
-                if c0 < c1 {
-                    out.push(LiveAnnoSpan {
-                        anno_id: a.id,
-                        color: a.color,
-                        char_start: c0,
-                        char_end: c1,
-                        is_highlight: is_hl,
-                        is_dashed_note,
-                        is_underline: is_ul && !is_dashed_note,
-                        is_strike: is_st,
-                    });
-                }
-            }
-            continue;
-        }
-
-        // 2) Legacy / PDF-canvas annotation: must be on same page
-        if a.page != anchor.page {
-            continue;
-        }
-        let needle = text.trim();
-        if !needle.is_empty() {
-            if let Some(b0) = plain.find(needle) {
-                let c0 = plain[..b0].chars().count();
-                let c1 = c0 + needle.chars().count();
-                if c0 < c1 {
-                    out.push(LiveAnnoSpan {
-                        anno_id: a.id,
-                        color: a.color,
-                        char_start: c0,
-                        char_end: c1,
-                        is_highlight: is_hl,
-                        is_dashed_note,
-                        is_underline: is_ul && !is_dashed_note,
-                        is_strike: is_st,
-                    });
-                }
-                continue;
-            }
-            if needle.contains('\n')
-                && let Some((b0, len)) = needle
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| l.len() >= 3)
-                    .find_map(|l| plain.find(l).map(|p| (p, l.len())))
-            {
-                let c0 = plain[..b0].chars().count();
-                let c1 = c0 + plain[b0..b0 + len].chars().count();
-                if c0 < c1 {
-                    out.push(LiveAnnoSpan {
-                        anno_id: a.id,
-                        color: a.color,
-                        char_start: c0,
-                        char_end: c1,
-                        is_highlight: is_hl,
-                        is_dashed_note,
-                        is_underline: is_ul && !is_dashed_note,
-                        is_strike: is_st,
-                    });
-                }
-            }
-            // NEVER fall back to loose vertical y-overlap when `needle` is non-empty!
-            continue;
-        }
-
-        // 3) Text-less area highlight on PDF only: strict containment without bleeding tolerance
-        if !is_flow_native
-            && let Some(first_r) = rects.first()
-        {
-            let cy = (first_r.y0 + first_r.y1) * 0.5;
-            if anchor.norm_rect.height() > 0.001
-                && cy >= anchor.norm_rect.y0
-                && cy <= anchor.norm_rect.y1
-            {
-                out.push(LiveAnnoSpan {
-                    anno_id: a.id,
-                    color: a.color,
-                    char_start: 0,
-                    char_end: total_chars,
-                    is_highlight: is_hl,
-                    is_dashed_note,
-                    is_underline: is_ul && !is_dashed_note,
-                    is_strike: is_st,
-                });
-            }
-        }
-    }
-    out
 }
 
 fn find_link_at_char(blk: &FlowBlock, char_idx: usize) -> Option<&FlowLinkTarget> {
@@ -4239,15 +5134,22 @@ fn find_anno_at_char(slice: &RenderedTextSlice, char_idx: usize) -> Option<u64> 
     })
 }
 
-fn expand_word_bounds(text: &str, char_idx: usize) -> (usize, usize) {
+/// P1-08: Language-aware word boundary expansion on double-click:
+/// - Preserves technical tokens (`C++`, `HTTP/2`, `3.5`, `snake_case`, hyphenated words).
+/// - For CJK prose without spaces, stops cleanly at punctuation, structural particles
+///   (`的/了/在/是/和/与/中/对/将/把/被/而/且/但/等`), and caps span to a natural 2–4 char word
+///   window instead of swallowing an entire 18-char clause!
+pub(super) fn expand_word_bounds(text: &str, char_idx: usize) -> (usize, usize) {
     let chars: Vec<char> = text.chars().collect();
     if chars.is_empty() {
         return (0, 0);
     }
     let idx = char_idx.min(chars.len() - 1);
     let ch = chars[idx];
-    let is_ascii_word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-    if is_ascii_word(ch) {
+    let is_ascii_word = |c: char| {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/' | '.')
+    };
+    if ch.is_ascii_alphanumeric() || (matches!(ch, '_' | '+') && idx > 0) {
         let mut lo = idx;
         while lo > 0 && is_ascii_word(chars[lo - 1]) {
             lo -= 1;
@@ -4256,6 +5158,13 @@ fn expand_word_bounds(text: &str, char_idx: usize) -> (usize, usize) {
         while hi < chars.len() && is_ascii_word(chars[hi]) {
             hi += 1;
         }
+        // Trim trailing sentence dot/slash so `HTTP/2.` doesn't swallow the period
+        while hi > lo + 1 && matches!(chars[hi - 1], '.' | '/' | '-') {
+            hi -= 1;
+        }
+        while lo < hi - 1 && matches!(chars[lo], '.' | '/' | '-') {
+            lo += 1;
+        }
         return (lo, hi);
     }
     let is_sep = |c: char| {
@@ -4263,21 +5172,97 @@ fn expand_word_bounds(text: &str, char_idx: usize) -> (usize, usize) {
             || matches!(
                 c,
                 '，' | '。' | '、' | '！' | '？' | '；' | '：' | '（' | '）' | '《' | '》' | '“'
-                    | '”' | '‘' | '’' | ',' | '.' | '!' | '?' | ';' | ':' | '(' | ')' | '"' | '\''
+                    | '”' | '‘' | '’' | '【' | '】' | '「' | '」' | ',' | '.' | '!' | '?' | ';'
+                    | ':' | '(' | ')' | '[' | ']' | '"' | '\''
             )
     };
     if is_sep(ch) {
         return (idx, (idx + 1).min(chars.len()));
     }
+    let is_cjk = |c: char| {
+        matches!(
+            c as u32,
+            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF
+        )
+    };
+    let is_cjk_stop = |c: char| {
+        matches!(
+            c,
+            '的' | '了' | '着' | '过' | '在' | '是' | '和' | '与' | '及' | '或' | '而' | '且'
+                | '但' | '却' | '就' | '都' | '也' | '还' | '把' | '被' | '将' | '对' | '从' | '向'
+                | '于' | '为' | '以' | '中' | '里' | '上' | '下' | '后' | '前' | '等' | '会' | '能'
+                | '可' | '不' | '没' | '有' | '这' | '那' | '其' | '之'
+        )
+    };
+    if is_cjk(ch) {
+        if is_cjk_stop(ch) {
+            return (idx, (idx + 1).min(chars.len()));
+        }
+        // Find contiguous CJK non-stop run containing `idx`
+        let mut run_lo = idx;
+        while run_lo > 0 && is_cjk(chars[run_lo - 1]) && !is_cjk_stop(chars[run_lo - 1]) {
+            run_lo -= 1;
+        }
+        let mut run_hi = idx + 1;
+        while run_hi < chars.len() && is_cjk(chars[run_hi]) && !is_cjk_stop(chars[run_hi]) {
+            run_hi += 1;
+        }
+        let run_len = run_hi - run_lo;
+        if run_len <= 4 {
+            return (run_lo, run_hi);
+        }
+        // For longer uninterrupted CJK runs, snap to a clean 2–4 char local phrase window around `idx`
+        let lo = idx.saturating_sub(1).max(run_lo);
+        let hi = (lo + 4).min(run_hi);
+        let lo = hi.saturating_sub(4).max(run_lo).min(idx);
+        return (lo, hi);
+    }
     let mut lo = idx;
-    while lo > 0 && !is_sep(chars[lo - 1]) && idx - lo < 10 {
+    while lo > 0 && !is_sep(chars[lo - 1]) && !is_cjk(chars[lo - 1]) && idx - lo < 10 {
         lo -= 1;
     }
     let mut hi = idx + 1;
-    while hi < chars.len() && !is_sep(chars[hi]) && hi - lo < 18 {
+    while hi < chars.len() && !is_sep(chars[hi]) && !is_cjk(chars[hi]) && hi - lo < 16 {
         hi += 1;
     }
     (lo, hi)
+}
+
+/// P1-22: Resolve a Markdown `#fragment` (either raw heading text or GitHub-style slug)
+/// to the matching `FlowBlock::Heading` index inside `flow`.
+pub(super) fn find_heading_block_by_fragment(flow: &FlowDocument, fragment: &str) -> Option<usize> {
+    let target_norm = normalize_heading_slug(fragment);
+    if target_norm.is_empty() {
+        return None;
+    }
+    // 1) Exact slug / normalized match
+    for (bi, blk) in flow.blocks.iter().enumerate() {
+        if let FlowBlock::Heading { .. } = blk {
+            let h_slug = normalize_heading_slug(&blk.plain_text());
+            if h_slug == target_norm {
+                return Some(bi);
+            }
+        }
+    }
+    // 2) Substring fallback (e.g. `#安装` matching `## 1. 安装说明`)
+    for (bi, blk) in flow.blocks.iter().enumerate() {
+        if let FlowBlock::Heading { .. } = blk {
+            let h_slug = normalize_heading_slug(&blk.plain_text());
+            if h_slug.contains(&target_norm) {
+                return Some(bi);
+            }
+        }
+    }
+    None
+}
+
+fn normalize_heading_slug(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('#')
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '_' | '.' | ':' | '：' | '、' | '·'))
+        .flat_map(|c| c.to_lowercase())
+        .collect()
 }
 
 fn extract_selection_text(flow: &FlowDocument, lo: FlowTextPos, hi: FlowTextPos) -> String {
@@ -4323,8 +5308,7 @@ fn paginate_flow_document(
     let mut columns: Vec<BookColumn> = Vec::new();
     let mut cur = BookColumn::default();
     let mut cur_y = 0.0f32;
-    let para_gap =
-        (typo.font_size * 0.42 * typo.paragraph_spacing.clamp(0.6, 1.6)).clamp(4.0, 22.0);
+    let para_gap = two_col_para_gap(typo);
 
     let push_col = |columns: &mut Vec<BookColumn>, cur: &mut BookColumn, cur_y: &mut f32| {
         if !cur.slices.is_empty() {
@@ -4605,16 +5589,151 @@ fn paginate_flow_document(
 }
 
 fn find_chapter_title_for_page(flow: &FlowDocument, page: usize) -> Option<String> {
-    let mut best: Option<String> = None;
-    for item in &flow.outlines {
-        if let Some(p) = item.page
-            && p <= page
-            && !item.title.trim().is_empty()
-        {
-            best = Some(item.title.trim().to_owned());
+    fn walk(items: &[OutlineItem], page: usize, best: &mut Option<String>) {
+        for item in items {
+            if let Some(p) = item.page
+                && p <= page
+                && !item.title.trim().is_empty()
+            {
+                *best = Some(item.title.trim().to_owned());
+            }
+            if !item.children.is_empty() {
+                walk(&item.children, page, best);
+            }
         }
     }
+    let mut best: Option<String> = None;
+    walk(&flow.outlines, page, &mut best);
     best
+}
+
+/// Resolve the right-side running header label without EVER repeating the book title on both sides!
+pub(super) fn resolve_running_header_right(
+    flow: &FlowDocument,
+    book_title: &str,
+    page: usize,
+    is_pdf: bool,
+    is_en: bool,
+) -> String {
+    let total = flow.page_count.max(1);
+    let fallback = if is_pdf {
+        if is_en {
+            format!("Page {} of {total}", page + 1)
+        } else {
+            format!("第 {} / {total} 页", page + 1)
+        }
+    } else if is_en {
+        format!("Section {} / {total}", page + 1)
+    } else {
+        format!("第 {} / {total} 节", page + 1)
+    };
+    let Some(chap) = find_chapter_title_for_page(flow, page) else {
+        return fallback;
+    };
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '–' | '—' | ':' | '：'))
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    };
+    let nc = norm(&chap);
+    let nt = norm(book_title);
+    if nc.is_empty() || nc == nt || (!nt.is_empty() && (nt.starts_with(&nc) || nc.starts_with(&nt))) {
+        fallback
+    } else {
+        chap
+    }
+}
+
+/// Compute the exact Unicode scalar offset of the first visible line inside a rendered slice
+/// (fixes P0-02 §changes: multi-screen paragraphs now resume & bookmark at the exact visible line!).
+fn first_visible_char_in_slice(sl: &RenderedTextSlice, top_y: f32) -> usize {
+    if sl.galley.rows.is_empty() {
+        return 0;
+    }
+    let mut char_acc = 0usize;
+    for row in &sl.galley.rows {
+        let row_bottom = sl.galley_origin.y + row.rect().bottom();
+        if row_bottom >= top_y {
+            return char_acc;
+        }
+        char_acc += usize::from(row.char_count_including_newline());
+    }
+    char_acc
+}
+
+/// Compute the exact `(block_idx, char_offset)` of the VERY FIRST slice in a paginated column
+/// (guarantees `block_idx` and `char_offset` always belong to the exact same block!).
+fn first_block_and_char_of_column(col: &BookColumn) -> (usize, usize) {
+    match col.slices.first() {
+        Some(BookSlice::TextRows {
+            block_idx,
+            galley,
+            row_start,
+            ..
+        }) => {
+            let c0 = galley
+                .rows
+                .iter()
+                .take(*row_start)
+                .map(|r| usize::from(r.char_count_including_newline()))
+                .sum();
+            (*block_idx, c0)
+        }
+        Some(BookSlice::Atomic { block_idx, .. }) => (*block_idx, 0),
+        None => (col.first_block, 0),
+    }
+}
+
+/// Find the paginated column index that actually contains `(target_block, target_char_offset)`
+/// so jumping into the middle of a 3-screen paragraph lands on the right two-page spread!
+fn find_column_for_block_char(
+    columns: &[BookColumn],
+    target_block: usize,
+    target_char: usize,
+) -> usize {
+    let mut fallback_col: Option<usize> = None;
+    for (ci, col) in columns.iter().enumerate() {
+        for sl in &col.slices {
+            match sl {
+                BookSlice::TextRows {
+                    block_idx,
+                    galley,
+                    row_start,
+                    row_end,
+                    ..
+                } if *block_idx == target_block => {
+                    if fallback_col.is_none() {
+                        fallback_col = Some(ci);
+                    }
+                    let c0: usize = galley
+                        .rows
+                        .iter()
+                        .take(*row_start)
+                        .map(|r| usize::from(r.char_count_including_newline()))
+                        .sum();
+                    let c1: usize = c0
+                        + galley
+                            .rows
+                            .iter()
+                            .skip(*row_start)
+                            .take(row_end.saturating_sub(*row_start))
+                            .map(|r| usize::from(r.char_count_including_newline()))
+                            .sum::<usize>();
+                    if target_char >= c0 && target_char < c1.max(c0 + 1) {
+                        return ci;
+                    }
+                }
+                _ if sl.block_idx() >= target_block => {
+                    if fallback_col.is_none() {
+                        fallback_col = Some(ci);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fallback_col.unwrap_or(0)
 }
 
 fn hash_str(s: &str) -> u64 {
@@ -4658,135 +5777,6 @@ fn paint_speech_bubble_beak(
     );
     painter.line_segment([left_pt, tip_pt], Stroke::new(1.0, border));
     painter.line_segment([tip_pt, right_pt], Stroke::new(1.0, border));
-}
-
-fn typo_segmented_row<T: Copy>(
-    ui: &mut Ui,
-    pal: &ThemePalette,
-    label: &str,
-    track_w: f32,
-    options: &[(T, &str)],
-    is_active: impl Fn(&T) -> bool,
-) -> Option<T> {
-    let mut picked = None;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).font(caption()).color(pal.ink_secondary));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (track_r, _) = ui.allocate_exact_size(Vec2::new(track_w, 28.0), Sense::hover());
-            ui.painter().rect_filled(track_r, CONTROL_RADIUS, pal.bg_subtle);
-            let n = options.len().max(1) as f32;
-            let cell_w = (track_r.width() - 4.0) / n;
-            for (i, (val, txt)) in options.iter().enumerate() {
-                let cr = Rect::from_min_size(
-                    Pos2::new(track_r.left() + 2.0 + i as f32 * cell_w, track_r.top() + 2.0),
-                    Vec2::new(cell_w, track_r.height() - 4.0),
-                );
-                let active = is_active(val);
-                let resp = ui
-                    .interact(cr, Id::new(("aa_seg", label, i)), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                if active {
-                    ui.painter().rect_filled(cr, MICRO_RADIUS, pal.brand_accent_soft);
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(cr, MICRO_RADIUS, pal.hover_gray);
-                }
-                ui.painter().text(
-                    cr.center(),
-                    Align2::CENTER_CENTER,
-                    *txt,
-                    caption(),
-                    if active {
-                        pal.accent_ink
-                    } else if resp.hovered() {
-                        pal.ink_primary
-                    } else {
-                        pal.ink_secondary
-                    },
-                );
-                if resp.clicked() && !active {
-                    picked = Some(*val);
-                }
-            }
-        });
-    });
-    picked
-}
-
-fn typo_switch_row(
-    ui: &mut Ui,
-    pal: &ThemePalette,
-    id_salt: &str,
-    label: &str,
-    on: bool,
-) -> bool {
-    let mut toggled = false;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).font(caption()).color(pal.ink_secondary));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), Sense::click());
-            let t = ui.ctx().animate_bool_with_time(Id::new(id_salt), on, 0.14);
-            let track_col = lerp_color(pal.line_strong, pal.brand_accent, t);
-            ui.painter().rect_filled(r, CornerRadius::same(10), track_col);
-            let knob_x = egui::lerp((r.left() + 10.0)..=(r.right() - 10.0), t);
-            ui.painter()
-                .circle_filled(Pos2::new(knob_x, r.center().y), 7.5, Color32::WHITE);
-            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                toggled = true;
-            }
-        });
-    });
-    toggled
-}
-
-pub(super) fn sel_color_pill(ui: &mut Ui, pal: &ThemePalette, dot: Color32, lbl: &str) -> bool {
-    let tw = ui
-        .painter()
-        .layout_no_wrap(lbl.to_owned(), caption(), pal.ink_primary)
-        .size()
-        .x;
-    let w = (tw + 30.0).ceil();
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(r, CONTROL_RADIUS, pal.hover_gray);
-    }
-    let dot_c = Pos2::new(r.left() + 12.0, r.center().y);
-    ui.painter().circle_filled(dot_c, 5.2, dot);
-    ui.painter().text(
-        Pos2::new(r.left() + 22.0, r.center().y),
-        Align2::LEFT_CENTER,
-        lbl,
-        caption(),
-        if resp.hovered() { pal.ink_primary } else { pal.ink_secondary },
-    );
-    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
-}
-
-pub(super) fn sel_action_pill(ui: &mut Ui, pal: &ThemePalette, icon: Icon, lbl: &str) -> bool {
-    let tw = ui
-        .painter()
-        .layout_no_wrap(lbl.to_owned(), caption(), pal.ink_primary)
-        .size()
-        .x;
-    let w = (tw + 32.0).ceil();
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(r, CONTROL_RADIUS, pal.hover_gray);
-    }
-    let ink = if resp.hovered() { pal.ink_primary } else { pal.ink_secondary };
-    paint_icon(
-        ui.painter(),
-        Rect::from_center_size(Pos2::new(r.left() + 13.0, r.center().y), Vec2::splat(13.5)),
-        icon,
-        ink,
-    );
-    ui.painter().text(
-        Pos2::new(r.left() + 24.0, r.center().y),
-        Align2::LEFT_CENTER,
-        lbl,
-        caption(),
-        ink,
-    );
-    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
 /// Build clean base `LayoutJob` for typography + inline search highlights (annotations paint separately!).

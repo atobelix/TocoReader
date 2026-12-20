@@ -603,272 +603,62 @@ impl TocoReaderApp {
         sel: TextSelection,
     ) {
         let lang = self.lang();
-        let is_en = lang == ResolvedLang::EnUs;
         let content = ctx.content_rect();
-        let top_min = TITLEBAR_HEIGHT + TOOLBAR_HEIGHT + 8.0;
+        let top_min = TITLEBAR_HEIGHT + TOOLBAR_HEIGHT;
+        let bounds = Rect::from_min_max(Pos2::new(content.left(), top_min), content.max);
         let has_lookup = !self.settings.selection_lookup_url.trim().is_empty();
-        let tray_open = self.sel_bar_palette_open;
-        let tray_t = ctx.animate_bool_with_time(
-            Id::new("pdf_sel_tray_anim"),
-            tray_open,
-            motion_duration(ctx, 0.12),
-        );
-        if tray_t > 0.002 && tray_t < 0.998 {
-            ctx.request_repaint();
-        }
-        let bar_w = if is_en { 416.0 } else { 366.0 } + if has_lookup { 56.0 } else { 0.0 };
-        let bar_h = 40.0 + if tray_open { 38.0 } else { 0.0 };
         let now = ctx.input(|i| i.time);
         let width = self.stroke_width;
-        let pop_t = ctx.animate_bool_with_time(Id::new("sel_popover_anim"), true, 0.12);
-        let rise = (1.0 - ease_out_cubic(pop_t)) * 5.0;
-
-        let y = if anchor.y + 14.0 + bar_h <= content.bottom() - 12.0 {
-            anchor.y + 14.0 + rise
-        } else {
-            (anchor.y - bar_h - 14.0 - rise).max(top_min)
-        };
-        let bar_pos = Pos2::new(
-            (anchor.x - bar_w * 0.5).clamp(10.0, (content.right() - bar_w - 10.0).max(10.0)),
-            y.max(top_min),
-        );
         let auto_save = self.settings.auto_save_annotations;
+
+        let out = selection_bar::show_selection_capsule(
+            ctx,
+            &selection_bar::SelectionCapsuleSpec {
+                id_salt: "selection_floating_bar",
+                anchor_pos: anchor,
+                bounds_rect: bounds,
+                prefer_above: false,
+                active_color: self.anno_color,
+                show_peek_pdf: false,
+                show_lookup: has_lookup,
+                lang,
+                pal,
+            },
+        );
+
+        if let Some(c) = out.picked_color {
+            self.anno_color = c;
+        }
         let active_col = self.anno_color;
 
-        let mut apply_hl: Option<AnnoColor> = None;
-        let mut apply_ul = false;
-        let mut apply_st = false;
-        let mut apply_note = false;
-        let mut apply_copy = false;
-        let mut apply_card = false;
-        let mut apply_lookup = false;
-
-        egui::Area::new(Id::new("selection_floating_bar"))
-            .order(Order::Foreground)
-            .fixed_pos(bar_pos)
-            .show(ctx, |ui| {
-                Frame::NONE
-                    .fill(pal.bg_dropdown)
-                    .corner_radius(POPOVER_RADIUS)
-                    .stroke(Stroke::new(1.0, pal.dropdown_border))
-                    .shadow(pal.popover_shadow)
-                    .inner_margin(Margin::symmetric(8, 5))
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(2.0, 5.0);
-
-                        // Row 1: Unified Horizontal Action Capsule (Icon + Label, 1 active color + 1 default underline)
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-
-                            if reading_mode::sel_color_pill(
-                                ui,
-                                pal,
-                                active_col.swatch(),
-                                if is_en { "Highlight" } else { "高亮" },
-                            ) {
-                                apply_hl = Some(active_col);
-                            }
-                            let (chev_r, chev_resp) =
-                                ui.allocate_exact_size(Vec2::new(20.0, 28.0), Sense::click());
-                            if tray_open || chev_resp.hovered() {
-                                ui.painter().rect_filled(
-                                    chev_r,
-                                    CONTROL_RADIUS,
-                                    if tray_open { pal.active_gray } else { pal.hover_gray },
-                                );
-                            }
-                            paint_icon(
-                                ui.painter(),
-                                Rect::from_center_size(chev_r.center(), Vec2::splat(11.0)),
-                                if tray_open { Icon::ChevronUp } else { Icon::ChevronDown },
-                                if tray_open || chev_resp.hovered() {
-                                    pal.ink_primary
-                                } else {
-                                    pal.ink_muted
-                                },
-                            );
-                            if chev_resp
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(if is_en {
-                                    "Colors & styles"
-                                } else {
-                                    "展开更多颜色与样式"
-                                })
-                                .clicked()
-                            {
-                                self.sel_bar_palette_open = !self.sel_bar_palette_open;
-                            }
-
-                            subtle_v_sep(ui, pal);
-
-                            if reading_mode::sel_action_pill(
-                                ui,
-                                pal,
-                                Icon::Underline,
-                                if is_en { "Underline" } else { "划线" },
-                            ) {
-                                apply_ul = true;
-                            }
-                            if reading_mode::sel_action_pill(
-                                ui,
-                                pal,
-                                Icon::NewComment,
-                                if is_en { "Note" } else { "笔记" },
-                            ) {
-                                apply_note = true;
-                            }
-                            if reading_mode::sel_action_pill(
-                                ui,
-                                pal,
-                                Icon::Copy,
-                                if is_en { "Copy" } else { "复制" },
-                            ) {
-                                apply_copy = true;
-                            }
-                            if reading_mode::sel_action_pill(
-                                ui,
-                                pal,
-                                Icon::SaveCard,
-                                if is_en { "Card" } else { "卡片" },
-                            ) {
-                                apply_card = true;
-                            }
-                            if has_lookup
-                                && reading_mode::sel_action_pill(
-                                    ui,
-                                    pal,
-                                    Icon::ColGlobe,
-                                    if is_en { "Lookup" } else { "查词" },
-                                )
-                            {
-                                apply_lookup = true;
-                            }
-                        });
-
-                        // Row 2: Expandable Horizontal Color & Style Tray
-                        if tray_t > 0.04 {
-                            ui.scope(|ui| {
-                                ui.multiply_opacity(tray_t);
-                                hairline_h(ui, pal);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    for color in AnnoColor::ALL {
-                                        let (rect, resp) = ui.allocate_exact_size(
-                                            Vec2::splat(24.0),
-                                            Sense::click(),
-                                        );
-                                        if color == active_col || resp.hovered() {
-                                            ui.painter().circle_stroke(
-                                                rect.center(),
-                                                9.2,
-                                                Stroke::new(
-                                                    if color == active_col { 1.6 } else { 1.2 },
-                                                    color.stroke(),
-                                                ),
-                                            );
-                                        }
-                                        ui.painter()
-                                            .circle_filled(rect.center(), 6.2, color.swatch());
-                                        if resp
-                                            .on_hover_cursor(CursorIcon::PointingHand)
-                                            .on_hover_text(color.name_for(lang))
-                                            .clicked()
-                                        {
-                                            apply_hl = Some(color);
-                                        }
-                                    }
-                                    subtle_v_sep(ui, pal);
-                                    if reading_mode::sel_action_pill(
-                                        ui,
-                                        pal,
-                                        Icon::Highlight,
-                                        if is_en { "Highlight" } else { "高亮" },
-                                    ) {
-                                        apply_hl = Some(active_col);
-                                    }
-                                    if reading_mode::sel_action_pill(
-                                        ui,
-                                        pal,
-                                        Icon::Underline,
-                                        if is_en { "Underline" } else { "下划线" },
-                                    ) {
-                                        apply_ul = true;
-                                    }
-                                    if reading_mode::sel_action_pill(
-                                        ui,
-                                        pal,
-                                        Icon::Strikeout,
-                                        if is_en { "Strike" } else { "删除线" },
-                                    ) {
-                                        apply_st = true;
-                                    }
-                                });
-                            });
-                        }
-                    });
-            });
-
-        if let Some(color) = apply_hl {
-            self.anno_color = color;
+        if let Some(style_choice) = out.apply_style {
             let tab = &mut self.tabs[self.active_tab];
             for seg in &sel.segments {
                 if seg.rects.is_empty() {
                     continue;
                 }
-                let nid = tab.annotations.add(
-                    seg.page,
-                    color,
-                    AnnotationKind::Highlight {
+                let kind = match style_choice {
+                    selection_bar::MarkupStyleChoice::Highlight => AnnotationKind::Highlight {
                         rects: seg.rects.clone(),
                         text: seg.text.clone(),
                     },
-                );
-                tab.anno_created_times.insert(nid, now);
-            }
-            tab.auto_save(auto_save);
-            tab.selection = None;
-            self.sel_bar_palette_open = false;
-        } else if apply_ul {
-            let tab = &mut self.tabs[self.active_tab];
-            for seg in &sel.segments {
-                if seg.rects.is_empty() {
-                    continue;
-                }
-                let nid = tab.annotations.add(
-                    seg.page,
-                    active_col,
-                    AnnotationKind::Underline {
+                    selection_bar::MarkupStyleChoice::Underline => AnnotationKind::Underline {
                         rects: seg.rects.clone(),
                         text: seg.text.clone(),
                         width,
                     },
-                );
-                tab.anno_created_times.insert(nid, now);
-            }
-            tab.auto_save(auto_save);
-            tab.selection = None;
-            self.sel_bar_palette_open = false;
-        } else if apply_st {
-            let tab = &mut self.tabs[self.active_tab];
-            for seg in &sel.segments {
-                if seg.rects.is_empty() {
-                    continue;
-                }
-                let nid = tab.annotations.add(
-                    seg.page,
-                    active_col,
-                    AnnotationKind::Strikeout {
+                    selection_bar::MarkupStyleChoice::Strikeout => AnnotationKind::Strikeout {
                         rects: seg.rects.clone(),
                         text: seg.text.clone(),
                         width,
                     },
-                );
+                };
+                let nid = tab.annotations.add(seg.page, active_col, kind);
                 tab.anno_created_times.insert(nid, now);
             }
             tab.auto_save(auto_save);
             tab.selection = None;
-            self.sel_bar_palette_open = false;
-        } else if apply_note {
+        } else if out.open_note {
             let tab = &mut self.tabs[self.active_tab];
             let mut primary_id = None;
             for seg in &sel.segments {
@@ -896,18 +686,18 @@ impl TocoReaderApp {
             }
             tab.selection = None;
             tab.auto_save(auto_save);
-            self.sel_bar_palette_open = false;
-        } else if apply_copy {
+        } else if out.copy {
             let raw = sel.full_text();
-            let out = if self.settings.smart_copy_text {
+            let text = if self.settings.smart_copy_text {
                 smart_clean_copied_text(&raw)
             } else {
                 raw
             };
-            ctx.copy_text(out);
+            ctx.copy_text(text);
             self.tabs[self.active_tab].selection = None;
-            self.sel_bar_palette_open = false;
-        } else if apply_card {
+            let msg = self.tr().toast_copied;
+            self.show_toast(ctx, msg);
+        } else if out.card {
             let raw = sel.full_text();
             let page = sel.segments.first().map_or(0, |s| s.page);
             let doc_title = self.tabs[self.active_tab].display_name().to_owned();
@@ -920,9 +710,8 @@ impl TocoReaderApp {
                 lang,
             );
             self.tabs[self.active_tab].selection = None;
-            self.sel_bar_palette_open = false;
             self.open_card_studio(draft);
-        } else if apply_lookup {
+        } else if out.lookup {
             let raw = sel.full_text();
             let cleaned = if self.settings.smart_copy_text {
                 smart_clean_copied_text(&raw)
@@ -940,7 +729,6 @@ impl TocoReaderApp {
                 self.show_toast(ctx, e);
             }
             self.tabs[self.active_tab].selection = None;
-            self.sel_bar_palette_open = false;
         }
     }
 
@@ -1391,7 +1179,16 @@ impl TocoReaderApp {
                                                 format!("跳转至第 {} 页", target_pg + 1)
                                             };
                                             if menu_row(ui, pal, Icon::JumpToPage, &lbl, "") {
+                                                let now_t = ui.ctx().input(|i| i.time);
                                                 if let Some(tab) = self.current_tab_mut() {
+                                                    if target_pg != tab.current_page {
+                                                        tab.arm_return_prompt(
+                                                            ReturnPromptKind::JumpOrigin,
+                                                            target_pg,
+                                                            now_t,
+                                                            is_en,
+                                                        );
+                                                    }
                                                     tab.jump_to_page_with_history(target_pg);
                                                 }
                                                 close_menu = true;

@@ -548,8 +548,8 @@ impl TocoReaderApp {
                 }
                 paint_icon(
                     ui.painter(),
-                    Rect::from_center_size(plus_rect.center(), Vec2::splat(19.0)),
-                    Icon::NewTab,
+                    Rect::from_center_size(plus_rect.center(), Vec2::splat(15.0)),
+                    Icon::Plus,
                     lerp_color(pal.ink_secondary, pal.ink_primary, plus_hov),
                 );
                 if plus_resp.clicked() {
@@ -895,14 +895,12 @@ impl TocoReaderApp {
             | ToolbarDropdown::DocMore { pos: p, .. }
             | ToolbarDropdown::MainMenu { pos: p, .. }
             | ToolbarDropdown::View { pos: p, .. }
-            | ToolbarDropdown::ReadingTypography { pos: p, .. }
             | ToolbarDropdown::TabList { pos: p, .. }
             | ToolbarDropdown::MarkupOverflow { pos: p, .. } => {
                 let is_en = self.lang() == ResolvedLang::EnUs;
                 let w = match kind {
                     ToolbarDropdown::TabList { .. } => 316.0,
                     ToolbarDropdown::View { .. } => if is_en { 236.0 } else { 196.0 },
-                    ToolbarDropdown::ReadingTypography { .. } => 320.0,
                     ToolbarDropdown::Categorize { .. } => if is_en { 244.0 } else { 216.0 },
                     ToolbarDropdown::MarkupOverflow { .. } => if is_en { 210.0 } else { 196.0 },
                     _ => if is_en { 304.0 } else { 288.0 },
@@ -921,7 +919,7 @@ impl TocoReaderApp {
             .is_some_and(|m| m.path.is_some());
         let has_annos = self
             .current_tab()
-            .is_some_and(|t| !t.annotations.items.is_empty());
+            .is_some_and(|t| t.annotations.has_exportable_markdown_content());
         let has_embeddable_changes = self.current_tab().is_some_and(|t| {
             !t.annotations.items.is_empty() || !t.annotations.dismissed_native_objs.is_empty()
         });
@@ -951,7 +949,6 @@ impl TocoReaderApp {
             ToolbarDropdown::MarkupOverflow { .. } => 148.0,
             ToolbarDropdown::MainMenu { .. } => 220.0,
             ToolbarDropdown::View { .. } => 348.0,
-            ToolbarDropdown::ReadingTypography { .. } => 476.0,
             ToolbarDropdown::Categorize { .. } => 260.0,
             ToolbarDropdown::TabList { .. } => 320.0,
             ToolbarDropdown::DocMore { .. } => 420.0,
@@ -973,11 +970,7 @@ impl TocoReaderApp {
             .fixed_pos(final_pos)
             .show(ctx, |ui| {
                 ui.visuals_mut().extreme_bg_color = Color32::TRANSPARENT;
-                let pad = if matches!(kind, ToolbarDropdown::ReadingTypography { .. }) {
-                    14i8
-                } else {
-                    8i8
-                };
+                let pad = 8i8;
                 Frame::NONE
                     .fill(pal.bg_dropdown)
                     .corner_radius(POPOVER_RADIUS)
@@ -995,9 +988,6 @@ impl TocoReaderApp {
                             .auto_shrink([false, true])
                             .show(ui, |ui| match kind {
                             ToolbarDropdown::View { .. } => close_dd = self.view_options(ui, pal),
-                            ToolbarDropdown::ReadingTypography { .. } => {
-                                close_dd = self.reading_typography_popover(ui, pal);
-                            }
                             ToolbarDropdown::TabList { .. } => close_dd = self.tab_list(ui, pal),
                             ToolbarDropdown::LibrarySort { .. } => {
                                 for (mode, ico) in [
@@ -1215,10 +1205,8 @@ impl TocoReaderApp {
                                 }
                                 if has_path {
                                     if menu_row(ui, pal, Icon::SaveNotes, t.save_annotations, "Ctrl+S") {
-                                        if let Some(tab) = self.current_tab_mut() {
-                                            tab.force_save();
-                                        }
-                                        self.show_toast(ctx, t.saved_annotations_toast);
+                                        let idx = self.active_tab;
+                                        self.save_tab_explicit(ctx, idx);
                                         close_dd = true;
                                     }
                                     if doc_kind.supports_pdf_ops()
@@ -1319,15 +1307,82 @@ impl TocoReaderApp {
                                         pal,
                                         Icon::ExportNotes,
                                         if has_annos {
-                                            t.export_markdown_notes
+                                            if is_en {
+                                                "Export Personal Notes…"
+                                            } else {
+                                                "导出个人笔记 (带回链)…"
+                                            }
                                         } else {
                                             t.export_notes_empty
                                         },
                                         "",
                                     )
                                 {
-                                    self.export_current_annotations_md(ctx);
+                                    self.export_current_annotations_md(ctx, false);
                                     close_dd = true;
+                                }
+                                if has_doc
+                                    && has_annos
+                                    && menu_row(
+                                        ui,
+                                        pal,
+                                        Icon::Export,
+                                        if is_en {
+                                            "Export Shareable Notes…"
+                                        } else {
+                                            "导出分享版笔记 (无路径)…"
+                                        },
+                                        "",
+                                    )
+                                {
+                                    self.export_current_annotations_md(ctx, true);
+                                    close_dd = true;
+                                }
+                                if has_path
+                                    && matches!(
+                                        doc_kind,
+                                        DocumentKind::Markdown | DocumentKind::PlainText
+                                    )
+                                {
+                                    hairline_h(ui, pal);
+                                    let enc_open_id = Id::new("docmore_enc_open");
+                                    let mut enc_open: bool =
+                                        ctx.data(|d| d.get_temp(enc_open_id)).unwrap_or(false);
+                                    let cur_enc = self
+                                        .current_tab()
+                                        .and_then(|tb| tb.meta.as_ref()?.path.as_ref())
+                                        .map(|p| self.settings.encoding_for_path(p))
+                                        .unwrap_or_default();
+                                    let enc_hdr = if is_en {
+                                        format!("Text Encoding: {}", cur_enc.label(true))
+                                    } else {
+                                        format!("文字编码：{}", cur_enc.label(false))
+                                    };
+                                    if menu_row(
+                                        ui,
+                                        pal,
+                                        Icon::TypeText,
+                                        &enc_hdr,
+                                        if enc_open { "▴" } else { "▾" },
+                                    ) {
+                                        enc_open = !enc_open;
+                                        ctx.data_mut(|d| d.insert_temp(enc_open_id, enc_open));
+                                    }
+                                    if enc_open {
+                                        for choice in crate::flow_doc::markdown::TextEncodingChoice::ALL {
+                                            if menu_row_option(
+                                                ui,
+                                                pal,
+                                                None,
+                                                choice.label(is_en),
+                                                cur_enc == choice,
+                                            ) {
+                                                self.reopen_tab_with_encoding(ctx, choice);
+                                                ctx.data_mut(|d| d.insert_temp(enc_open_id, false));
+                                                close_dd = true;
+                                            }
+                                        }
+                                    }
                                 }
                                 if has_path {
                                     hairline_h(ui, pal);
@@ -1350,6 +1405,18 @@ impl TocoReaderApp {
                                 hairline_h(ui, pal);
                                 if has_doc && menu_row(ui, pal, Icon::Info, t.doc_properties, "Ctrl+I") {
                                     self.properties_open = true;
+                                    close_dd = true;
+                                }
+                                if has_path
+                                    && menu_row(
+                                        ui,
+                                        pal,
+                                        Icon::ColArchive,
+                                        if is_en { "Notes & Backups…" } else { "批注与备份…" },
+                                        "",
+                                    )
+                                {
+                                    self.backup_modal_open = true;
                                     close_dd = true;
                                 }
                             }
@@ -1398,6 +1465,16 @@ impl TocoReaderApp {
                                     close_dd = true;
                                 }
                                 hairline_h(ui, pal);
+                                if menu_row(
+                                    ui,
+                                    pal,
+                                    Icon::ColArchive,
+                                    if is_en { "Notes & Library Backup…" } else { "批注与整库备份…" },
+                                    "",
+                                ) {
+                                    self.backup_modal_open = true;
+                                    close_dd = true;
+                                }
                                 if menu_row(ui, pal, Icon::Settings, t.settings, "Ctrl+,") {
                                     self.settings_open = true;
                                     close_dd = true;

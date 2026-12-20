@@ -2,9 +2,9 @@
 use super::*;
 use std::path::Path;
 
-const TILE_GAP: f32 = 18.0;
-const COVER_HEIGHT: f32 = 212.0;
-const TILE_HEIGHT: f32 = 282.0;
+const TILE_GAP: f32 = 20.0;
+const COVER_HEIGHT: f32 = 206.0;
+const TILE_HEIGHT: f32 = 294.0;
 
 struct Shelf {
     cols: usize,
@@ -366,16 +366,23 @@ impl TocoReaderApp {
             .animate_bool_with_time(id.with("hover"), hovered, 0.12);
         let p = ui.painter();
         let tile_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), COVER_HEIGHT));
-        p.rect_filled(tile_rect, POPOVER_RADIUS, pal.bg_card);
+        let card_radius = CornerRadius::same(12);
+        p.rect_filled(tile_rect, card_radius, pal.bg_card);
         if amount > 0.01 {
             p.rect_filled(
                 tile_rect,
-                POPOVER_RADIUS,
-                with_alpha_factor(pal.hover_gray, amount),
+                card_radius,
+                with_alpha_factor(pal.hover_gray, amount * 1.4),
+            );
+            p.rect_stroke(
+                tile_rect,
+                card_radius,
+                Stroke::new(1.0, with_alpha_factor(pal.line_strong, amount * 0.75)),
+                StrokeKind::Inside,
             );
         }
 
-        let preview = tile_rect.shrink(12.0);
+        let preview = tile_rect.shrink2(Vec2::new(14.0, 13.0));
         let tex = self.recent_covers.get_mut(path).map(|(t, last_used)| {
             *last_used = self.frame_counter;
             t.clone()
@@ -385,7 +392,8 @@ impl TocoReaderApp {
             .map(|t| t.size_vec2())
             .unwrap_or(Vec2::new(105.0, 140.0));
         let scale = (preview.width() / size.x.max(1.0)).min(preview.height() / size.y.max(1.0));
-        let paper = Rect::from_center_size(preview.center(), size * scale);
+        let lift_y = -1.5 * amount;
+        let paper = Rect::from_center_size(preview.center() + Vec2::new(0.0, lift_y), size * scale);
         paint_paper_edge(p, paper, pal);
         if let Some(t) = tex {
             p.rect_filled(paper, MICRO_RADIUS, Color32::WHITE);
@@ -405,28 +413,79 @@ impl TocoReaderApp {
             );
         }
 
+        // Reading progress bar & quiet progress metadata (moved cleanly out of left sidebar into Recent cards!)
+        let is_en = self.lang() == ResolvedLang::EnUs;
+        let doc_st = self.settings.get_doc_state(path).cloned();
+        let (prog_frac, prog_label): (f32, Option<String>) = match doc_st {
+            Some(ref ds) if ds.status == crate::settings::ReadingStatus::Finished => {
+                (1.0, Some(if is_en { "Finished".into() } else { "已读".into() }))
+            }
+            Some(ref ds) if ds.total_pages > 1 => {
+                let frac = ((ds.page + 1) as f32 / ds.total_pages as f32).clamp(0.0, 1.0);
+                let pct = (frac * 100.0).round().clamp(1.0, 100.0) as i32;
+                let lbl = if is_en {
+                    format!("{pct}% · P.{}/{}", ds.page + 1, ds.total_pages)
+                } else {
+                    format!("{pct}% · 第 {}/{} 页", ds.page + 1, ds.total_pages)
+                };
+                (frac, Some(lbl))
+            }
+            Some(ref ds) if ds.status == crate::settings::ReadingStatus::ToRead => {
+                (0.0, Some(if is_en { "To Read".into() } else { "待读".into() }))
+            }
+            _ => (0.0, None),
+        };
+        if prog_frac > 0.005 {
+            let track_r = Rect::from_min_max(
+                Pos2::new(tile_rect.left() + 14.0, tile_rect.bottom() - 6.0),
+                Pos2::new(tile_rect.right() - 14.0, tile_rect.bottom() - 3.5),
+            );
+            p.rect_filled(track_r, 1.5, pal.line_strong);
+            let fill_w = (track_r.width() * prog_frac).clamp(4.0, track_r.width());
+            p.rect_filled(
+                Rect::from_min_size(track_r.min, Vec2::new(fill_w, track_r.height())),
+                1.5,
+                if prog_frac >= 0.999 {
+                    AnnoColor::Sage.swatch()
+                } else {
+                    pal.brand_accent
+                },
+            );
+        }
+
         let name = self.settings.display_label_for_path(path);
         let (first, second) =
-            layout_two_line_filename_end_priority(p, &name, &body(), rect.width() - 12.0);
+            layout_two_line_filename_end_priority(p, &name, &body(), rect.width() - 8.0);
         let ink = if hovered {
             pal.ink_primary
         } else {
-            lerp_color(pal.ink_secondary, pal.ink_primary, 0.72)
+            lerp_color(pal.ink_secondary, pal.ink_primary, 0.78)
         };
-        let mut at = rect.center_top() + Vec2::new(0.0, COVER_HEIGHT + 18.0);
+        let mut at = rect.center_top() + Vec2::new(0.0, COVER_HEIGHT + 16.0);
         p.text(at, Align2::CENTER_CENTER, first, body(), ink);
         if let Some(line) = second {
-            at.y += 18.0;
+            at.y += 17.5;
             p.text(at, Align2::CENTER_CENTER, line, body(), ink);
         }
+        // Subtle reading progress line right under title
+        if let Some(ref plbl) = prog_label {
+            at.y += 17.5;
+            p.text(
+                at,
+                Align2::CENTER_CENTER,
+                plbl,
+                tabular_caption(),
+                with_alpha_factor(pal.ink_muted, 0.90),
+            );
+        }
         if let Some(col) = self.settings.collection_for_path(path) {
-            at.y += 19.0;
-            let name = truncate_to_width(p, &col.name, &caption(), rect.width() - 40.0);
+            at.y += 17.0;
+            let name = truncate_to_width(p, &col.name, &caption(), rect.width() - 36.0);
             let text = p.layout_no_wrap(name, caption(), pal.ink_muted);
             let x = at.x - (text.size().x + 18.0) * 0.5;
             paint_category_icon(
                 p,
-                Rect::from_center_size(Pos2::new(x + 7.0, at.y), Vec2::splat(14.0)),
+                Rect::from_center_size(Pos2::new(x + 7.0, at.y), Vec2::splat(13.5)),
                 col.resolved_icon_key(),
                 1.85,
                 col.resolved_color(pal.dark),
@@ -437,19 +496,25 @@ impl TocoReaderApp {
                 pal.ink_muted,
             );
         }
+        // Root-cause fix: ALWAYS use an opaque neutral pill fill on hover (NEVER translucent `pal.active_gray`!)
         if hovered {
-            p.circle_filled(
-                more_rect.center(),
-                12.0,
-                if more.hovered() || open {
-                    pal.active_gray
-                } else {
-                    pal.bg_surface
-                },
-            );
+            let btn_bg = if more.hovered() || open {
+                if pal.dark { Color32::from_gray(70) } else { Color32::from_gray(236) }
+            } else if pal.dark {
+                Color32::from_gray(48)
+            } else {
+                Color32::from_gray(252)
+            };
+            let btn_border = if pal.dark {
+                Color32::from_white_alpha(26)
+            } else {
+                Color32::from_black_alpha(22)
+            };
+            p.circle_filled(more_rect.center(), 13.0, btn_bg);
+            p.circle_stroke(more_rect.center(), 13.0, Stroke::new(1.0, btn_border));
             paint_icon(
                 p,
-                Rect::from_center_size(more_rect.center(), Vec2::splat(15.0)),
+                Rect::from_center_size(more_rect.center(), Vec2::splat(14.5)),
                 Icon::More,
                 if more.hovered() || open {
                     pal.ink_primary

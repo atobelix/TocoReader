@@ -51,19 +51,70 @@ impl TocoReaderApp {
             let tab_has_meta = self.tabs[self.active_tab].meta.is_some();
             if !tab_has_meta {
                 if let Some(err) = self.tabs[self.active_tab].load_error.clone() {
-                    let friendly = self.format_load_error(&err);
-                    let rect = ui.available_rect_before_wrap();
-                    let galley = ui.painter().layout(
-                        friendly,
-                        body(),
-                        Color32::from_rgb(200, 60, 60),
-                        (rect.width() - 64.0).clamp(180.0, 520.0),
-                    );
-                    let pos = Pos2::new(
-                        rect.center().x - galley.size().x * 0.5,
-                        rect.center().y - galley.size().y * 0.5,
-                    );
-                    ui.painter().galley(pos, galley, Color32::from_rgb(200, 60, 60));
+                    let pending_p = self.tabs[self.active_tab].pending_path.clone();
+                    let friendly = self.format_load_error(&err, pending_p.as_deref());
+                    let is_en = self.lang() == ResolvedLang::EnUs;
+                    let doc_title = self.tabs[self.active_tab].display_name().to_owned();
+                    let mut do_retry = false;
+                    let mut do_copy_err = false;
+                    ui.vertical_centered(|ui| {
+                        let avail_h = ui.available_height();
+                        ui.add_space((avail_h * 0.34).max(40.0));
+                        ui.label(
+                            RichText::new(&doc_title)
+                                .font(heading(16.0))
+                                .color(pal.ink_primary),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(&friendly)
+                                .font(body())
+                                .color(Color32::from_rgb(200, 60, 60)),
+                        );
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            let btn_w = if pending_p.is_some() { 236.0 } else { 124.0 };
+                            ui.add_space(((ui.available_width() - btn_w) * 0.5).max(0.0));
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if pending_p.is_some()
+                                && dialog_button(
+                                    ui,
+                                    pal,
+                                    if is_en { "Retry" } else { "重试" },
+                                    true,
+                                    104.0,
+                                )
+                            {
+                                do_retry = true;
+                            }
+                            if dialog_button(
+                                ui,
+                                pal,
+                                if is_en { "Copy Details" } else { "复制详情" },
+                                false,
+                                122.0,
+                            ) {
+                                do_copy_err = true;
+                            }
+                        });
+                    });
+                    if do_copy_err {
+                        ui.ctx().copy_text(format!("{doc_title}\n{friendly}\n{err}"));
+                        self.show_toast(
+                            ui.ctx(),
+                            if is_en { "Copied error details" } else { "已复制错误详情" },
+                        );
+                    }
+                    if do_retry && let Some(p) = pending_p {
+                        let doc_id = self.tabs[self.active_tab].doc_id;
+                        let pw = self.tabs[self.active_tab].password.clone();
+                        self.tabs[self.active_tab].load_error = None;
+                        self.engine.send(EngineCommand::LoadFile {
+                            doc_id,
+                            path: p,
+                            password: pw,
+                        });
+                    }
                 }
                 return;
             }
@@ -947,9 +998,16 @@ impl TocoReaderApp {
             let (show_scroll_badge, scroll_badge_alpha) = {
                 let tab = &mut self.tabs[self.active_tab];
                 // Only show the transient page number when scrubbing through a document.
-                let delta = (scroll_out.state.offset.y - tab.last_scroll_offset.y).abs();
+                let signed_dy = scroll_out.state.offset.y - tab.last_scroll_offset.y;
+                let delta = signed_dy.abs();
                 let scrubbing = ui.input(|i| i.pointer.primary_down() &&
                     i.pointer.hover_pos().is_some_and(|p| p.x >= scroll_out.inner_rect.right() - 6.0));
+                if direct_wheel_delta != Vec2::ZERO || scrubbing || is_grabbing_hand {
+                    tab.sticky_zoom_anchor = None;
+                }
+                if delta > 2.0 && (direct_wheel_delta != Vec2::ZERO || scrubbing || is_grabbing_hand) {
+                    tab.observe_return_prompt_activity(signed_dy, 0, now_time);
+                }
                 if delta > scroll_out.inner_rect.height() * 0.65 || (scrubbing && delta > 1.5) {
                     tab.last_scroll_activity_time = now_time;
                 }
@@ -1101,6 +1159,10 @@ impl TocoReaderApp {
             if let Some((ft_id, screen_pos, ft_color, ft_text)) = freetext_anchor_screen {
                 self.show_freetext_popup(ui.ctx(), pal, ft_id, screen_pos, ft_color, ft_text);
             }
+
+            // Unified restrained Jump-Return / Back-to-Reading floating pill (single source of truth!)
+            let ctx = ui.ctx().clone();
+            self.show_return_origin_pill(&ctx, pal, canvas_outer_rect, false);
         });
     }
 

@@ -13,6 +13,9 @@ fn is_safe_local_ipc_path(raw: &str) -> bool {
     if raw.is_empty() || raw.len() > IPC_MAX_LINE_BYTES || raw.contains('\0') {
         return false;
     }
+    if raw.starts_with("tocoreader://") {
+        return raw.len() <= 512 && !raw.chars().any(char::is_control);
+    }
     // Reject Windows UNC network paths (`\\server\share`) so local IPC cannot trigger SMB egress
     if raw.starts_with(r"\\") || raw.starts_with("//") {
         return false;
@@ -57,6 +60,14 @@ pub fn try_forward_to_existing_instance(files: &[PathBuf]) -> bool {
         payload.push_str(token);
         payload.push('\n');
         for f in files.iter().take(IPC_MAX_FILES) {
+            let raw_s = f.to_string_lossy();
+            if raw_s.starts_with("tocoreader://") {
+                if is_safe_local_ipc_path(&raw_s) {
+                    payload.push_str(&raw_s);
+                    payload.push('\n');
+                }
+                continue;
+            }
             let abs = std::fs::canonicalize(f).unwrap_or_else(|_| f.clone());
             let s = abs.to_string_lossy();
             let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
@@ -79,6 +90,14 @@ pub fn try_forward_to_existing_instance(files: &[PathBuf]) -> bool {
         payload.push_str(IPC_MAGIC_V2);
         payload.push('\n');
         for f in files.iter().take(IPC_MAX_FILES) {
+            let raw_s = f.to_string_lossy();
+            if raw_s.starts_with("tocoreader://") {
+                if is_safe_local_ipc_path(&raw_s) {
+                    payload.push_str(&raw_s);
+                    payload.push('\n');
+                }
+                continue;
+            }
             let abs = std::fs::canonicalize(f).unwrap_or_else(|_| f.clone());
             let s = abs.to_string_lossy();
             if is_safe_local_ipc_path(&s) {

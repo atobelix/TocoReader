@@ -3,7 +3,7 @@
 
 #define MyAppName "TocoReader"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.2"
+  #define MyAppVersion "0.1.3"
 #endif
 #define MyAppPublisher "atolix (TocoReader)"
 #define MyAppURL "https://github.com/atobelix/TocoReader"
@@ -65,6 +65,11 @@ Root: HKCU; Subkey: "Software\Classes\.txt\OpenWithProgids"; ValueType: string; 
 Root: HKCU; Subkey: "Software\Classes\.cbz\OpenWithProgids"; ValueType: string; ValueName: "TocoReader.Document"; ValueData: ""; Flags: uninsdeletevalue; Tasks: registerpdf
 Root: HKCU; Subkey: "Software\Classes\Applications\{#MyAppExeName}"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "TocoReader"; Flags: uninsdeletekey; Tasks: registerpdf
 Root: HKCU; Subkey: "Software\Classes\Applications\{#MyAppExeName}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: registerpdf
+; Register `tocoreader://` custom URL protocol for clickable Markdown backlinks (no admin required)
+Root: HKCU; Subkey: "Software\Classes\tocoreader"; ValueType: string; ValueName: ""; ValueData: "URL:TocoReader Protocol"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\tocoreader"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\tocoreader\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\toco.ico"",0"
+Root: HKCU; Subkey: "Software\Classes\tocoreader\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

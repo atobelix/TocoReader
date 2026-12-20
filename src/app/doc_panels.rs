@@ -100,10 +100,14 @@ impl TocoReaderApp {
                         }
                     }
                 });
-            if let Some(pg) = jump_pg
-                && let Some(tab) = self.current_tab_mut()
-            {
-                tab.jump_to_page_with_history(pg);
+            if let Some(pg) = jump_pg {
+                let now_t = ui.ctx().input(|i| i.time);
+                if let Some(tab) = self.current_tab_mut() {
+                    if pg != tab.current_page {
+                        tab.arm_return_prompt(ReturnPromptKind::JumpOrigin, pg, now_t, is_en);
+                    }
+                    tab.jump_to_page_with_history(pg);
+                }
             }
             return;
         }
@@ -388,8 +392,14 @@ impl TocoReaderApp {
                 }
                 tab.last_selected_page = Some(p);
             } else {
+                let now_t = ui.ctx().input(|i| i.time);
+                let is_en_p = self.lang() == ResolvedLang::EnUs;
+                let tab = &mut self.tabs[self.active_tab];
                 tab.selected_pages.clear();
                 tab.last_selected_page = Some(p);
+                if p != tab.current_page {
+                    tab.arm_return_prompt(ReturnPromptKind::JumpOrigin, p, now_t, is_en_p);
+                }
                 tab.jump_to_page_with_history(p);
             }
         }
@@ -585,6 +595,20 @@ impl TocoReaderApp {
             });
             return;
         }
+        let (cur_page, cur_y) = self
+            .current_tab()
+            .map(|tb| {
+                let y = if tb.reading_mode {
+                    tb.current_locator
+                        .as_ref()
+                        .map_or(tb.last_flow_anchor.1, |l| l.y_norm)
+                } else {
+                    tb.current_view_top_y_norm()
+                };
+                (tb.current_page, y)
+            })
+            .unwrap_or((0, 0.0));
+        let active_key = compute_active_outline_key(&outlines, cur_page, cur_y);
         let mut jump_target: Option<(usize, Option<f32>)> = None;
         ScrollArea::vertical()
             .id_salt(("sidebar_outline_scroll", doc_id))
@@ -596,16 +620,29 @@ impl TocoReaderApp {
                     if i > 0 {
                         ui.add_space(2.0);
                     }
-                    self.render_outline_item(ui, pal, item, &format!("{i}"), 0, &mut jump_target);
+                    self.render_outline_item(
+                        ui,
+                        pal,
+                        item,
+                        &format!("{i}"),
+                        0,
+                        active_key.as_deref(),
+                        &mut jump_target,
+                    );
                 }
             });
-        if let Some((p, y_opt)) = jump_target
-            && let Some(tab) = self.current_tab_mut()
-        {
-            if let Some(y) = y_opt {
-                tab.jump_to_target_with_history(p, y);
-            } else {
-                tab.jump_to_page_with_history(p);
+        if let Some((p, y_opt)) = jump_target {
+            let now_t = ui.ctx().input(|i| i.time);
+            let is_en_o = self.lang() == ResolvedLang::EnUs;
+            if let Some(tab) = self.current_tab_mut() {
+                if p != tab.current_page {
+                    tab.arm_return_prompt(ReturnPromptKind::JumpOrigin, p, now_t, is_en_o);
+                }
+                if let Some(y) = y_opt {
+                    tab.jump_to_target_with_history(p, y);
+                } else {
+                    tab.jump_to_page_with_history(p);
+                }
             }
         }
     }
@@ -637,7 +674,7 @@ impl TocoReaderApp {
             return;
         }
 
-        let mut jump_to: Option<(usize, f32)> = None;
+        let mut jump_to: Option<ContentLocator> = None;
         let mut delete_id: Option<u64> = None;
         let mut rename_to: Option<(u64, String)> = None;
         let mut stop_edit = false;
@@ -787,7 +824,11 @@ impl TocoReaderApp {
                     } else if resp.double_clicked() {
                         start_edit = Some(bm.id);
                     } else if resp.clicked() {
-                        jump_to = Some((bm.page, bm.y_norm));
+                        jump_to = Some(
+                            bm.locator
+                                .clone()
+                                .unwrap_or_else(|| ContentLocator::from_page_y(bm.page, bm.y_norm)),
+                        );
                         if editing_id.is_some() && editing_id != Some(bm.id) {
                             stop_edit = true;
                         }
@@ -823,15 +864,16 @@ impl TocoReaderApp {
             }
             tab.save_bookmarks_silently();
         }
-        if let Some((p, yn)) = jump_to {
-            if yn > 0.01 {
-                tab.jump_to_target_with_history(p, yn);
-            } else {
-                tab.jump_to_page_with_history(p);
+        if let Some(loc) = jump_to {
+            if loc.page != tab.current_page {
+                let now_t = ui.ctx().input(|i| i.time);
+                tab.arm_return_prompt(ReturnPromptKind::JumpOrigin, loc.page, now_t, is_en);
             }
+            tab.request_navigation(loc, NavigationPriority::ExplicitUserJump, true);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_outline_item(
         &mut self,
         ui: &mut Ui,
@@ -839,6 +881,7 @@ impl TocoReaderApp {
         item: &OutlineItem,
         key: &str,
         depth: usize,
+        active_key: Option<&str>,
         jump_target: &mut Option<(usize, Option<f32>)>,
     ) {
         let is_en = self.lang() == ResolvedLang::EnUs;
@@ -850,7 +893,7 @@ impl TocoReaderApp {
         let collapsed = tab.collapsed_outlines.contains(key);
 
         if ui.is_rect_visible(rect) {
-            let is_current = item.page.is_some_and(|p| p == tab.current_page);
+            let is_current = active_key.is_some_and(|ak| ak == key);
             let hov = ui.ctx().animate_bool_with_time(
                 Id::new(("outline_hov", key)),
                 resp.hovered(),
@@ -950,6 +993,7 @@ impl TocoReaderApp {
                     child,
                     &format!("{key}.{ci}"),
                     depth + 1,
+                    active_key,
                     jump_target,
                 );
             }
@@ -1161,6 +1205,12 @@ impl TocoReaderApp {
 
         let mut jump_to: Option<(usize, f32, u64, bool)> = None;
         let mut delete_id: Option<u64> = None;
+        let mut relocate_to: Option<(u64, usize, usize, usize, usize)> = None;
+        let mut bind_to_selection: Option<u64> = None;
+        let has_reading_sel = self
+            .reading_selection
+            .as_ref()
+            .is_some_and(|s| !s.is_empty());
         let selected_id = self.tabs[self.active_tab].selected_anno_id;
 
         ScrollArea::vertical()
@@ -1237,17 +1287,52 @@ impl TocoReaderApp {
                             3.0,
                             item.color.swatch(),
                         );
+                        let reloc_suffix = match self.tabs[self.active_tab]
+                            .annotation_resolver
+                            .status_by_anno
+                            .get(&item.id)
+                        {
+                            Some(crate::annotation_resolver::AnnoResolutionStatus::NeedsRelocation(_)) => {
+                                if is_en { " · Needs relocation".to_owned() } else { " · 原文已变动".to_owned() }
+                            }
+                            Some(crate::annotation_resolver::AnnoResolutionStatus::Partial {
+                                matched_segments,
+                                total_segments,
+                                ..
+                            }) => {
+                                if is_en {
+                                    format!(" · Partial ({matched_segments}/{total_segments})")
+                                } else {
+                                    format!(" · 部分定位 ({matched_segments}/{total_segments})")
+                                }
+                            }
+                            Some(crate::annotation_resolver::AnnoResolutionStatus::Ambiguous(cands)) => {
+                                if is_en {
+                                    if cands.len() > 1 { " · Multiple matches".to_owned() } else { String::new() }
+                                } else if cands.len() > 1 {
+                                    " · 多处相同文字".to_owned()
+                                } else {
+                                    String::new()
+                                }
+                            }
+                            _ => String::new(),
+                        };
                         let meta_lbl = if is_en {
-                            format!("P.{} · {}", item.page + 1, item.category_tag_for(lang))
+                            format!("P.{} · {}{reloc_suffix}", item.page + 1, item.category_tag_for(lang))
                         } else {
-                            format!("第 {} 页 · {}", item.page + 1, item.category_tag_for(lang))
+                            format!("第 {} 页 · {}{reloc_suffix}", item.page + 1, item.category_tag_for(lang))
+                        };
+                        let meta_col = if !reloc_suffix.is_empty() {
+                            Color32::from_rgb(214, 148, 36)
+                        } else {
+                            pal.ink_muted
                         };
                         p.text(
                             Pos2::new(rect.left() + 21.0, rect.top() + 15.0),
                             Align2::LEFT_CENTER,
                             meta_lbl,
                             tabular_caption(),
-                            pal.ink_muted,
+                            meta_col,
                         );
 
                         if item.has_comment() && !matches!(item.kind, AnnotationKind::Note { .. }) {
@@ -1320,6 +1405,110 @@ impl TocoReaderApp {
                         let anchor_y = item.anchor_norm()[1];
                         jump_to = Some((item.page, anchor_y, item.id, is_note));
                     }
+
+                    // P0-03 Interactive Relocation UI: when a selected annotation is Ambiguous or
+                    // NeedsRelocation, let the reader choose the exact candidate or re-bind directly!
+                    if selected_id == Some(item.id)
+                        && let Some(status) = self.tabs[self.active_tab]
+                            .annotation_resolver
+                            .status_by_anno
+                            .get(&item.id)
+                            .cloned()
+                    {
+                        match status {
+                            crate::annotation_resolver::AnnoResolutionStatus::Ambiguous(cands)
+                                if cands.len() > 1 =>
+                            {
+                                Frame::NONE
+                                    .fill(pal.bg_subtle)
+                                    .corner_radius(CONTROL_RADIUS)
+                                    .inner_margin(Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        ui.label(
+                                            RichText::new(if is_en {
+                                                format!("Choose matching passage ({}):", cands.len())
+                                            } else {
+                                                format!("找到 {} 处相同文字，请选择归属：", cands.len())
+                                            })
+                                            .font(caption())
+                                            .color(Color32::from_rgb(214, 148, 36)),
+                                        );
+                                        for (ci, c) in cands.iter().take(4).enumerate() {
+                                            ui.horizontal(|ui| {
+                                                let ctx_snip = truncate_to_width(
+                                                    ui.painter(),
+                                                    &c.preview_context,
+                                                    &caption(),
+                                                    (avail_w - 84.0).max(80.0),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{}. {}",
+                                                        ci + 1,
+                                                        ctx_snip
+                                                    ))
+                                                    .font(caption())
+                                                    .color(pal.ink_secondary),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if inline_pill_button(
+                                                            ui,
+                                                            pal,
+                                                            if is_en { "Use" } else { "选此" },
+                                                            true,
+                                                        ) {
+                                                            relocate_to = Some((
+                                                                item.id,
+                                                                c.page,
+                                                                c.block_idx,
+                                                                c.char_start,
+                                                                c.char_end,
+                                                            ));
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        }
+                                    });
+                            }
+                            crate::annotation_resolver::AnnoResolutionStatus::NeedsRelocation(_) => {
+                                Frame::NONE
+                                    .fill(pal.bg_subtle)
+                                    .corner_radius(CONTROL_RADIUS)
+                                    .inner_margin(Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 5.0;
+                                        ui.label(
+                                            RichText::new(if is_en {
+                                                "Source passage changed. Excerpt & note are preserved."
+                                            } else {
+                                                "原文已变动，摘录与批注完整保留。选中新句后可重新绑定："
+                                            })
+                                            .font(caption())
+                                            .color(pal.ink_secondary),
+                                        );
+                                        if has_reading_sel
+                                            && inline_pill_button(
+                                                ui,
+                                                pal,
+                                                if is_en {
+                                                    "Bind to Current Selection"
+                                                } else {
+                                                    "绑定到当前选区"
+                                                },
+                                                true,
+                                            )
+                                        {
+                                            bind_to_selection = Some(item.id);
+                                        }
+                                    });
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             });
 
@@ -1341,6 +1530,73 @@ impl TocoReaderApp {
             }
             tab.auto_save(auto_save);
         }
+        if let Some((aid, page, bi, c0, c1)) = relocate_to {
+            let tab = &mut self.tabs[self.active_tab];
+            let span = crate::annotations::FlowSpan {
+                start_block: bi,
+                start_char: c0,
+                end_block: bi,
+                end_char: c1,
+            };
+            if let Some(a) = tab.annotations.items.iter_mut().find(|a| a.id == aid) {
+                a.page = page;
+            }
+            tab.annotations.set_flow_span(aid, span);
+            if let Some(ref flow) = tab.flow_doc {
+                let sr = crate::annotation_resolver::build_source_range_from_selection(
+                    flow,
+                    bi,
+                    c0,
+                    bi,
+                    c1,
+                    &tab.page_texts,
+                    tab.annotations.document_id.clone(),
+                    tab.annotations.content_fingerprint.clone(),
+                );
+                tab.annotations.set_source_range(aid, sr);
+                if let Some(loc) = ContentLocator::from_flow_position(flow, bi, c0) {
+                    tab.request_navigation(loc, NavigationPriority::ExplicitUserJump, true);
+                }
+            }
+            tab.annotation_resolver.invalidate();
+            tab.auto_save(auto_save);
+        }
+        if let Some(aid) = bind_to_selection
+            && let Some(sel) = self.reading_selection.take()
+            && !sel.is_empty()
+        {
+            let (lo, hi) = sel.ordered();
+            let tab = &mut self.tabs[self.active_tab];
+            let span = crate::annotations::FlowSpan {
+                start_block: lo.block_idx,
+                start_char: lo.char_idx,
+                end_block: hi.block_idx,
+                end_char: hi.char_idx,
+            };
+            if let Some(ref flow) = tab.flow_doc {
+                let new_pg = flow
+                    .blocks
+                    .get(lo.block_idx)
+                    .map_or(tab.current_page, |b| b.anchor().page);
+                if let Some(a) = tab.annotations.items.iter_mut().find(|a| a.id == aid) {
+                    a.page = new_pg;
+                }
+                tab.annotations.set_flow_span(aid, span);
+                let sr = crate::annotation_resolver::build_source_range_from_selection(
+                    flow,
+                    lo.block_idx,
+                    lo.char_idx,
+                    hi.block_idx,
+                    hi.char_idx,
+                    &tab.page_texts,
+                    tab.annotations.document_id.clone(),
+                    tab.annotations.content_fingerprint.clone(),
+                );
+                tab.annotations.set_source_range(aid, sr);
+            }
+            tab.annotation_resolver.invalidate();
+            tab.auto_save(auto_save);
+        }
         if let Some((page, anchor_y, id, is_note)) = jump_to {
             let tab = &mut self.tabs[self.active_tab];
             tab.jump_to_target_with_history(page, anchor_y);
@@ -1357,5 +1613,47 @@ impl TocoReaderApp {
             }
         }
     }
+}
 
+/// P1-07: Compute the exact active outline item key: the last navigable outline entry whose
+/// `(page, y_norm)` is at or before `(cur_page, cur_y + 0.025)`, so multiple subsections within
+/// the same chapter/page highlight ONLY the exact active subsection!
+pub(super) fn compute_active_outline_key(
+    outlines: &[OutlineItem],
+    cur_page: usize,
+    cur_y: f32,
+) -> Option<String> {
+    let mut best: Option<(String, usize, f32)> = None;
+    fn walk(
+        items: &[OutlineItem],
+        prefix: &str,
+        cur_page: usize,
+        cur_y: f32,
+        best: &mut Option<(String, usize, f32)>,
+    ) {
+        for (i, item) in items.iter().enumerate() {
+            let key = if prefix.is_empty() {
+                format!("{i}")
+            } else {
+                format!("{prefix}.{i}")
+            };
+            if let Some(pg) = item.page {
+                let y = item.y_norm.unwrap_or(0.0);
+                let not_after = pg < cur_page || (pg == cur_page && y <= cur_y + 0.025);
+                if not_after {
+                    let is_later = best.as_ref().is_none_or(|(_, bp, by)| {
+                        pg > *bp || (pg == *bp && y >= *by)
+                    });
+                    if is_later {
+                        *best = Some((key.clone(), pg, y));
+                    }
+                }
+            }
+            if !item.children.is_empty() {
+                walk(&item.children, &key, cur_page, cur_y, best);
+            }
+        }
+    }
+    walk(outlines, "", cur_page, cur_y, &mut best);
+    best.map(|(k, _, _)| k)
 }

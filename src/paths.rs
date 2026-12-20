@@ -165,6 +165,30 @@ pub fn feedback_dir() -> PathBuf {
     data_dir().join("feedback")
 }
 
+pub fn drafts_dir() -> PathBuf {
+    data_dir().join("drafts")
+}
+
+pub fn history_dir() -> PathBuf {
+    data_dir().join("history")
+}
+
+pub fn staged_ops_dir() -> PathBuf {
+    data_dir().join("staged_ops")
+}
+
+pub fn pending_imports_dir() -> PathBuf {
+    data_dir().join("pending_imports")
+}
+
+pub fn doc_bindings_file() -> PathBuf {
+    data_dir().join("doc_bindings.json")
+}
+
+pub fn search_index_dir() -> PathBuf {
+    cache_dir().join("search_index")
+}
+
 pub fn sidecar_for(pdf_path: &Path) -> PathBuf {
     let mut os = pdf_path.as_os_str().to_os_string();
     os.push(SIDECAR_EXT);

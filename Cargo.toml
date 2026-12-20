@@ -1,6 +1,6 @@
 [package]
 name = "tocoreader"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 authors = ["atolix <101154387+atobelix@users.noreply.github.com>"]
 description = "TocoReader — All-in-one pure-Rust offline desktop reader for PDF, EPUB, Markdown, TXT, CBZ & images with annotations and excerpt cards."

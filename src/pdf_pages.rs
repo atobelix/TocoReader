@@ -792,33 +792,16 @@ fn emit_outline_siblings(
     (*ids.first().unwrap(), *ids.last().unwrap(), visible_total)
 }
 
-/// Atomic file writer with sibling backup rollback for in-place page organization.
+/// Verified atomic file writer with SHA-256 original backup for in-place page organization
+/// (NEVER deletes target before replacement succeeds).
 pub fn write_pdf_bytes_atomic(dst_path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let pid = std::process::id();
-    let tmp_path = dst_path.with_extension(format!("tocoreader_org_tmp_{pid}"));
-    let bak_path = dst_path.with_extension(format!("tocoreader_org_bak_{pid}"));
-    std::fs::write(&tmp_path, bytes).map_err(|e| format!("Failed to write temp PDF: {e}"))?;
-
     if dst_path.exists() {
-        if std::fs::rename(dst_path, &bak_path).is_err() {
-            if let Err(e) = std::fs::copy(&tmp_path, dst_path) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(format!("File is locked by another process ({e})"));
-            }
-            let _ = std::fs::remove_file(&tmp_path);
-            return Ok(());
-        }
-        if let Err(e) = std::fs::rename(&tmp_path, dst_path) {
-            let _ = std::fs::rename(&bak_path, dst_path);
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("Failed to replace PDF (rolled back): {e}"));
-        }
-        let _ = std::fs::remove_file(&bak_path);
-    } else if let Err(e) = std::fs::rename(&tmp_path, dst_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("Failed to save PDF: {e}"));
+        let _receipt =
+            crate::persistence::replace_original_pdf_safely(dst_path, bytes, "organize")?;
+        Ok(())
+    } else {
+        crate::persistence::write_atomic_verified(dst_path, bytes)
     }
-    Ok(())
 }
 
 struct ByteBuf<'a>(&'a mut Vec<u8>);
